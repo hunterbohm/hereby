@@ -113,6 +113,10 @@ public protocol UpdateActions: Sendable {
     /// Starts the update in the background, or throws an `UpdateRefusal` (or another error when it could not start).
     func startUpdate(to version: ReleaseVersion, inCall: Bool) async throws
     func updateProgress() async -> UpdateProgress
+    /// Whether the panel may start this update with no click, when `auto_update` is on and no call is on. Only a signed
+    /// release may, and only once per version, so an install that failed leaves the manual row instead of stopping and
+    /// restarting the recorder again at every launch.
+    func mayInstallUnattended(_ version: ReleaseVersion) async -> Bool
 }
 
 /// The commands an update runs, built here so tests can check them.
@@ -293,6 +297,9 @@ public actor Updater: UpdateActions {
     }
 
     public func updateProgress() async -> UpdateProgress { await job.progress() }
+
+    /// A source build rebuilds from a clone someone may be working in, so it updates only from the link.
+    public func mayInstallUnattended(_ version: ReleaseVersion) async -> Bool { false }
 }
 
 public struct UpdateFailure: Error, Equatable { public var status: Int32 }

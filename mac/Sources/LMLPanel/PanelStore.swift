@@ -84,6 +84,10 @@ public final class PanelStore {
     @ObservationIgnored private var actionToken: UUID?
     @ObservationIgnored private let updates: (any UpdateActions)?
     @ObservationIgnored private let updatePoll: Duration
+    /// `auto_update`: a release the updater may install unattended starts with no click once no call is on.
+    @ObservationIgnored private let autoUpdate: Bool
+    /// Releases that failed this session. They wait for Try again, even when the feed drops one and offers it again.
+    @ObservationIgnored private var failedReleases: Set<ReleaseVersion> = []
     /// A permission went missing during a call: the setup waits for the call to end.
     @ObservationIgnored private var setupPending = false
 
@@ -93,6 +97,7 @@ public final class PanelStore {
                 hasMini: Bool = true,
                 updates: (any UpdateActions)? = nil,
                 updatePoll: Duration = .seconds(5),
+                autoUpdate: Bool = false,
                 openURL: @escaping @MainActor (URL) -> Void) {
         self.snapshot = snapshot
         self.hasMini = hasMini
@@ -102,6 +107,7 @@ public final class PanelStore {
         self.openURL = openURL
         self.updates = updates
         self.updatePoll = updatePoll
+        self.autoUpdate = autoUpdate
         let start = clock()
         now = start
         graceStart = start
@@ -132,6 +138,7 @@ public final class PanelStore {
 
     public func update(_ next: RecorderSnapshot) {
         let previous = snapshot
+        let wasInCall = inCall
         let subject = screen.subject
         if let sid = next.forgottenSid, !forgotten.contains(sid) {
             forgotten.insert(sid)
@@ -153,6 +160,7 @@ public final class PanelStore {
             setupPending = false
             if !next.access.ready { showSetup() }
         }
+        if wasInCall, !inCall { Task { await installUnattended() } }
         if previous.access.microphone != next.access.microphone { asking.remove(.microphone) }
         if previous.access.systemAudio != next.access.systemAudio { asking.remove(.systemAudio) }
         if previous.access.screen != next.access.screen { asking.remove(.screen) }
@@ -347,14 +355,24 @@ public final class PanelStore {
     /// Where a failed update's log is, for the Show log link.
     public var updateLog: String? { updates?.logPath }
 
-    /// Shows the Update row when the clone's remote has a newer release. `Updater` asks the remote at most once a day,
-    /// so this is cheap to call often.
+    /// Shows the Update row when there is a newer release, and with `auto_update` on starts it when it may run
+    /// unattended. The updaters ask at most every few hours, so this is cheap to call often.
     public func checkForUpdate() async {
         guard let updates, !isUpdating else { return }
         let newer = await updates.newerRelease(now: clock())
         guard !isUpdating else { return }
-        if let newer, update?.version == newer { return }
+        if let newer, update?.version == newer { return await installUnattended() }
         update = newer.map(UpdateNotice.available)
+        await installUnattended()
+    }
+
+    /// Starts an offered update with no click. A call defers it: `update(_:)` calls this again when the call ends. It
+    /// never retries a failure, which keeps the Failed row and its Try again.
+    private func installUnattended() async {
+        guard autoUpdate, let updates, case .available(let version)? = update, !failedReleases.contains(version), !inCall, !isBusy else { return }
+        guard await updates.mayInstallUnattended(version) else { return }
+        guard update == .available(version), !inCall, !isBusy else { return }
+        await startUpdate()
     }
 
     /// Starts the update job, or shows why it can't run now. The job rebuilds and restarts the app, so success ends
@@ -395,6 +413,7 @@ public final class PanelStore {
     }
 
     private func failUpdate(_ version: ReleaseVersion) {
+        failedReleases.insert(version)
         update = .failed(version, log: updates?.logPath ?? "")
         AccessibilityNotification.Announcement("Update failed").post()
     }

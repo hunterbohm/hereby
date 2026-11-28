@@ -168,3 +168,9 @@ def test_screen_context_must_be_true_or_false(tmp_path):
     assert load(write(tmp_path, 'screen_context = false')) is not None
     with pytest.raises(SettingsError, match='must be true or false'):
         load(write(tmp_path, 'screen_context = "no"'))
+
+
+def test_auto_update_must_be_true_or_false(tmp_path):
+    assert load(write(tmp_path, 'auto_update = false')) is not None
+    with pytest.raises(SettingsError, match='must be true or false'):
+        load(write(tmp_path, 'auto_update = "off"'))

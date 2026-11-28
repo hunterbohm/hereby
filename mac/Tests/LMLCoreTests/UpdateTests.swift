@@ -199,6 +199,7 @@ struct UpdaterTests {
                               root: root, runner: runner, uid: 501)
         #expect(await updates.newerRelease(now: Date()) == nil)
         #expect(await runner.commands.isEmpty)
+        #expect(await !updates.mayInstallUnattended(ReleaseVersion(2, 14, 0)))
         await #expect(throws: UpdateRefusal.noCheckout) { try await updates.startUpdate(to: ReleaseVersion(2, 14, 0), inCall: false) }
     }
 

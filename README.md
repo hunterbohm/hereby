@@ -62,12 +62,10 @@ Check the build with `~/Applications/LiveMeetingListener.app/Contents/MacOS/lml 
 
 ## Update it
 
-About once a day the app checks for a newer release. When one is out, the menu bar panel shows "Update to v2.14.0" at the bottom of its list. Nothing pops up. Click it when you are not on a call; it will not start during one.
+- **A downloaded app** checks for a newer release every six hours and installs it by itself when you are not on a call. A release that comes out during a call waits until the call ends. It fetches the new release's zip, checks it is signed with the app's update key and by the same developer, and that Apple notarized it, then swaps it in and restarts the recorder. Permissions carry over, because every release has the same identity. To install updates only when you click, set `auto_update = false` in `recorder.toml`; the panel then shows "Update to v2.14.0" at the bottom of its list. The same link comes back if an install fails, and that release is not tried again on its own.
+- **An app you built** checks about once a day and never installs by itself: the panel shows "Update to v2.14.0" at the bottom of its list. Nothing pops up. Click it when you are not on a call; it will not start during one. It remembers the folder you built it from and asks the place you cloned it from. The update downloads the release into that folder, builds it, and restarts the recorder. It will not start if you changed files in that folder, or if the folder is not on a release (for example, you are working on a branch). To update by hand instead, run `git fetch --tags`, `git checkout` the new tag, then `mac/scripts/build-app.sh`.
 
-- **A downloaded app** fetches the new release's zip, checks it is signed with the app's update key and by the same developer, and that Apple notarized it, then swaps it in and restarts the recorder. Permissions carry over, because every release has the same identity.
-- **An app you built** remembers the folder you built it from and asks the place you cloned it from. The update downloads the release into that folder, builds it, and restarts the recorder. It will not start if you changed files in that folder, or if the folder is not on a release (for example, you are working on a branch). To update by hand instead, run `git fetch --tags`, `git checkout` the new tag, then `mac/scripts/build-app.sh`.
-
-The panel says why when it will not start. If an update fails, the panel shows where its log is: `~/Library/Application Support/LiveMeetingListener/update/update.log`.
+The panel says why when an update will not start. If an update fails, the panel shows where its log is: `~/Library/Application Support/LiveMeetingListener/update/update.log`.
 
 Releases are made with `mac/scripts/release.sh`; `mac/RELEASING.md` has the one-time setup.
 

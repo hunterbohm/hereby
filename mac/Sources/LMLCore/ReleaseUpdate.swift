@@ -166,12 +166,16 @@ public enum ReleaseCommands {
     }
 }
 
-/// Offers and installs signed releases from the feed in the app's Info.plist. It checks the feed at most once a day.
+/// Offers and installs signed releases from the feed in the app's Info.plist. It checks the feed at most every six hours.
 /// An update downloads the zip, checks its Ed25519 signature against the app's update key, unpacks it, checks the
 /// app inside is this app at the offered version, signed by the same team and accepted by Gatekeeper, and only then
 /// starts the install job. Its files live in `<state root>/update`.
 public actor ReleaseUpdater: UpdateActions {
+    /// The feed is one small file, so it is asked four times a day, not once like the clone's remote: a fix reaches
+    /// installed apps within hours.
+    public static let checkInterval: TimeInterval = 6 * 60 * 60
     private struct Check: Codable { var checked_at: Date; var feed: ReleaseFeed? }
+    private struct Attempt: Codable { var version: ReleaseVersion }
 
     public nonisolated let logPath: String
     private let channel: ReleaseChannel
@@ -194,11 +198,14 @@ public actor ReleaseUpdater: UpdateActions {
 
     private var checkURL: URL { folder.appendingPathComponent("release-check.json") }
     private var work: URL { folder.appendingPathComponent("download") }
+    /// The release whose install job was last started. A job that installs restarts the app on that version; one that
+    /// fails leaves this, so it is not started again without a click.
+    private var attemptURL: URL { folder.appendingPathComponent("attempt.json") }
 
-    /// Like the clone updater: one ask a day across restarts, and a failed ask counts.
+    /// Like the clone updater, but every six hours: one ask per interval across restarts, and a failed ask counts.
     public func newerRelease(now: Date) async -> ReleaseVersion? {
         if let last = try? JSON.read(Check.self, from: checkURL), last.checked_at <= now,
-           now.timeIntervalSince(last.checked_at) < Updater.checkInterval {
+           now.timeIntervalSince(last.checked_at) < Self.checkInterval {
             return last.feed?.offer(current: channel.current, system: system)
         }
         return await fetchFeed(now: now)?.offer(current: channel.current, system: system)
@@ -225,6 +232,7 @@ public actor ReleaseUpdater: UpdateActions {
             try? FileManager.default.removeItem(at: installer)
             try FileManager.default.copyItem(at: ReleaseCommands.installer(in: app), to: installer)
             let plist = ReleaseCommands.job(app: app, destination: channel.app, installer: installer, log: job.log, status: job.status)
+            try PrivateFiles.write(Attempt(version: version), to: attemptURL)
             try await job.launch(try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0))
         } catch let failure as UpdateFailure {
             throw failure
@@ -235,6 +243,12 @@ public actor ReleaseUpdater: UpdateActions {
     }
 
     public func updateProgress() async -> UpdateProgress { await job.progress() }
+
+    /// A failed download or check stops before the recorder does, so it may be tried again at the next launch; a job
+    /// that started for this version may not.
+    public func mayInstallUnattended(_ version: ReleaseVersion) async -> Bool {
+        (try? JSON.read(Attempt.self, from: attemptURL))?.version != version
+    }
 
     /// Downloads and checks the release; returns the unpacked app, ready to install.
     private func fetchAndCheck(_ feed: ReleaseFeed) async throws -> URL {

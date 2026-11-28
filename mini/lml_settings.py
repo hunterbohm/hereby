@@ -62,6 +62,8 @@ FIELDS = {
     'overlay_command': (_text, 'must be a string'),
     # The Mac's choice to send the screen with live questions.
     'screen_context': (lambda value: isinstance(value, bool), 'must be true or false'),
+    # The Mac's choice to install signed updates by itself.
+    'auto_update': (lambda value: isinstance(value, bool), 'must be true or false'),
     # What the meeting notetaker posts in a call's chat as it gets in, before it records (meeting_bot.py). Meet's chat
     # takes 500 characters.
     'notetaker_notice': (lambda value: _text(value) and len(value) <= 500, 'must be a string of at most 500 characters'),

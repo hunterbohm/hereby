@@ -193,17 +193,17 @@ struct ReleaseUpdaterTests {
                        downloads: downloads, uid: 501, system: SystemVersion(system)!)
     }
 
-    @Test func theFeedIsAskedAtMostOnceADayAndAFailedAskCounts() async throws {
+    @Test func theFeedIsAskedAtMostEverySixHoursAndAFailedAskCounts() async throws {
         let root = try folder()
         defer { try? FileManager.default.removeItem(at: root) }
         let downloads = FakeDownloads(feed: try feed(Data("zip".utf8)).encoded(), archive: Data())
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start) == ReleaseVersion(2, 14, 0))
-        #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start.addingTimeInterval(23 * 3600)) == ReleaseVersion(2, 14, 0))
+        #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start.addingTimeInterval(5 * 3600)) == ReleaseVersion(2, 14, 0))
         #expect(await downloads.feedRequests == 1)
         await downloads.set(feed: nil)
-        #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start.addingTimeInterval(25 * 3600)) == nil)
-        #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start.addingTimeInterval(26 * 3600)) == nil)
+        #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start.addingTimeInterval(7 * 3600)) == nil)
+        #expect(await updater(HybridRunner(), downloads, root: root).newerRelease(now: start.addingTimeInterval(8 * 3600)) == nil)
         #expect(await downloads.feedRequests == 2)
     }
 
@@ -241,6 +241,24 @@ struct ReleaseUpdaterTests {
         #expect(try String(contentsOf: installer, encoding: .utf8).contains("echo installed"))
         #expect(!FileManager.default.fileExists(atPath: state.appendingPathComponent("download/LiveMeetingListener.zip").path))
         #expect(await downloads.archiveRequests == 1)
+    }
+
+    @Test func aReleaseWhoseJobStartedIsNeverStartedUnattendedAgain() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try await releaseZip(in: root)
+        let downloads = FakeDownloads(feed: try feed(archive).encoded(), archive: archive)
+        let version = ReleaseVersion(2, 14, 0)
+        // A check that fails before launchd leaves the recorder running, so the next launch may try again.
+        let refused = updater(HybridRunner(["print": output("", status: 113), "spctl": output("rejected", status: 3)]), downloads, root: root)
+        await #expect(throws: ReleaseCheckFailure.self) { try await refused.startUpdate(to: version, inCall: false) }
+        #expect(await refused.mayInstallUnattended(version))
+        let updates = updater(HybridRunner(["print": output("", status: 113)]), downloads, root: root)
+        try await updates.startUpdate(to: version, inCall: false)
+        // A fresh updater, as after the job restarted the app, remembers the attempt.
+        let relaunched = updater(HybridRunner(), downloads, root: root)
+        #expect(await !relaunched.mayInstallUnattended(version))
+        #expect(await relaunched.mayInstallUnattended(ReleaseVersion(2, 14, 1)))
     }
 
     @Test func aCallOrARunningJobRefusesBeforeAnyDownload() async throws {

@@ -36,6 +36,7 @@ struct SettingsFileTests {
         #expect(settings.micOrder == ["Shure", "AirPods", "MacBook Pro Microphone"])
         #expect(settings.retentionDays == 14)
         #expect(settings.screenContext)
+        #expect(settings.autoUpdate)
     }
     @Test func theMiniSideKeysAreAcceptedForTheHelpersToRead() throws {
         #expect(try Settings(toml: "agent_command = 'claude -p --no-session-persistence --tools \"\"'\n").agentCommand == "claude -p --no-session-persistence --tools \"\"")
@@ -45,6 +46,11 @@ struct SettingsFileTests {
         #expect(Settings().screenContext)
         #expect(try Settings(toml: "screen_context = false").screenContext == false)
         #expect(throws: SettingsError.self) { try Settings(toml: "screen_context = \"no\"") }
+    }
+    @Test func autoUpdateIsOnUnlessTurnedOffAndMustBeTrueOrFalse() throws {
+        #expect(Settings().autoUpdate)
+        #expect(try Settings(toml: "auto_update = false").autoUpdate == false)
+        #expect(throws: SettingsError.self) { try Settings(toml: "auto_update = \"off\"") }
     }
     @Test func readsTheTOMLThatSettingsFilesUse() throws {
         let settings = try Settings(toml: """

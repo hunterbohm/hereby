@@ -1,7 +1,8 @@
 import SwiftUI
 import LMLCore
 
-/// A quiet line above the Home footer when a newer release is out. It never opens anything by itself; the update
+/// A quiet line above the Home footer when a newer release is out. It never opens anything by itself. A signed
+/// release with `auto_update` on starts by itself once no call is on and shows here as Updating; otherwise the update
 /// starts only from its link.
 struct UpdateRow: View {
     let store: PanelStore

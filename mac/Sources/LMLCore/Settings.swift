@@ -34,6 +34,8 @@ public struct Settings: Sendable, Equatable {
     /// Sends a picture of the screen with every live question, so answers can use what is on it. Read screen sends one
     /// either way.
     public var screenContext = true
+    /// A signed release installs a newer signed release by itself when no call is on. False leaves the Update link.
+    public var autoUpdate = true
     public init() {}
 
     public var mini: Mini? { sshHost.map { Mini(host: $0, root: storageRoot) } }
@@ -84,7 +86,7 @@ public struct Settings: Sendable, Equatable {
         "meeting_apps": .list, "mic_apps": .list, "mic_order": .list, "retention_days": .days, "done_command": .text,
         "agent_command": .text, "meeting_notes": .text, "calendar_collector": .text, "project_map": .text,
         "overlay_toggle_key": .shortcut, "overlay_say_key": .shortcut, "overlay_command": .text,
-        "screen_context": .flag,
+        "screen_context": .flag, "auto_update": .flag,
         // The mini's meeting notetaker reads it; the Mac only checks it is text.
         "notetaker_notice": .text
     ]
@@ -107,6 +109,7 @@ public struct Settings: Sendable, Equatable {
             case ("overlay_say_key", .string(let text)): overlaySayKey = Shortcut.parse(text) ?? nil
             case ("overlay_command", .string(let command)): overlayCommand = command
             case ("screen_context", .bool(let on)): screenContext = on
+            case ("auto_update", .bool(let on)): autoUpdate = on
             default: break
             }
         }

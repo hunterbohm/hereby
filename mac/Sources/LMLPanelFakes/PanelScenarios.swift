@@ -179,6 +179,15 @@ public enum PanelScenarios {
             if name != "idle-update" { await store.startUpdate() }
             list.append(PanelScenario(name: name, recorder: FakeRecorder(snapshot), store: store))
         }
+        // auto_update on: the check alone starts the install, with no click.
+        let autoSnapshot = RecorderSnapshot(feed: idleFeed)
+        let auto = PanelStore(snapshot: autoSnapshot, actions: FakeRecorder(autoSnapshot), clock: { idleNow }, updates: FakeUpdates(),
+                              updatePoll: .seconds(3600), autoUpdate: true, openURL: { _ in })
+        auto.timeZone = zone
+        auto.locale = locale
+        Task { await auto.checkForUpdate() }
+        while auto.update != .updating(ReleaseVersion(2, 14, 0)) { await Task.yield() }
+        list.append(PanelScenario(name: "idle-update-auto", recorder: FakeRecorder(autoSnapshot), store: auto))
         await add("idle-start-failed", RecorderSnapshot(feed: idleFeed), now: idleNow) { fake, store in
             fake.failCalls(true)
             await store.perform(.startInPerson)

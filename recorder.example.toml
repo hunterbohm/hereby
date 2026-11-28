@@ -65,3 +65,8 @@ overlay_command = "~/.local/bin/hyprctl dispatch reserve right $HEREBY_OVERLAY_W
 # shared slide or a doc. The overlay is left out of the picture. Needs Screen Recording for LiveMeetingListener. The
 # Read screen button sends one even when this is false.
 screen_context = true
+
+# A downloaded (signed) release installs each newer signed release by itself, when no call is detected, recording,
+# paused or held; one that comes during a call waits for it to end. The recorder restarts on the new version. False
+# leaves the "Update to" link in the panel instead. An app built from a clone always updates from that link.
+auto_update = true

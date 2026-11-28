@@ -15,7 +15,8 @@ copies update to from the panel. A source build (`build-app.sh`) needs none of t
   `sh.hereby.recorder` at the version the feed names, its code signature is Apple-issued for the same team, and
   Gatekeeper accepts it. A stolen GitHub login alone cannot ship an update; it needs this key and the certificate.
 - **Feed.** `appcast.json`, a release asset next to the zip. Installed apps read
-  `https://github.com/<HEREBY_UPDATE_REPO>/releases/latest/download/appcast.json` about once a day.
+  `https://github.com/<HEREBY_UPDATE_REPO>/releases/latest/download/appcast.json` every six hours, and install a newer
+  release by themselves when no call is on (`auto_update = false` in `recorder.toml` leaves the panel's link instead).
 
 Why not Sparkle: the recorder runs as a launchd agent with KeepAlive, and an update must never cut off a recording.
 Sparkle relaunches the app through LaunchServices, which would start a second copy beside launchd's, and it knows
@@ -61,7 +62,7 @@ embedded and re-signed in a bundle that SwiftPM, not Xcode, builds.
 3. Installed apps only see a release on the public repo, because a private repo's downloads need a login. After the
    scanned public snapshot of the tag is pushed to the public repo and tagged there, run
    `infisical run -- mac/scripts/release.sh --public`. It uploads the same two files to the public release, marks it
-   latest, and from then on installed apps offer it within a day.
+   latest, and from then on installed apps install it within six hours, after any call that is on.
 
 ## The first signed install on a Mac that ran a source build
 

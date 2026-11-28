@@ -30,7 +30,8 @@ struct UsageError: Error {}
         let info = Bundle.main.infoDictionary, root = SessionPaths().root
         let updates: (any UpdateActions)? = ReleaseChannel(info: info, app: Bundle.main.bundleURL).map { ReleaseUpdater(channel: $0, root: root) }
             ?? UpdateCheckout(info: info).map { Updater(checkout: $0, root: root) }
-        PanelHost.start(model: model, actions: actions, hasMini: settings.mini != nil, overlay: OverlayOptions(settings), updates: updates)
+        PanelHost.start(model: model, actions: actions, hasMini: settings.mini != nil, overlay: OverlayOptions(settings), updates: updates,
+                        autoUpdate: settings.autoUpdate)
     }
     @MainActor static func outcome(_ args: [String]) async -> Int32 {
         do { try await execute(args); return 0 }

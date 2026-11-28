@@ -12,6 +12,7 @@ public final class FakeUpdates: UpdateActions {
         var progress: [UpdateProgress] = []
         var starts: [(ReleaseVersion, Bool)] = []
         var checks = 0
+        var unattended = true
     }
 
     private let state: Mutex<State>
@@ -22,6 +23,8 @@ public final class FakeUpdates: UpdateActions {
     public func set(newer: ReleaseVersion?) { state.withLock { $0.newer = newer } }
     public func refuse(_ refusal: UpdateRefusal?) { state.withLock { $0.refusal = refusal } }
     public func failStart() { state.withLock { $0.startFails = true } }
+    /// Whether an update may start with no click; false is a source build's clone updater.
+    public func allowUnattended(_ allowed: Bool) { state.withLock { $0.unattended = allowed } }
     /// What each progress poll returns, in order; the last one repeats.
     public func progress(_ steps: UpdateProgress...) { state.withLock { $0.progress = steps } }
     public var starts: [(version: ReleaseVersion, inCall: Bool)] { state.withLock { $0.starts.map { (version: $0.0, inCall: $0.1) } } }
@@ -39,6 +42,8 @@ public final class FakeUpdates: UpdateActions {
         if let refusal { throw refusal }
         if fails { throw FakeFailure() }
     }
+
+    public func mayInstallUnattended(_ version: ReleaseVersion) async -> Bool { state.withLock { $0.unattended } }
 
     public func updateProgress() async -> UpdateProgress {
         state.withLock { state in
