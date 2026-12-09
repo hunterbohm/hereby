@@ -15,7 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def write(tmp_path, text):
-    file = tmp_path / 'recorder.toml'
+    file = tmp_path / 'settings.toml'
     file.write_text(text)
     return file
 
@@ -29,9 +29,22 @@ def test_a_missing_file_gives_the_defaults(tmp_path):
     assert settings.meeting_notes is None
 
 
-def test_the_file_lives_under_xdg_config_home_or_dot_config(tmp_path):
-    assert lml_settings.path({'XDG_CONFIG_HOME': str(tmp_path)}) == tmp_path / 'hereby/recorder.toml'
-    assert lml_settings.path({}) == Path.home() / '.config/hereby/recorder.toml'
+def test_the_file_lives_under_xdg_config_home_or_dot_config(tmp_path, monkeypatch):
+    assert lml_settings.path({'XDG_CONFIG_HOME': str(tmp_path)}) == tmp_path / 'hereby/settings.toml'
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    assert lml_settings.path({}) == tmp_path / 'home' / '.config/hereby/settings.toml'
+
+
+def test_an_install_from_before_the_rename_keeps_its_recorder_toml_until_settings_toml_exists(tmp_path):
+    folder = tmp_path / 'hereby'
+    folder.mkdir()
+    (folder / 'recorder.toml').write_text('retention_days = 3\n')
+    environ = {'XDG_CONFIG_HOME': str(tmp_path)}
+    assert lml_settings.path(environ) == folder / 'recorder.toml'
+    assert load(lml_settings.path(environ)).retention_days == 3
+    (folder / 'settings.toml').write_text('retention_days = 5\n')
+    assert lml_settings.path(environ) == folder / 'settings.toml'
+    assert load(lml_settings.path(environ)).retention_days == 5
 
 
 def test_load_reads_every_setting(tmp_path):
@@ -100,15 +113,15 @@ def test_a_file_that_is_not_toml_names_the_file(tmp_path):
 
 
 def test_the_example_file_parses_and_sets_every_setting():
-    values = tomllib.loads((REPO / 'recorder.example.toml').read_text())
+    values = tomllib.loads((REPO / 'settings.example.toml').read_text())
     assert set(values) == set(lml_settings.FIELDS)
-    assert load(REPO / 'recorder.example.toml').ssh_host == values['ssh_host']
+    assert load(REPO / 'settings.example.toml').ssh_host == values['ssh_host']
 
 
 def test_the_user_name_reaches_every_prompt(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
     (tmp_path / 'hereby').mkdir()
-    (tmp_path / 'hereby/recorder.toml').write_text('user_name = "Sam"\n')
+    (tmp_path / 'hereby/settings.toml').write_text('user_name = "Sam"\n')
     prompts = [lml_hermes.header(), any_answer.header(), live_answer.instructions(), live_meeting_nudge.instructions()]
     assert all('Sam' in prompt and '{user}' not in prompt for prompt in prompts)
 
@@ -143,7 +156,7 @@ def test_storage_root_is_where_the_mini_keeps_sessions(tmp_path, monkeypatch):
     monkeypatch.delenv('LML_ROOT')
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
     (tmp_path / 'hereby').mkdir()
-    (tmp_path / 'hereby/recorder.toml').write_text('storage_root = "/srv/meetings"\n')
+    (tmp_path / 'hereby/settings.toml').write_text('storage_root = "/srv/meetings"\n')
     assert lml_common.root_path() == Path('/srv/meetings')
     assert not lml_common.test_root('/srv/meetings') and lml_common.test_root('/srv/meetings-test')
 
@@ -158,7 +171,7 @@ def test_the_commands_report_a_bad_settings_file_instead_of_a_traceback(tmp_path
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
     monkeypatch.delenv('LML_ROOT')
     (tmp_path / 'hereby').mkdir()
-    (tmp_path / 'hereby/recorder.toml').write_text('retention_days = 0\n')
+    (tmp_path / 'hereby/settings.toml').write_text('retention_days = 0\n')
     monkeypatch.setattr('sys.argv', ['live_meeting_nudge'])
     assert live_meeting_nudge.main() == 1
     assert 'retention_days' in capsys.readouterr().err

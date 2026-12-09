@@ -42,7 +42,7 @@ def finish(session, state='closed', transcript=TRANSCRIPT):
 def settings_file(tmp_path, text):
     folder = tmp_path / 'xdg' / 'hereby'
     folder.mkdir(parents=True)
-    (folder / 'recorder.toml').write_text(text)
+    (folder / 'settings.toml').write_text(text)
 
 
 def done(size):
@@ -118,7 +118,7 @@ def test_a_failing_command_leaves_the_session_unprocessed_and_a_fixed_one_runs(t
     assert result.stderr.count('\n') == 1 and 'status 1' in result.stderr
     assert not (session / 'done.json').exists()
     command, recorded = recording_command(tmp_path)
-    settings_file_path = tmp_path / 'xdg' / 'hereby' / 'recorder.toml'
+    settings_file_path = tmp_path / 'xdg' / 'hereby' / 'settings.toml'
     settings_file_path.write_text(f'done_command = {json.dumps(command)}\n')
     assert done(size).returncode == 0
     assert recorded() == [[]] and (session / 'done.json').exists()

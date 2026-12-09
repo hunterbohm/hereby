@@ -44,13 +44,14 @@ public struct ReleaseVersion: Comparable, Hashable, Sendable, Codable, CustomStr
 
 public enum ReleaseTags {
     /// The releases in `git ls-remote --tags` output. A peeled line (`refs/tags/v2.13.0^{}`) names the same tag.
+    /// Only `v`-prefixed tags count: the update job checks out `refs/tags/v<version>`, so a bare `2.14.0` would fail there.
     public static func versions(lsRemote output: String) -> Set<ReleaseVersion> {
         Set(output.split(whereSeparator: \.isNewline).compactMap { line -> ReleaseVersion? in
             let fields = line.split(separator: "\t")
             guard fields.count == 2, fields[1].hasPrefix("refs/tags/") else { return nil }
             var name = fields[1].dropFirst("refs/tags/".count)
             if name.hasSuffix("^{}") { name = name.dropLast(3) }
-            return ReleaseVersion(tag: String(name))
+            return name.hasPrefix("v") ? ReleaseVersion(tag: String(name)) : nil
         })
     }
 
@@ -79,7 +80,7 @@ public struct UpdateCheckout: Sendable, Equatable {
 
 /// Why the Update button did not start an update.
 public enum UpdateRefusal: Error, Equatable, Sendable {
-    /// A call is recording, paused, held, or about to start; building restarts the recorder.
+    /// A call is recording, paused, held, or about to start; building restarts Hereby.
     case inCall
     /// The clone has uncommitted changes to tracked files, which a checkout could lose or refuse.
     case uncommitted
@@ -115,7 +116,7 @@ public protocol UpdateActions: Sendable {
     func updateProgress() async -> UpdateProgress
     /// Whether the panel may start this update with no click, when `auto_update` is on and no call is on. Only a signed
     /// release may, and only once per version, so an install that failed leaves the manual row instead of stopping and
-    /// restarting the recorder again at every launch.
+    /// restarting Hereby again at every launch.
     func mayInstallUnattended(_ version: ReleaseVersion) async -> Bool
 }
 
@@ -158,7 +159,7 @@ public enum UpdateCommands {
 
     /// Run by bash as `bash -c script hereby-update <clone> <tag> <status file>`. It lives in the job, not in the clone,
     /// because the checkout rewrites the clone's scripts while they run. build-app.sh refuses during a call and
-    /// restarts the recorder; the exit code lands in the status file for the panel.
+    /// restarts Hereby; the exit code lands in the status file for the panel.
     public static let script = """
         clone="$1" tag="$2" status_file="$3"
         finish() { code=$?; printf '%s\\n' "$code" > "$status_file"; printf 'Finished %s with exit %s\\n' "$(date)" "$code"; }
@@ -171,7 +172,7 @@ public enum UpdateCommands {
         mac/scripts/build-app.sh
         """
 
-    /// A one-shot LaunchAgent, so the update outlives the recorder that build-app.sh stops: a child of the recorder's
+    /// A one-shot LaunchAgent, so the update outlives the Hereby process that build-app.sh stops: a child of Hereby's
     /// own job would be killed with it. It is not in ~/Library/LaunchAgents, so it never runs again at login.
     public static func job(checkout: URL, version: ReleaseVersion, log: URL, status: URL) -> [String: Any] {
         [

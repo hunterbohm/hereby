@@ -1,12 +1,12 @@
 #!/bin/bash
-# Usage: smoke-run.sh [LML_BINARY]
-# Runs `lml run --test` under the AppKit loop with synthesized audio files (no microphone, no system audio,
+# Usage: smoke-run.sh [HEREBY_BINARY]
+# Runs `hereby run --test` under the AppKit loop with synthesized audio files (no microphone, no system audio,
 # nothing played aloud), once to --duration and once stopped by SIGTERM, and checks each session closed with rows.
 # A third run, offline, pauses and then stops over the control socket and checks that Stop ends the pause.
 set -euo pipefail
 package_dir="$(cd "$(dirname "$0")/.." && pwd)"
-lml="${1:-$package_dir/.build/debug/lml}"
-work="$(mktemp -d /tmp/lml-smoke.XXXXXX)"
+lml="${1:-$package_dir/.build/debug/hereby}"
+work="$(mktemp -d /tmp/hereby-smoke.XXXXXX)"
 cleanup() {
     for root in "$work"/run-*; do
         for socket in "$root"/ssh-*; do

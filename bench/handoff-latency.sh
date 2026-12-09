@@ -27,7 +27,7 @@ probe() {
     local mode="$1" checkout="$2" label="$3" work
     work="$(mktemp -d "$out/run.XXXXXX")"
     mkdir -p "$work/xdg/hereby" "$work/mini-root"
-    printf 'done_command = "hermes cron run listener-meeting-processing"\n' > "$work/xdg/hereby/recorder.toml"
+    printf 'done_command = "hermes cron run listener-meeting-processing"\n' > "$work/xdg/hereby/settings.toml"
     LML_PROBE_MODE="$mode" LML_PROBE_LABEL="$label" LML_PROBE_WORK="$work" LML_PROBE_STAMP="$work/stamp" LML_PROBE_OUT="$out/latency.txt" \
         LML_PROBE_MINI="$checkout/mini" LML_PROBE_STUB="$out/stamp.py" LML_ROOT="$work/mini-root" XDG_CONFIG_HOME="$work/xdg" \
         PATH="$out/bin:$PATH" run_probe "$checkout" --skip-build >"$work/log" 2>&1 || { cat "$work/log" >&2; exit 1; }

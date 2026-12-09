@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 
-/// The recorder loop's current step and when it entered it, readable from a thread outside the main actor.
+/// The `Recorder` loop's current step and when it entered it, readable from a thread outside the main actor.
 /// Time is uptime, which stops while the Mac sleeps, so a sleep never reads as a stall.
 public final class LoopWatch: Sendable {
     public struct Stall: Equatable, Sendable {

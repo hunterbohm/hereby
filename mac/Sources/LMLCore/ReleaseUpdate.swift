@@ -147,7 +147,7 @@ public enum ReleaseCommands {
         LML_APP_DESTINATION="$destination" /bin/bash "$installer" "$app"
         """
 
-    /// A one-shot LaunchAgent like the clone updater's, so the install outlives the recorder it stops.
+    /// A one-shot LaunchAgent like the clone updater's, so the install outlives the Hereby process it stops.
     public static func job(app: URL, destination: URL, installer: URL, log: URL, status: URL) -> [String: Any] {
         [
             "Label": UpdateCommands.label,
@@ -244,7 +244,7 @@ public actor ReleaseUpdater: UpdateActions {
 
     public func updateProgress() async -> UpdateProgress { await job.progress() }
 
-    /// A failed download or check stops before the recorder does, so it may be tried again at the next launch; a job
+    /// A failed download or check stops before Hereby does, so it may be tried again at the next launch; a job
     /// that started for this version may not.
     public func mayInstallUnattended(_ version: ReleaseVersion) async -> Bool {
         (try? JSON.read(Attempt.self, from: attemptURL))?.version != version
@@ -254,7 +254,7 @@ public actor ReleaseUpdater: UpdateActions {
     private func fetchAndCheck(_ feed: ReleaseFeed) async throws -> URL {
         try? FileManager.default.removeItem(at: work)
         try PrivateFiles.directory(work)
-        let archive = work.appendingPathComponent("LiveMeetingListener.zip")
+        let archive = work.appendingPathComponent("Hereby.zip")
         try await downloads.download(from: feed.url, to: archive)
         let data = try Data(contentsOf: archive, options: .mappedIfSafe)
         guard data.count == feed.length else { throw ReleaseCheckFailure.length(expected: feed.length, got: data.count) }

@@ -43,26 +43,26 @@ def test_healthy_heartbeat_sends_nothing(root, now):
 
 
 def test_missing_heartbeat_alerts_once_per_meeting(root, now):
-    assert check(root, now) == 'Recorder problem before Budget sync at 10:20 AM: the recorder on the MacBook has not checked in.'
+    assert check(root, now) == 'Hereby problem before Budget sync at 10:20 AM: Hereby on the MacBook has not checked in.'
     assert check(root, now + timedelta(minutes=1)) == ''
     schedule(root, now, call(now), call(now, 'later', minutes=8, title='Kim intro'))
     assert check(root, now + timedelta(minutes=1)) == (
-        'Recorder problem before Kim intro at 10:23 AM: the recorder on the MacBook has not checked in.')
+        'Hereby problem before Kim intro at 10:23 AM: Hereby on the MacBook has not checked in.')
 
 
 def test_stale_heartbeat_alerts_with_its_age(root, now):
     heartbeat(root, now, age=170)
     assert check(root, now) == ''
     heartbeat(root, now, age=7 * 60 + 10)
-    assert check(root, now) == ('Recorder problem before Budget sync at 10:20 AM: '
-                                'the recorder on the MacBook last checked in 7 minutes ago.')
+    assert check(root, now) == ('Hereby problem before Budget sync at 10:20 AM: '
+                                'Hereby on the MacBook last checked in 7 minutes ago.')
 
 
 @pytest.mark.parametrize('changes,missing', [({'mic_ok': False}, 'microphone'), ({'audio_ok': False}, 'system audio'),
                                              ({'mic_ok': False, 'audio_ok': False}, 'microphone or system audio')])
 def test_missing_access_alerts(root, now, changes, missing):
     heartbeat(root, now, **changes)
-    assert check(root, now) == f'Recorder problem before Budget sync at 10:20 AM: the recorder has no {missing} access.'
+    assert check(root, now) == f'Hereby problem before Budget sync at 10:20 AM: Hereby has no {missing} access.'
 
 
 def test_meeting_without_a_call_link_never_alerts(root, now):
@@ -75,14 +75,14 @@ def test_meeting_without_a_call_link_never_alerts(root, now):
 @pytest.mark.parametrize('minutes,alerts', [(0, False), (0.5, True), (10, True), (10.5, False), (-5, False)])
 def test_only_calls_starting_within_ten_minutes(root, now, minutes, alerts):
     schedule(root, now, call(now, minutes=minutes))
-    assert check(root, now).startswith('Recorder problem before') == alerts
+    assert check(root, now).startswith('Hereby problem before') == alerts
 
 
 def test_dry_run_prints_and_keeps_no_state(root, now, capsys):
     before = sorted(p.name for p in root.iterdir())
     assert check(root, now, dry_run=True) == ''
-    assert capsys.readouterr().err == ('[ALERT WOULD SEND] Recorder problem before Budget sync at 10:20 AM: '
-                                       'the recorder on the MacBook has not checked in.\n')
+    assert capsys.readouterr().err == ('[ALERT WOULD SEND] Hereby problem before Budget sync at 10:20 AM: '
+                                       'Hereby on the MacBook has not checked in.\n')
     assert sorted(p.name for p in root.iterdir()) == before
     assert check(root, now) != ''
 
@@ -111,7 +111,7 @@ def test_main_prints_the_alert_and_print_flag_only_previews_it(tmp_path, monkeyp
         return subprocess.run([sys.executable, str(MINI / 'live_meeting_health.py'), *args], capture_output=True, text=True, timeout=20)
     preview = run('--print')
     assert (preview.returncode, preview.stdout) == (0, '')
-    assert preview.stderr.startswith('[ALERT WOULD SEND] Recorder problem before Budget sync at ')
+    assert preview.stderr.startswith('[ALERT WOULD SEND] Hereby problem before Budget sync at ')
     assert not (root / 'health.json').exists()
     sent = run()
     assert (sent.returncode, sent.stdout, sent.stderr) == (0, preview.stderr.removeprefix('[ALERT WOULD SEND] '), '')
@@ -125,8 +125,8 @@ def underway_call(now, minutes_ago, **changes):
 def test_call_underway_with_no_recording_alerts_once(root, now):
     heartbeat(root, now)
     schedule(root, now, underway_call(now, 4))
-    assert check(root, now) == ('The recorder is not recording Kim weekly (started 10:11 AM): no session is running. '
-                                "If you are on the call, press Start in the recorder's menu bar.")
+    assert check(root, now) == ('Hereby is not recording Kim weekly (started 10:11 AM): no session is running. '
+                                "If you are on the call, press Start in Hereby's menu bar.")
     assert check(root, now + timedelta(minutes=1)) == ''
 
 
@@ -166,8 +166,8 @@ def test_call_underway_without_a_link_never_alerts(root, now):
 def test_recording_without_mic_audio_alerts_once_per_session(root, now):
     schedule(root, now, call(now, minutes=60))
     heartbeat(root, now, state='recording', sid='s1', mic_ok=False)
-    assert check(root, now) == ('The recorder is recording but is getting no microphone audio. '
-                                "Check the input device in Sound settings, or press Stop and then Start in the recorder's menu bar.")
+    assert check(root, now) == ('Hereby is recording but is getting no microphone audio. '
+                                "Check the input device in Sound settings, or press Stop and then Start in Hereby's menu bar.")
     assert check(root, now + timedelta(minutes=1)) == ''
     heartbeat(root, now, state='recording', sid='s2', mic_ok=False)
     assert 'no microphone audio' in check(root, now)

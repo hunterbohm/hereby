@@ -170,7 +170,7 @@ public struct PanelAgendaItem: Codable, Sendable, Equatable {
     public var start: Date
     public var end: Date
     public var meetingURL: String?
-    /// A call or an event with other people, so the recorder would pick it up.
+    /// A call or an event with other people, so Hereby would pick it up.
     public var meeting: Bool
     /// The calendar event's key (see `PanelMeeting.key`).
     public var key: String?
@@ -204,7 +204,7 @@ public struct PanelFeed: Codable, Sendable, Equatable {
     }
 }
 
-/// A macOS privacy permission the recorder uses.
+/// A macOS privacy permission Hereby uses.
 public enum Permission: String, Sendable, CaseIterable {
     case microphone, systemAudio, screen
 }
@@ -219,7 +219,7 @@ public enum Grant: String, Sendable {
     case restart
 }
 
-/// The recorder's permissions, read without prompting.
+/// Hereby's permissions, read without prompting.
 public struct AccessState: Equatable, Sendable {
     public var microphone: Grant
     public var systemAudio: Grant
@@ -301,7 +301,7 @@ public struct LiveAskRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// What the menu bar panel can ask the recorder to do (PLAN.md contract C7).
+/// What the menu bar panel can ask Hereby to do (PLAN.md contract C7).
 public protocol RecorderActions: Sendable {
     func pause() async throws
     func resume() async throws
@@ -319,14 +319,14 @@ public protocol RecorderActions: Sendable {
     func hermesOptIn(key: String) async throws
     func hermesOptOut(key: String) async throws
     func hermesChat(key: String, on: Bool) async throws
-    /// Asks macOS for `permission` from the recorder's own process, so System Settings lists this app and not a
-    /// terminal. Returns once the prompt is answered. Already asked, it shows nothing; either way the recorder rereads
+    /// Asks macOS for `permission` from Hereby's own process, so System Settings lists this app and not a
+    /// terminal. Returns once the prompt is answered. Already asked, it shows nothing; either way Hereby rereads
     /// its permissions every second for a few minutes, so a switch flipped in System Settings shows at once.
     func requestAccess(_ permission: Permission) async
-    /// The setup window opened or closed. While it is open the recorder rereads its permissions every second, however
+    /// The setup window opened or closed. While it is open Hereby rereads its permissions every second, however
     /// long the user takes in System Settings.
     func setupWindow(open: Bool)
-    /// Quits the recorder so launchd starts it again: a Screen Recording grant made while it runs reaches it only then.
+    /// Quits Hereby so launchd starts it again: a Screen Recording grant made while it runs reaches it only then.
     func restart() async throws
 }
 

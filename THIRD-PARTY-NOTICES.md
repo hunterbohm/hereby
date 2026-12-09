@@ -1,10 +1,10 @@
 # Third-party notices
 
-Hereby Recorder is MIT licensed (see `LICENSE`). Speaker labeling uses the library and models below. Their license texts and the attribution their owners ask for are here. Nothing below is committed to this repository except this text: the library is fetched by Swift Package Manager at the pinned version, and the models are downloaded to the user's Mac on first use.
+Hereby is MIT licensed (see `LICENSE`). Speaker labeling uses the library and models below. Their license texts and the attribution their owners ask for are here. Nothing below is committed to this repository except this text: the library is fetched by Swift Package Manager at the pinned version, and the models are downloaded to the user's Mac on first use.
 
 ## FluidAudio 0.17.7
 
-- What it is: a Swift library for on-device speech and audio models on Apple platforms. The recorder uses its offline speaker diarization to label who spoke when on the other side of a call.
+- What it is: a Swift library for on-device speech and audio models on Apple platforms. Hereby uses its offline speaker diarization to label who spoke when on the other side of a call.
 - Source: https://github.com/FluidInference/FluidAudio
 - Pinned version: 0.17.7 (tag `v0.17.7`, commit `503b4bd1bbf7220882de39fe8ae6716aae4132da`), set in `mac/Package.swift` and `mac/Package.resolved`.
 - License: Apache License 2.0. License text read from `LICENSE` at that tag: https://github.com/FluidInference/FluidAudio/blob/v0.17.7/LICENSE

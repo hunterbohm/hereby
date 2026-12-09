@@ -29,26 +29,26 @@ def write(tmp_path, name, text):
 
 
 def test_no_calendars_are_named_by_default(tmp_path):
-    assert load(tmp_path / 'hereby/recorder.toml').calendars == ()
+    assert load(tmp_path / 'hereby/settings.toml').calendars == ()
 
 
-def test_calendars_in_recorder_toml_are_normalised(tmp_path):
-    file = write(tmp_path, 'hereby/recorder.toml', 'calendars = [" Ana@Example.test ", "bo@example.test", "ana@example.test"]\n')
+def test_calendars_in_settings_toml_are_normalised(tmp_path):
+    file = write(tmp_path, 'hereby/settings.toml', 'calendars = [" Ana@Example.test ", "bo@example.test", "ana@example.test"]\n')
     assert load(file).calendars == ('ana@example.test', 'bo@example.test')
 
 
 @pytest.mark.parametrize('value', ['"ana@example.test"', '["ana@example.test", 7]', '["not-an-address"]'])
 def test_a_bad_calendars_value_names_its_field(tmp_path, value):
-    file = write(tmp_path, 'hereby/recorder.toml', f'calendars = {value}\n')
+    file = write(tmp_path, 'hereby/settings.toml', f'calendars = {value}\n')
     with pytest.raises(SettingsError, match='calendars'):
         load(file)
 
 
 def test_config_json_calendars_name_no_one(tmp_path):
     write(tmp_path, 'live-meeting/config.json', json.dumps({'calendars': ['old@example.test']}))
-    assert load(tmp_path / 'hereby/recorder.toml').calendars == ()
-    assert load(write(tmp_path, 'hereby/recorder.toml', 'retention_days = 7\n')).calendars == ()
-    assert load(write(tmp_path, 'hereby/recorder.toml', 'calendars = ["New@example.test"]\n')).calendars == ('new@example.test',)
+    assert load(tmp_path / 'hereby/settings.toml').calendars == ()
+    assert load(write(tmp_path, 'hereby/settings.toml', 'retention_days = 7\n')).calendars == ()
+    assert load(write(tmp_path, 'hereby/settings.toml', 'calendars = ["New@example.test"]\n')).calendars == ('new@example.test',)
 
 
 def test_collector_fetches_the_configured_calendars_and_restores_its_own(monkeypatch):
@@ -75,7 +75,7 @@ def test_tick_reads_the_calendars_from_the_settings_file_and_lists_a_second_acco
             'attendees': [{'email': 'ana@example.test', 'name': 'Ana'}, {'email': 'kim@client.test', 'name': 'Kim'}],
             'start': (now + timedelta(minutes=5)).isoformat(), 'end': (now + timedelta(minutes=35)).isoformat()}]
     monkeypatch.setattr(live_meeting_brief, 'collectors', lambda collector: fake_collector(fetched, raw))
-    write(tmp_path, 'xdg/hereby/recorder.toml', 'calendar_collector = "~/collect.py"\ncalendars = ["ana@example.test", "bo@example.test"]\n')
+    write(tmp_path, 'xdg/hereby/settings.toml', 'calendar_collector = "~/collect.py"\ncalendars = ["ana@example.test", "bo@example.test"]\n')
     run(root=root, now=now, runner=hermes)
     assert fetched == [['ana@example.test', 'bo@example.test']]
     saved = {e['key']: e for e in read_json(root / 'schedule.json')['events']}

@@ -21,11 +21,21 @@ STUBS = {
     'swift': LOGGING_STUB + '''case "$*" in
     *--show-bin-path*) echo "$STUB_BIN" ;;
     *) mkdir -p "$STUB_BIN"
-       for name in lml lml-mic; do printf '#!/bin/sh\\necho %s\\n' "$name" > "$STUB_BIN/$name"; chmod +x "$STUB_BIN/$name"; done
-       cp "$STUB_STATE/lml-release" "$STUB_BIN/lml-release" ;;
+       for name in hereby hereby-mic; do printf '#!/bin/sh\\necho %s\\n' "$name" > "$STUB_BIN/$name"; chmod +x "$STUB_BIN/$name"; done
+       cp "$STUB_STATE/hereby-release" "$STUB_BIN/hereby-release" ;;
 esac
 ''',
     'security': LOGGING_STUB + '''echo '  1) 0123456789ABCDEF "Developer ID Application: Example Co (ABCDE12345)"'
+''',
+    # The secret broker: fails unless STUB_SECRETS is set, so a machine's real `secrets` is never reached by a test.
+    'secrets': LOGGING_STUB + '''[ -n "${STUB_SECRETS:-}" ] || exit 1
+case "$4" in
+    HEREBY_SIGN_IDENTITY) echo "Developer ID Application: Example Co (ABCDE12345)" ;;
+    HEREBY_TEAM_ID) echo ABCDE12345 ;;
+    HEREBY_UPDATE_KEY) echo not-printed ;;
+    HEREBY_UPDATE_REPO) echo example/recorder ;;
+    *) exit 1 ;;
+esac
 ''',
     'codesign': LOGGING_STUB,
     'spctl': LOGGING_STUB,
@@ -39,7 +49,9 @@ fi
 esac
 ''',
 }
-RELEASE_TOOL = LOGGING_STUB + '''case "$1" in
+RELEASE_TOOL = LOGGING_STUB + '''# Like the real tool, it cannot sign without HEREBY_UPDATE_KEY in its environment.
+[ -n "${HEREBY_UPDATE_KEY:-}" ] || { echo "HEREBY_UPDATE_KEY is not set" >&2; exit 1; }
+case "$1" in
     public-key) echo PUBLICKEY= ;;
     feed) echo '{"version":"v2.14.0"}' ;;
     verify) echo ok ;;
@@ -53,9 +65,9 @@ SECRETS = {'HEREBY_SIGN_IDENTITY': IDENTITY, 'HEREBY_TEAM_ID': 'ABCDE12345', 'HE
 def box(tmp_path):
     package = tmp_path / 'pkg'
     (package / 'mac' / 'scripts').mkdir(parents=True)
-    for script in ('release.sh', 'assemble-app.sh', 'install-app.sh', 'install.sh'):
+    for script in ('release.sh', 'assemble-app.sh', 'install-app.sh', 'install.sh', 'migrate-names.sh'):
         shutil.copy(REPO / 'mac' / 'scripts' / script, package / 'mac' / 'scripts' / script)
-    for name in ('Info.plist', 'AppIcon.icns', 'LiveMeetingListener.entitlements'):
+    for name in ('Info.plist', 'AppIcon.icns', 'Hereby.entitlements'):
         shutil.copy(REPO / 'mac' / name, package / 'mac' / name)
     shutil.copytree(REPO / 'mac' / 'LaunchAgent', package / 'mac' / 'LaunchAgent')
     shutil.copytree(REPO / 'mac' / 'en.lproj', package / 'mac' / 'en.lproj')
@@ -74,8 +86,8 @@ def box(tmp_path):
         (tmp_path / 'bin' / name).write_text(text)
         (tmp_path / 'bin' / name).chmod(0o755)
     (tmp_path / 'state').mkdir()
-    (tmp_path / 'state' / 'lml-release').write_text(RELEASE_TOOL)
-    (tmp_path / 'state' / 'lml-release').chmod(0o755)
+    (tmp_path / 'state' / 'hereby-release').write_text(RELEASE_TOOL)
+    (tmp_path / 'state' / 'hereby-release').chmod(0o755)
     return tmp_path
 
 
@@ -99,9 +111,9 @@ def calls(box, tool=None):
 
 
 def released_app(box):
-    with zipfile.ZipFile(box / 'out' / 'LiveMeetingListener-v2.14.0.zip') as archive:
+    with zipfile.ZipFile(box / 'out' / 'Hereby-v2.14.0.zip') as archive:
         names = archive.namelist()
-        info = plistlib.loads(archive.read('LiveMeetingListener.app/Contents/Info.plist'))
+        info = plistlib.loads(archive.read('Hereby.app/Contents/Info.plist'))
     return names, info
 
 
@@ -110,8 +122,8 @@ def test_a_release_is_signed_inside_out_with_the_runtime_then_notarized_and_stap
     assert result.returncode == 0, result.stderr
     signs = [line for line in calls(box, 'codesign') if '--sign' in line]
     assert len(signs) == 2
-    assert signs[0].endswith('Contents/Helpers/lml-mic') and '--identifier sh.hereby.recorder.mic' in signs[0]
-    assert signs[1].endswith('LiveMeetingListener.app') and '--entitlements' in signs[1] and '--identifier sh.hereby.recorder ' in signs[1]
+    assert signs[0].endswith('Contents/Helpers/hereby-mic') and '--identifier sh.hereby.recorder.mic' in signs[0]
+    assert signs[1].endswith('Hereby.app') and '--entitlements' in signs[1] and '--identifier sh.hereby.recorder ' in signs[1]
     for line in signs:
         assert '--options runtime' in line and '--timestamp' in line and IDENTITY in line
     verify = [line for line in calls(box, 'codesign') if '--verify' in line]
@@ -132,12 +144,13 @@ def test_the_released_app_carries_its_feed_key_team_and_installers(box):
     assert info['HerebyTeamID'] == 'ABCDE12345'
     assert info['CFBundleIdentifier'] == 'sh.hereby.recorder' and info['CFBundleShortVersionString'] == 'v2.14.0'
     assert 'HerebyCheckout' not in info
-    for path in ('Contents/Helpers/lml-mic', 'Contents/Resources/scripts/install-app.sh', 'Contents/Resources/scripts/install.sh',
-                 'Contents/Resources/LaunchAgent/sh.hereby.recorder.plist', 'Contents/MacOS/lml',
+    for path in ('Contents/Helpers/hereby-mic', 'Contents/Resources/scripts/install-app.sh', 'Contents/Resources/scripts/install.sh',
+                 'Contents/Resources/scripts/migrate-names.sh',
+                 'Contents/Resources/LaunchAgent/sh.hereby.recorder.plist', 'Contents/MacOS/hereby',
                  'Contents/Resources/en.lproj/InfoPlist.strings'):
-        assert 'LiveMeetingListener.app/' + path in names
-    feed = [line for line in calls(box, 'lml-release') if line.startswith('lml-release feed')]
-    assert feed and '--url https://github.com/example/recorder/releases/download/v2.14.0/LiveMeetingListener-v2.14.0.zip' in feed[0]
+        assert 'Hereby.app/' + path in names
+    feed = [line for line in calls(box, 'hereby-release') if line.startswith('hereby-release feed')]
+    assert feed and '--url https://github.com/example/recorder/releases/download/v2.14.0/Hereby-v2.14.0.zip' in feed[0]
     assert '--minimum-system 26.0' in feed[0]
     assert (box / 'out' / 'appcast.json').read_text().strip() == '{"version":"v2.14.0"}'
 
@@ -147,7 +160,7 @@ def test_an_upload_goes_to_this_repo_and_public_also_to_the_update_repo(box):
     assert result.returncode == 0, result.stderr
     creates = [line for line in calls(box, 'gh') if line.startswith('gh release create')]
     assert len(creates) == 1 and '--repo example/private' in creates[0] and '--verify-tag' in creates[0]
-    assert 'LiveMeetingListener-v2.14.0.zip' in creates[0] and 'appcast.json' in creates[0]
+    assert 'Hereby-v2.14.0.zip' in creates[0] and 'appcast.json' in creates[0]
     (box / 'state' / 'calls').unlink()
     result = release(box, '--public')
     assert result.returncode == 0, result.stderr
@@ -168,15 +181,25 @@ def test_a_rejected_notarization_stops_before_the_zip(box):
     result = release(box, '--no-upload', STUB_NOTARY='Invalid')
     assert result.returncode == 1 and 'Invalid' in result.stderr
     assert any('notarytool log sub-1' in line for line in calls(box, 'xcrun'))
-    assert not (box / 'out' / 'LiveMeetingListener-v2.14.0.zip').exists()
+    assert not (box / 'out' / 'Hereby-v2.14.0.zip').exists()
     assert not any('stapler' in line for line in calls(box, 'xcrun'))
 
 
 @pytest.mark.parametrize('missing', ['HEREBY_SIGN_IDENTITY', 'HEREBY_TEAM_ID', 'HEREBY_UPDATE_KEY', 'HEREBY_UPDATE_REPO', 'HEREBY_NOTARY_PROFILE'])
 def test_a_missing_secret_refuses_before_building(box, missing):
     result = release(box, '--no-upload', **{missing: None})
-    assert result.returncode == 1 and missing in result.stderr and 'infisical run' in result.stderr
+    assert result.returncode == 1 and missing in result.stderr and 'secrets get --scope product-hereby' in result.stderr
     assert not calls(box, 'swift') and not calls(box, 'codesign')
+
+
+def test_secrets_not_in_the_environment_are_fetched_from_the_secret_broker(box):
+    unset = {name: None for name in SECRETS if name != 'HEREBY_NOTARY_PROFILE'}
+    result = release(box, '--no-upload', STUB_SECRETS='1', **unset)
+    assert result.returncode == 0, result.stderr
+    fetched = calls(box, 'secrets')
+    for name in unset:
+        assert f'secrets get --scope product-hereby {name}' in fetched
+    assert 'not-printed' not in result.stdout + result.stderr
 
 
 def test_an_identity_from_another_team_or_not_in_the_keychain_refuses(box):
@@ -207,12 +230,13 @@ def test_public_needs_the_upload(box):
 
 def test_the_downloaded_app_installs_its_agents_with_macos_tools_only(tmp_path):
     home = tmp_path / 'home'
-    resources = home / 'Applications' / 'LiveMeetingListener.app' / 'Contents' / 'Resources'
+    resources = home / 'Applications' / 'Hereby.app' / 'Contents' / 'Resources'
     (resources / 'scripts').mkdir(parents=True)
-    shutil.copy(REPO / 'mac' / 'scripts' / 'install.sh', resources / 'scripts' / 'install.sh')
+    for script in ('install.sh', 'migrate-names.sh'):
+        shutil.copy(REPO / 'mac' / 'scripts' / script, resources / 'scripts' / script)
     shutil.copytree(REPO / 'mac' / 'LaunchAgent', resources / 'LaunchAgent')
     contents = resources.parent
-    for path in (contents / 'MacOS' / 'lml', contents / 'Helpers' / 'lml-mic'):
+    for path in (contents / 'MacOS' / 'hereby', contents / 'Helpers' / 'hereby-mic'):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#!/bin/sh\n')
         path.chmod(0o755)
@@ -225,9 +249,9 @@ def test_the_downloaded_app_installs_its_agents_with_macos_tools_only(tmp_path):
     result = subprocess.run(['bash', str(resources / 'scripts' / 'install.sh')], capture_output=True, text=True, env=environment)
     assert result.returncode == 0, result.stderr
     agent = plistlib.loads((home / 'Library' / 'LaunchAgents' / 'sh.hereby.recorder.plist').read_bytes())
-    assert agent['ProgramArguments'] == [f'{home}/Applications/LiveMeetingListener.app/Contents/MacOS/lml', 'run']
-    assert agent['StandardOutPath'] == f'{home}/Library/Logs/LiveMeetingListener/stdout.log'
+    assert agent['ProgramArguments'] == [f'{home}/Applications/Hereby.app/Contents/MacOS/hereby', 'run']
+    assert agent['StandardOutPath'] == f'{home}/Library/Logs/Hereby/stdout.log'
     assert agent['KeepAlive'] is True and agent['Label'] == 'sh.hereby.recorder'
-    assert (home / 'Library' / 'Application Support' / 'LiveMeetingListener' / 'bin' / 'lml-mic').exists()
+    assert (home / 'Library' / 'Application Support' / 'Hereby' / 'bin' / 'hereby-mic').exists()
     used = (tmp_path / 'calls').read_text()
     assert 'swift' not in used and 'python3' not in used

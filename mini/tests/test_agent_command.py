@@ -39,7 +39,7 @@ def agent(tmp_path, monkeypatch):
     script = tmp_path / 'agent.py'
     script.write_text(AGENT)
     (tmp_path / 'xdg' / 'hereby').mkdir(parents=True)
-    (tmp_path / 'xdg' / 'hereby' / 'recorder.toml').write_text(f'agent_command = "{sys.executable} {script}"\n')
+    (tmp_path / 'xdg' / 'hereby' / 'settings.toml').write_text(f'agent_command = "{sys.executable} {script}"\n')
     monkeypatch.setenv('AGENT_SEEN', str(tmp_path / 'seen.txt'))
     monkeypatch.setenv('AGENT_PID', str(tmp_path / 'agent.pid'))
     return tmp_path
@@ -65,7 +65,7 @@ def test_without_agent_command_model_calls_still_go_to_hermes():
 
 
 def test_the_command_line_is_split_like_a_shell(agent):
-    (agent / 'xdg/hereby/recorder.toml').write_text('agent_command = \'claude -p --tools ""\'\n')
+    (agent / 'xdg/hereby/settings.toml').write_text('agent_command = \'claude -p --tools ""\'\n')
     assert lml_hermes.agent_command() == ['claude', '-p', '--tools', '']
 
 

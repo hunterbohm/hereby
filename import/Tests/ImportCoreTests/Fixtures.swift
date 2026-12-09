@@ -161,7 +161,7 @@ final class DocBuilder {
 }
 
 func temporaryDirectory() throws -> URL {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("lml-import-tests-\(UUID().uuidString)")
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("hereby-import-tests-\(UUID().uuidString)")
     try PrivateFiles.directory(url)
     return url
 }

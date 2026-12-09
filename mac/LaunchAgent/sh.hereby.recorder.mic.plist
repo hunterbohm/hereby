@@ -2,13 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>sh.hereby.recorder</string>
+    </array>
 	<key>Label</key>
 	<string>sh.hereby.recorder.mic</string>
 	<key>ProcessType</key>
 	<string>Background</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>__HOME__/Library/Application Support/LiveMeetingListener/bin/lml-mic</string>
+		<string>__HOME__/Library/Application Support/Hereby/bin/hereby-mic</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -18,8 +22,8 @@
 		<false/>
 	</dict>
 	<key>StandardOutPath</key>
-	<string>__HOME__/Library/Logs/LiveMeetingListener/mic.log</string>
+	<string>__HOME__/Library/Logs/Hereby/mic.log</string>
 	<key>StandardErrorPath</key>
-	<string>__HOME__/Library/Logs/LiveMeetingListener/mic.err</string>
+	<string>__HOME__/Library/Logs/Hereby/mic.err</string>
 </dict>
 </plist>

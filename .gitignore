@@ -11,3 +11,8 @@ __pycache__/
 .test-tmp/
 .pytest_cache/
 .test-deps/
+
+# Hereby for iPhone: the Xcode project is generated from ios/project.yml
+ios/Hereby.xcodeproj/
+ios/build/
+xcuserdata/

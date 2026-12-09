@@ -141,22 +141,26 @@ public actor SessionWriter {
             try handle.seekToEnd(); try handle.write(contentsOf: JSON.encoder().encode(row) + Data("\n".utf8)); try handle.synchronize(); try handle.close()
         } catch { try? handle.close(); throw error }
     }
-    public func snapshot(at now: Date) -> LiveSnapshot {
+    public func snapshot(at now: Date, includeFinals: Bool = true) -> LiveSnapshot {
         let since = now.addingTimeInterval(-900)
-        let visible = finals.filter { $0.ts1 >= since }
+        var visible: [TranscriptRow] = []
+        var seqHi = 0
+        for row in finals where row.ts1 >= since {
+            if let seq = row.seq, seq > seqHi { seqHi = seq }
+            if includeFinals { visible.append(row) }
+        }
         var partials: [String: TranscriptRow?] = [:]
         var speech: [String: [[Date]]] = [:]
         for channel in Channel.channels(for: meta.kind) {
             partials[channel.rawValue] = .some(partialResults[channel].flatMap(makeRow).flatMap { $0.ts1 >= since ? $0 : nil })
             speech[channel.rawValue] = (rings[channel] ?? EnergyRing()).intervals(since: since, through: now)
         }
-        return LiveSnapshot(sid: sid, at: now, seq_hi: visible.compactMap(\.seq).max() ?? 0, finals: visible, partials: partials, speech: speech)
+        return LiveSnapshot(sid: sid, at: now, seq_hi: seqHi, finals: visible, partials: partials, speech: speech)
     }
     public func publish(at now: Date, force: Bool = false) throws {
         guard !discarded, persisted, let directory else { return }
         if force || lastPublish == nil || now.timeIntervalSince(lastPublish!) >= 1 {
-            var live = snapshot(at: now)
-            live.finals = []
+            let live = snapshot(at: now, includeFinals: false)
             try PrivateFiles.write(live, to: directory.appendingPathComponent("live.json")); lastPublish = now
             finals.removeAll { $0.ts1 < now.addingTimeInterval(-1800) }
         }

@@ -526,7 +526,7 @@ def draw_sketch(room, model, job, cmd=None, drawn=None, clock=time.monotonic):
             return 'replaced'
         if not answer.get('ok'):
             raise ValueError(str(answer.get('error') or 'the picture was refused'))
-        room.send({'t': 'caption', 'state': 'done', 'detail': f"Drew {job['title']}"[:200], 'cmd': cmd})
+        room.send({'t': 'caption', 'state': 'done', 'detail': f"Drew {job['title']}"[:200], 'cmd': cmd, 'sketch': True})
         if drawn:
             drawn(job['n'])
         return 'drawn'
@@ -535,7 +535,7 @@ def draw_sketch(room, model, job, cmd=None, drawn=None, clock=time.monotonic):
         try:
             send(failed=reason[:80])
             room.send({'t': 'caption', 'state': 'failed', 'detail': f"Hermes could not draw {job['title']}. Say it again.",
-                       'cmd': cmd})
+                       'cmd': cmd, 'sketch': True})
         except (RoomError, OSError):
             pass
         return 'failed'
@@ -683,7 +683,7 @@ class Brain:
         if carried:
             # Said right after a command that changed a board, and carrying it on: it is not a command of its own (it has no
             # "Hermes" and may be no sentence), and it changes the item that command made, not a new one.
-            before = self.changed.get(carried)
+            before = self.changed.get(carried) or (record.get('board_changed') or {}).get(carried)
             if not before:
                 return None
             context = f'(this goes with the change just made for "{before}": change that same item or board, add no new one)'
@@ -734,9 +734,12 @@ class Brain:
         if result is None:
             return None
         if result['kind'] in ('new', 'edit') and not carried:
+            if not self.changed and record.get('board_changed'):
+                self.changed.update(record.get('board_changed') or {})
             self.changed[event.get('id')] = meeting_board.bare(text)[:200]
             for old in list(self.changed)[:-20]:
                 del self.changed[old]
+            self.update(board_changed=dict(self.changed))
         if result['kind'] in ('new', 'edit') and result.get('blocks'):
             self.last = {'board': result['board'], 'blocks': result['blocks'], 'text': meeting_board.bare(text)[:200]}
         elif result['kind'] == 'undo':

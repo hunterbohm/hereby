@@ -17,7 +17,7 @@ The moment a bot is let into a call it posts a notice in the meeting chat, whate
 back (`container/notice.mjs`). It records, listens for spoken commands and keeps the chat only once the chat shows the
 notice, and it never keeps a message typed before the notice. The mini dates the audio from when the notice went out. A try that fails is tried again 3 s and 10 s later, then every minute; after the third, `/status` shows
 `notice.state` as `failed` and the mini texts the owner once. `POST /bots` takes the words as `notice` (at most 500
-characters, from `notetaker_notice` in the mini's `recorder.toml`); without it the bot posts a neutral one that names
+characters, from `notetaker_notice` in the mini's `settings.toml`); without it the bot posts a neutral one that names
 nobody: "Hi, I'm an AI notetaker. I'm recording and transcribing this call for the person who invited me. If you'd
 rather not be recorded, ask them to remove me." In Meet the bot then pins it, since Meet shows someone who joins later
 only the chat that is pinned (`/status` shows `notice.pinned`). A pin that misses is tried twice more, 20 s apart; a
@@ -218,29 +218,28 @@ call (2026-11-22) one reported failed came up a minute or so later.
 
 ## Deploy
 
-From this folder, with a key that may edit this Worker as `CLOUDFLARE_API_TOKEN`:
+Merges to `main` that pass CI and touch `bot/` deploy automatically through `.github/workflows/deploy-bot.yml`:
+
+1. Loads `CLOUDFLARE_API_TOKEN`, `MEETING_BOT_TEST_API_TOKEN`, and `MEETING_BOT_API_TOKEN` after `npm ci --ignore-scripts` (directly from GitHub Secrets synced from Infisical, or dynamically via `bot/scripts/infisical-secrets.mjs` when `INFISICAL_TOKEN` is configured).
+2. Deploys the test copy (`bot/scripts/deploy.sh test`) and runs `bot/scripts/smoke-check.mjs --env test`. If the smoke check fails, the workflow rolls the test copy back to the previous commit and stops without touching production.
+3. Checks that no bot is currently in a call (`bot/scripts/cf-container.mjs active`), waiting up to 15 minutes if one is finishing.
+4. Deploys production (`bot/scripts/deploy.sh production`) and runs `bot/scripts/smoke-check.mjs --env production`. If that check fails, the workflow automatically rolls production back to the previous commit.
+
+You can also trigger a deploy or rollback manually from GitHub Actions (`Deploy Bot` -> `Run workflow`), or run the same deploy script locally with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` set:
 
 ```sh
-npx wrangler deploy --tag "$(git rev-parse HEAD)"
+bot/scripts/deploy.sh test
+bot/scripts/deploy.sh production
 ```
 
-The tag stamps the commit on the Worker version, which is how the vulnerability watcher on the mini reads which commit
-runs. The watcher's own deploy job (`vulnwatch.py deploy-run`) also labels each image with its commit and build time, so
-every deploy rolls out a new image it can name; a plain `wrangler deploy` that changes only the Worker reuses the cached
-image, and the watcher then cannot tell which commit the container runs. Prefer the watcher's job for a deploy by hand.
-A deploy leaves bots started in the last 4 hours alone (`rollout_active_grace_period`), so it never cuts a call, but its
-rollout then waits for them; deploy while no bot runs.
+`deploy.sh` labels each built image with its commit and build time, stamps the commit on the Worker version with `--tag`, waits for any in-progress rollout to settle, and verifies that Cloudflare started a new rollout. A deploy leaves bots started in the last 4 hours alone (`rollout_active_grace_period`), so it never cuts a call, and `deploy.sh production` also refuses while an active bot is running.
 
 ## Test copy
 
-`npx wrangler deploy --env test` deploys `hermes-meet-bot-test` (on its workers.dev address),
-made on 2026-11-13 for the watcher's check. It has its own container app, at most one bot, and its own `API_TOKEN`
-(Infisical `/agents` `MEETING_BOT_TEST_API_TOKEN`), and no Google secrets, so it cannot sign in as the notetaker.
-The watcher's check starts a bot there on a Zoom link with an id no meeting can have (`000000000`), follows its status
-until Zoom's own page refuses it (Chrome runs and drives the page, and the bot never starts a sign-in), and ends it.
+`bot/scripts/deploy.sh test` (or `npx wrangler deploy --env test`) deploys `hermes-meet-bot-test`.
+It has its own container app, at most one bot, and its own `API_TOKEN`, and no Google secrets, so it cannot sign in as the notetaker.
+`bot/scripts/smoke-check.mjs --env test` starts a bot there on a Zoom link with an id no meeting can have (`000000000`), follows its status until Zoom's own page refuses it (proving Chrome runs, drives the page, and never starts a sign-in), and deletes it.
 
 ## Security fixes
 
-The vulnerability watcher on the mini deploys its own merged security fixes: the test copy first, then the live bot,
-each checked, and the version from before put back when a check fails. It deploys the live bot only while no bot runs,
-and never while someone's change to files that ship waits on `main` undeployed.
+Merged security PRs land on `main` and flow through the same CI and `deploy-bot.yml` pipeline as any other change: test copy first, smoke-checked, then production when no bot is active, with automatic rollback on failure.

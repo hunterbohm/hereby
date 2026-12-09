@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "LiveMeetingListener",
+    name: "Hereby",
     platforms: [.macOS("26.0")],
     products: [
         .library(name: "LMLCore", targets: ["LMLCore"]),
         .library(name: "LMLPanel", targets: ["LMLPanel"]),
-        .executable(name: "lml", targets: ["lml"])
+        .executable(name: "hereby", targets: ["hereby"])
     ],
     dependencies: [
         .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.7")
@@ -16,12 +16,12 @@ let package = Package(
         .target(name: "LMLCore"),
         .target(name: "LMLPanel", dependencies: ["LMLCore"], exclude: ["STATES.md"]),
         .target(name: "LMLPanelFakes", dependencies: ["LMLCore", "LMLPanel"]),
-        .executableTarget(name: "lml", dependencies: ["LMLCore", "LMLPanel", .product(name: "FluidAudio", package: "FluidAudio")]),
-        .executableTarget(name: "lml-mic", dependencies: ["LMLCore"]),
-        .executableTarget(name: "lml-release", dependencies: ["LMLCore"]),
-        .executableTarget(name: "lml-panel-snapshots", dependencies: ["LMLCore", "LMLPanel", "LMLPanelFakes"]),
+        .executableTarget(name: "hereby", dependencies: ["LMLCore", "LMLPanel", .product(name: "FluidAudio", package: "FluidAudio")]),
+        .executableTarget(name: "hereby-mic", dependencies: ["LMLCore"]),
+        .executableTarget(name: "hereby-release", dependencies: ["LMLCore"]),
+        .executableTarget(name: "hereby-panel-snapshots", dependencies: ["LMLCore", "LMLPanel", "LMLPanelFakes"]),
         .testTarget(name: "LMLCoreTests", dependencies: ["LMLCore"], resources: [.copy("Fixtures")]),
-        .testTarget(name: "LMLRuntimeTests", dependencies: ["lml"]),
+        .testTarget(name: "LMLRuntimeTests", dependencies: ["hereby"]),
         .testTarget(name: "LMLPanelTests", dependencies: ["LMLCore", "LMLPanel", "LMLPanelFakes"])
     ]
 )

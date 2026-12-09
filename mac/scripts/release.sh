@@ -1,14 +1,15 @@
 #!/bin/bash
 # Builds the tagged HEAD as a signed, notarized release and publishes it. Usage: release.sh [--no-upload] [--public]
-# Run it on a Mac with the Developer ID certificate in its keychain, under `infisical run --` (see mac/RELEASING.md):
+# Run it on a Mac with the Developer ID certificate in its keychain, (see mac/RELEASING.md). Any of these not
+# already set are fetched with `secrets get --scope product-hereby` (the secret broker, /cli tier):
 #   HEREBY_SIGN_IDENTITY   the certificate's name, "Developer ID Application: <company> (<team id>)"
 #   HEREBY_TEAM_ID         the ten-character team id; updates must be signed by it
-#   HEREBY_UPDATE_KEY      the Ed25519 update key from `lml-release keygen`; every update zip is signed with it
+#   HEREBY_UPDATE_KEY      the Ed25519 update key from `hereby-release keygen`; every update zip is signed with it
 #   HEREBY_UPDATE_REPO     owner/name of the public repo whose releases the app downloads updates from
 #   Notarization, one of:  HEREBY_NOTARY_PROFILE (a `notarytool store-credentials` keychain profile), or
 #                          HEREBY_NOTARY_KEY (the App Store Connect API key's .p8 text), HEREBY_NOTARY_KEY_ID, HEREBY_NOTARY_ISSUER
 #   HEREBY_RELEASE_REPO    optional: owner/name to upload to first; defaults to this clone's GitHub repo
-# It writes LiveMeetingListener-<tag>.zip and appcast.json to HEREBY_RELEASE_OUT (default mac/.build/release-out/<tag>),
+# It writes Hereby-<tag>.zip and appcast.json to HEREBY_RELEASE_OUT (default mac/.build/release-out/<tag>),
 # then uploads both to the HEREBY_RELEASE_REPO release of the tag. --no-upload stops before uploading. --public also
 # uploads them to HEREBY_UPDATE_REPO's release of the same tag and marks it latest, which is when installed apps see it;
 # that tag must already exist there, on the scanned public snapshot of this commit.
@@ -35,6 +36,16 @@ if [[ -n "$(git -C "$package_dir" status --porcelain --untracked-files=no)" ]]; 
     printf 'Not releasing: the clone has uncommitted changes, so the build would not match %s.\n' "$version" >&2
     exit 1
 fi
+names=(HEREBY_SIGN_IDENTITY HEREBY_TEAM_ID HEREBY_UPDATE_KEY HEREBY_UPDATE_REPO)
+[[ -n "${HEREBY_NOTARY_PROFILE:-}" ]] || names+=(HEREBY_NOTARY_KEY HEREBY_NOTARY_KEY_ID HEREBY_NOTARY_ISSUER)
+if command -v secrets >/dev/null; then
+    for name in "${names[@]}"; do
+        [[ -n "${!name:-}" ]] && continue
+        value="$(secrets get --scope product-hereby "$name" 2>/dev/null)" || value=""
+        [[ -n "$value" ]] && export "$name=$value"
+    done
+    unset value
+fi
 missing=()
 for name in HEREBY_SIGN_IDENTITY HEREBY_TEAM_ID HEREBY_UPDATE_KEY HEREBY_UPDATE_REPO; do
     [[ -n "${!name:-}" ]] || missing+=("$name")
@@ -45,7 +56,7 @@ if [[ -z "${HEREBY_NOTARY_PROFILE:-}" ]]; then
     done
 fi
 if [[ ${#missing[@]} -gt 0 ]]; then
-    printf 'Not releasing: missing %s. Run it under `infisical run --`; see mac/RELEASING.md.\n' "${missing[*]}" >&2
+    printf 'Not releasing: missing %s. `secrets get --scope product-hereby` could not fetch them; see mac/RELEASING.md.\n' "${missing[*]}" >&2
     exit 1
 fi
 if [[ ! "$HEREBY_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then printf 'HEREBY_TEAM_ID is not a team id.\n' >&2; exit 1; fi
@@ -64,19 +75,19 @@ rm -rf "$out"
 mkdir -p "$out"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-app="$work/LiveMeetingListener.app"
-zip="$out/LiveMeetingListener-$version.zip"
+app="$work/Hereby.app"
+zip="$out/Hereby-$version.zip"
 feed_url="https://github.com/$HEREBY_UPDATE_REPO/releases/latest/download/appcast.json"
-download_url="https://github.com/$HEREBY_UPDATE_REPO/releases/download/$version/LiveMeetingListener-$version.zip"
+download_url="https://github.com/$HEREBY_UPDATE_REPO/releases/download/$version/Hereby-$version.zip"
 
 "$package_dir/scripts/assemble-app.sh" "$app" "$version"
 binary_dir="$(swift build --package-path "$package_dir" -c release --show-bin-path)"
-release_tool="$binary_dir/lml-release"
+release_tool="$binary_dir/hereby-release"
 
 # A downloaded app has no clone, so it carries what install.sh and the updater need.
 mkdir -p "$app/Contents/Helpers" "$app/Contents/Resources/scripts" "$app/Contents/Resources/LaunchAgent"
-cp "$binary_dir/lml-mic" "$app/Contents/Helpers/lml-mic"
-cp "$package_dir/scripts/install.sh" "$package_dir/scripts/install-app.sh" "$app/Contents/Resources/scripts/"
+cp "$binary_dir/hereby-mic" "$app/Contents/Helpers/hereby-mic"
+cp "$package_dir/scripts/install.sh" "$package_dir/scripts/install-app.sh" "$package_dir/scripts/migrate-names.sh" "$app/Contents/Resources/scripts/"
 cp "$package_dir"/LaunchAgent/*.plist "$app/Contents/Resources/LaunchAgent/"
 chmod -R u+rwX,go+rX "$app"
 info="$app/Contents/Info.plist"
@@ -87,8 +98,8 @@ plutil -replace HerebyTeamID -string "$HEREBY_TEAM_ID" "$info"
 # Inside out: the helper first, then the bundle, which seals it. One identity and one bundle id for every release keep
 # the microphone and screen grants across updates.
 sign() { codesign --force --timestamp --options runtime --sign "$HEREBY_SIGN_IDENTITY" "$@"; }
-sign --identifier "$bundle_id.mic" "$app/Contents/Helpers/lml-mic"
-sign --identifier "$bundle_id" --entitlements "$package_dir/LiveMeetingListener.entitlements" "$app"
+sign --identifier "$bundle_id.mic" "$app/Contents/Helpers/hereby-mic"
+sign --identifier "$bundle_id" --entitlements "$package_dir/Hereby.entitlements" "$app"
 requirement="anchor apple generic and identifier \"$bundle_id\" and certificate leaf[subject.OU] = \"$HEREBY_TEAM_ID\""
 codesign --verify --deep --strict -R "=$requirement" "$app"
 
@@ -121,7 +132,7 @@ ditto -c -k --keepParent "$app" "$zip"
 printf 'Built %s and %s\n' "$zip" "$out/appcast.json"
 [[ $upload == 1 ]] || exit 0
 
-notes="Signed and notarized build of $version. Download LiveMeetingListener-$version.zip, unzip it, and move the app to ~/Applications."
+notes="Signed and notarized build of $version. Download Hereby-$version.zip, unzip it, and move the app to ~/Applications."
 publish() {
     local repo="$1"; shift
     if gh release view "$version" --repo "$repo" >/dev/null 2>&1; then

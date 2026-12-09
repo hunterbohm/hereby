@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import Testing
 @testable import LMLCore
@@ -106,5 +107,126 @@ struct MicDeviceTests {
         #expect(capture.update(device: nil, restart: true) == false)
         #expect(capture.update(device: selector.eligible(snapshot([meeting([7])]), defaultInput: 3)) == true)
         #expect(capture.runID != first)
+    }
+
+}
+
+private let builtIn = Mic(id: 1, name: "MacBook Pro Microphone", kind: .builtIn)
+private let airPods = Mic(id: 2, name: "Ari's AirPods Pro", kind: .bluetooth)
+private let shure = Mic(id: 3, name: "Shure MV7+", kind: .external)
+private let blackHole = Mic(id: 5, name: "BlackHole 2ch", kind: .virtual)
+private let iPhone = Mic(id: 6, name: "Ari's iPhone Microphone", kind: .other)
+private let all = [builtIn, airPods, shure]
+
+struct MicOrderTests {
+    @Test func withNoOrderAPluggedInMicComesFirstThenTheMacsOwnAndABluetoothHeadsetLast() {
+        #expect(MicOrder.ranked([airPods, blackHole, iPhone, builtIn, shure], order: []) == [shure, builtIn, iPhone, airPods])
+    }
+    @Test func theOrderComesFirstAndTheRestFollowByKind() {
+        let mics = [builtIn, airPods, blackHole, shure]
+        #expect(MicOrder.ranked(mics, order: ["airpods"]) == [airPods, shure, builtIn])
+        #expect(MicOrder.ranked(mics, order: ["Yeti", "MacBook", "BlackHole"]) == [builtIn, blackHole, shure, airPods])
+        #expect(MicOrder.ranked(mics, order: ["Pro", "Shure"]) == [builtIn, airPods, shure], "one fragment can name two mics")
+    }
+    @Test func aNamedMicThatIsNotConnectedKeepsItsPlaceInTheList() {
+        #expect(MicOrder.entries([builtIn, airPods], order: ["Shure MV7+", "airpods"])
+                == [.absent("Shure MV7+"), .mic(airPods), .mic(builtIn)])
+        #expect(MicOrder.entries([shure, builtIn], order: ["Yeti", "Shure", "Yeti", "Shure MV7+"])
+                == [.absent("Yeti"), .mic(shure), .mic(builtIn)], "a name is listed once, and a fragment whose mic is listed is not missing")
+        #expect(MicOrder.entries([], order: []) == [])
+    }
+    @Test func preferringAMicPutsItFirstAndDropsFragmentsThatNamedIt() {
+        #expect(MicOrder.preferring("Shure MV7+", in: []) == ["Shure MV7+"])
+        #expect(MicOrder.preferring("Shure MV7+", in: ["MacBook Pro Microphone", "shure", "Yeti"])
+                == ["Shure MV7+", "MacBook Pro Microphone", "Yeti"])
+        #expect(MicOrder.ranked(all, order: MicOrder.preferring(airPods.name, in: [])) == [airPods, shure, builtIn])
+    }
+    @Test func transportsMapToKinds() {
+        #expect(Mic.Kind(transport: kAudioDeviceTransportTypeUSB) == .external)
+        #expect(Mic.Kind(transport: kAudioDeviceTransportTypeBuiltIn) == .builtIn)
+        #expect(Mic.Kind(transport: kAudioDeviceTransportTypeBluetoothLE) == .bluetooth)
+        #expect(Mic.Kind(transport: kAudioDeviceTransportTypeVirtual) == .virtual)
+        #expect(Mic.Kind(transport: kAudioDeviceTransportTypeContinuityCaptureWireless) == .other)
+    }
+}
+
+struct MicKeeperTests {
+    var keeper = MicKeeper(order: ["Shure", "AirPods", "MacBook Pro Microphone"], settle: 30)
+
+    mutating func update(_ defaultInput: Mic, recording: Bool = false, at now: Double,
+                         mics: [Mic] = all) -> MicKeeper.Action? {
+        keeper.update(mics: mics, defaultInput: defaultInput.id, recording: recording, now: now)
+    }
+
+    @Test mutating func macOSTakingTheDefaultWhileNothingRecordsIsLeftAlone() {
+        for second in 0..<100 {
+            #expect(update(airPods, at: Double(second) * 60) == nil)
+            #expect(update(shure, at: Double(second) * 60 + 1) == nil)
+        }
+    }
+
+    @Test mutating func aMicPickedByHandStaysUntilTheDefaultRecords() {
+        #expect(update(builtIn, at: 0) == nil)
+        #expect(update(builtIn, at: 10, mics: all + [Mic(id: 4, name: "USB Headset", kind: .external)]) == nil)
+        #expect(update(builtIn, recording: true, at: 20) == .move(to: shure))
+    }
+
+    @Test mutating func itMovesTheDefaultOncePerRecording() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        #expect(update(shure, at: 1) == nil)
+        #expect(update(shure, recording: true, at: 2) == nil, "the meeting app followed the default")
+        #expect(update(shure, at: 600) == nil)
+        #expect(update(airPods, at: 700) == nil, "macOS took the default while nothing recorded")
+        #expect(update(airPods, recording: true, at: 900) == .move(to: shure), "the next meeting is a new moment")
+    }
+
+    @Test mutating func itLeavesAnAppThatKeepsRecordingFromTheOldMic() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        #expect(update(shure, at: 1) == nil)
+        #expect(update(shure, at: 2) == nil)
+    }
+
+    @Test mutating func whenMacOSTakesTheDefaultRightBackItStopsUntilAMicConnectsOrDisconnects() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        #expect(update(shure, at: 0.1) == nil)
+        #expect(update(airPods, at: 1) == .stop)
+        for second in 2..<100 {
+            #expect(update(airPods, recording: second.isMultiple(of: 2), at: Double(second)) == nil)
+        }
+        #expect(update(airPods, at: 200, mics: [airPods, shure]) == nil, "the built-in mic went away")
+        #expect(update(airPods, recording: true, at: 201, mics: [airPods, shure]) == .move(to: shure))
+    }
+
+    @Test mutating func unpluggingTheMicItMovedToRightAfterTheMoveDoesNotStopIt() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        #expect(update(airPods, at: 5, mics: [builtIn, airPods]) == nil)
+        #expect(update(airPods, at: 6, mics: all) == nil)
+        #expect(update(airPods, recording: true, at: 7, mics: all) == .move(to: shure))
+    }
+
+    @Test mutating func aRetakeLongAfterTheMoveIsANewMoment() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        #expect(update(shure, recording: true, at: 1) == nil)
+        #expect(update(airPods, recording: true, at: 31) == .move(to: shure))
+    }
+
+    @Test mutating func withNoMicInTheOrderConnectedItFallsBackToTheKindOrder() {
+        #expect(update(iPhone, recording: true, at: 0, mics: [iPhone]) == nil, "the one mic connected is already the default")
+        var unordered = MicKeeper(order: ["Yeti"])
+        #expect(unordered.update(mics: [builtIn, airPods], defaultInput: airPods.id, recording: true, now: 0) == .move(to: builtIn))
+    }
+
+    @Test func withNoMicOrderItMovesABluetoothHeadsetsMicToTheMacsOwn() {
+        var keeper = MicKeeper(order: [])
+        #expect(keeper.update(mics: [builtIn, airPods], defaultInput: airPods.id, recording: true, now: 0) == .move(to: builtIn))
+    }
+
+    @Test mutating func aNewOrderAppliesAtTheNextRecordingEvenAfterItStopped() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        #expect(update(airPods, at: 1) == .stop)
+        #expect(update(airPods, recording: true, at: 2) == nil)
+        keeper.order = ["MacBook"]
+        #expect(update(airPods, at: 3) == nil)
+        #expect(update(airPods, recording: true, at: 4) == .move(to: builtIn))
     }
 }

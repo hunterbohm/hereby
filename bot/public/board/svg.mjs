@@ -25,6 +25,12 @@ const ONE_TRANSFORM = /(?:translate|scale|rotate|matrix|skewX|skewY)\s*\([-+\d.e
 const COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|rgba?\(\s*[\d.%\s,]+\)|[a-z]{3,20})$/i;
 const REF = /^url\(\s*#([A-Za-z][\w-]{0,31})\s*\)$/;
 const ID = /^[A-Za-z][\w-]{0,31}$/;
+// The ids the page gives its own elements (index.html; its arrowheads are hb-, blocks.mjs): a picture may not take one or
+// point at one, so it can never stand in for part of the page, even if it were ever put in the page and not in an image.
+const PAGE_IDS = new Set(['add-block', 'app', 'changes', 'cursor', 'empty-board', 'follow', 'log', 'log-close', 'me', 'notice',
+  'pointers', 'qr', 'share', 'sheet', 'sheet-back', 'stage', 'status', 'tabs', 'toast', 'tools', 'undo']);
+const ownId = (name) => ID.test(name) && !PAGE_IDS.has(name) && !name.toLowerCase().startsWith('hb-');
+const local = (value) => ownId(REF.exec(value)?.[1] ?? '');
 
 const short = (limit, test) => (value) => value.length <= limit && test.test(value);
 // Numbers apart by spaces or commas ("10,20 30 -4"), read one at a time.
@@ -46,11 +52,11 @@ const numbersUpTo = (limit) => (value) => {
 // Transforms ("translate(10 20) rotate(45)"): at least one, and nothing between them but spaces and commas.
 const transform = (value) => value.length <= 300 && /\(/.test(value) && /^[\s,]*$/.test(value.replace(ONE_TRANSFORM, ''));
 const oneOf = (...words) => (value) => words.includes(value);
-const paint = (value) => value.length <= 40 && (COLOR.test(value) || REF.test(value));
+const paint = (value) => value.length <= 40 && (COLOR.test(value) || local(value));
 // A dash pattern repeats at least every 4 units: finer, a long line is thousands of dashes, each slow to paint.
 const dashes = (value) => value === 'none' || (numbers(value) && value.split(/[\s,]+/).filter(Boolean)
   .map(Number.parseFloat).reduce((sum, n) => sum + Math.max(0, n), 0) >= 4);
-const ref = (value) => value === 'none' || REF.test(value);
+const ref = (value) => value === 'none' || local(value);
 const number = short(24, NUM);
 const numbers = numbersUpTo(200);
 
@@ -59,7 +65,7 @@ const ATTRIBUTES = {
   fill: paint, stroke: paint, 'stroke-width': number, 'stroke-dasharray': (v) => dashes(v),
   'stroke-linecap': oneOf('butt', 'round', 'square'), 'stroke-linejoin': oneOf('miter', 'round', 'bevel'),
   'stroke-opacity': number, 'fill-opacity': number, opacity: number, 'fill-rule': oneOf('nonzero', 'evenodd'),
-  transform, id: short(32, ID), 'marker-start': ref, 'marker-end': ref,
+  transform, id: ownId, 'marker-start': ref, 'marker-end': ref,
   'font-size': number, 'font-weight': oneOf('normal', 'bold', 'bolder', 'lighter', '100', '200', '300', '400', '500', '600', '700',
     '800', '900'), 'font-style': oneOf('normal', 'italic'), 'text-anchor': oneOf('start', 'middle', 'end'),
   'dominant-baseline': oneOf('auto', 'middle', 'central', 'hanging', 'alphabetic', 'text-top', 'text-bottom', 'mathematical',
@@ -111,12 +117,12 @@ function decode(text) {
 
 const escapeText = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const escapeValue = (text) => escapeText(text).replace(/"/g, '&quot;');
-// Characters an SVG may not hold: an image with one fails to show at all.
+// Characters an SVG may not hold, plus bidi overrides that can reorder words on screen.
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ufffe\uffff]/g;
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069\ufffe\uffff]/g;
 
-const TAG = /<(\/?)([A-Za-z][\w:.-]*)((?:\s+[^\s=/>"'<]+(?:\s*=\s*(?:"[^"<]*"|'[^'<]*'|[^\s"'<>=`]+))?)*)\s*(\/?)>/y;
-const ATTR = /([^\s=/>"'<]+)(?:\s*=\s*(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<>=`]+)))?/g;
+const TAG = /<(\/?)([A-Za-z][\w:.-]*)((?:\s+[^\s=/>"'<]+(?:\s*=\s*(?:"[^"<]*"|'[^'<]*'|[^\s"'<>=`/]+))?)*)\s*(\/?)>/y;
+const ATTR = /([^\s=/>"'<]+)(?:\s*=\s*(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<>=`/]+)))?/g;
 
 // The SVG in `text` made safe, as a string, or null when there is none or it is too big.
 export function cleanSvg(text) {

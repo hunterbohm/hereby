@@ -132,7 +132,7 @@ def test_partial_refresh_preserves_cached_rows_and_freshness(root, now, hermes):
 
 def test_daily_retention_reads_settings_and_deletes_mapped_tagged(root, now, hermes, tmp_path):
     (tmp_path / 'xdg/hereby').mkdir(parents=True)
-    (tmp_path / 'xdg/hereby/recorder.toml').write_text('retention_days = 2\n')
+    (tmp_path / 'xdg/hereby/settings.toml').write_text('retention_days = 2\n')
     old = make_session(root, now - timedelta(days=3), started_at=(now - timedelta(days=3)).isoformat(), state='closed',
                        ended_at=(now - timedelta(days=3)).isoformat())
     atomic_write(root / 'hermes_map' / (old.name + '.jsonl'), json.dumps({'id': 'old-mapped'}) + '\n')

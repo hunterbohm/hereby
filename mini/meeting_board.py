@@ -498,6 +498,10 @@ def navigate(text, boards, current=None, view=None, recent=()):
         rest = SPLIT.sub(' ', command)
         rest = re.sub(r"^\s*(?:please\s+)?(?:put|show|place|open|set|bring\s+up|let'?s\s+(?:see|put|have|do|go)|can\s+we\s+(?:see|have|do|put)|"
                       r"go\s+to|switch\s+to|make\s+it|turn\s+on|use|do|give\s+(?:us|me))\b", ' ', rest, flags=re.I)
+        # "Put both boards side by side" / "show them side by side" asks for the two recent boards, not a board named "both".
+        if re.fullmatch(r"\s*(?:both|them|these|those|(?:the\s+|these\s+|those\s+)?(?:last\s+)?(?:two|2))"
+                        r"(?:\s+of\s+(?:them|the|our|my))?(?:\s+(?:the|our|my))?(?:\s+" + _BOARDISH + r")?\s*", rest, flags=re.I):
+            rest = ''
         pieces = [p for p in re.split(r"\s*(?:,|&|\band\b|\bwith\b|\bnext\s+to\b|\bbeside\b|\bvs\.?|\bversus\b)\s*", rest, flags=re.I)
                   if _clean_name(p) and _stems(p) or _board_number(_clean_name(p), count)]
         found = []

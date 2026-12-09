@@ -9,10 +9,11 @@ struct LiveView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-                .padding(.horizontal, 16)
+                .padding(.leading, 16)
+                .padding(.trailing, 12)
                 .padding(.top, 14)
-                .padding(.bottom, 12)
-            Divider()
+                .padding(.bottom, 10)
+            Hairline()
             ProblemBanner(store: store)
                 .padding(.horizontal, 16)
                 .padding(.top, store.health.isOK ? 0 : 12)
@@ -20,38 +21,38 @@ struct LiveView: View {
                 HermesCard(target: target, store: store)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
-                Divider()
+                Hairline()
             }
             ConversationView(items: content.items, startedAt: content.startedAt, themName: content.themName, paused: paused,
                              zone: store.timeZone, locale: store.locale) { id in Task { await store.retryAsk(id) } }
                 .equatable()
-            status
-            if content.sid != nil && !paused {
-                LiveQuickButtons(store: store)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
+            Hairline()
+            VStack(alignment: .leading, spacing: 10) {
+                status
+                if quickShown { LiveQuickButtons(store: store).transition(.opacity) }
+                AskBar(placeholder: "Ask about this call", text: $store.askDraft, waiting: store.isAsking) {
+                    Task { await store.submitAsk() }
+                } leading: {
+                    MarkButton(store: store, paused: paused)
+                } accessory: {
+                    if quickAvailable { QuickToggle(store: store) }
+                }
+                .disabled(content.sid == nil)
             }
-            Divider()
-            AskBar(placeholder: "Ask about this call", text: $store.askDraft, waiting: store.isAsking) {
-                Task { await store.submitAsk() }
-            } leading: {
-                MarkButton(store: store, paused: paused)
-            }
-            .disabled(content.sid == nil)
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 16)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
         }
     }
 
+    /// The one-tap questions need a session to ask about, and a call that is being heard.
+    private var quickAvailable: Bool { content.sid != nil && !paused }
+    private var quickShown: Bool { quickAvailable && store.quickOpen }
+
+    /// One line for the call, one for its controls: the title is never cut short to make room for a button.
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                if paused {
-                    Image(systemName: "pause.fill").font(.system(size: 11)).accessibilityHidden(true)
-                } else {
-                    Circle().fill(Palette.record).frame(width: 8, height: 8).accessibilityHidden(true)
-                }
+                TallyLight(status: paused ? .paused : .recording)
                 Text(content.title)
                     .font(Fonts.titleSmall)
                     .lineLimit(1)
@@ -59,32 +60,28 @@ struct LiveView: View {
                     .accessibilityLabel((paused ? "Paused, " : "Recording, ") + content.title)
                 Spacer(minLength: 8)
                 Elapsed(startedAt: content.startedAt, stoppedAt: content.stoppedAt, paused: paused, store: store)
+                    .padding(.trailing, 4)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 0) {
                 Text(PanelText.liveDetail(content))
                     .font(Fonts.sub)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .padding(.leading, 18)
                 Spacer(minLength: 6)
                 if content.sid != nil {
                     Button { store.toggleOverlay() } label: {
                         Image(systemName: store.overlayVisible ? "sidebar.right" : "sidebar.squares.right")
                     }
-                    .buttonStyle(PanelButtonStyle(small: true))
-                    .help(store.overlayVisible ? "Hide the overlay" : "Show the overlay")
+                    .buttonStyle(ToolbarIconStyle())
+                    .help(overlayHelp)
                     .accessibilityLabel(store.overlayVisible ? "Hide the overlay" : "Show the overlay")
                 }
-                if paused {
-                    Button("Resume") { Task { await store.perform(.resume) } }
-                        .buttonStyle(PanelButtonStyle(kind: .primary, small: true))
-                }
                 Button { store.navigate(.list) } label: { Image(systemName: "list.bullet") }
-                    .buttonStyle(PanelButtonStyle(small: true))
+                    .buttonStyle(ToolbarIconStyle())
                     .help("Earlier meetings, and ask about any of them")
                     .accessibilityLabel("All recent meetings")
-                Button("Stop") { Task { await store.perform(.stop) } }
-                    .buttonStyle(PanelButtonStyle(small: true))
                 Menu {
                     if !paused { Button("Pause") { Task { await store.perform(.pause) } } }
                     if let sid = content.sid {
@@ -96,14 +93,35 @@ struct LiveView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 26, height: 26)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("More")
+                if paused {
+                    Button("Resume") { Task { await store.perform(.resume) } }
+                        .buttonStyle(PanelButtonStyle(kind: .primary, small: true))
+                        .padding(.leading, 6)
+                }
+                Button { Task { await store.perform(.stop) } } label: {
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous).fill(Palette.record).frame(width: 8, height: 8)
+                        Text("Stop")
+                    }
+                }
+                .buttonStyle(PanelButtonStyle(small: true))
+                .padding(.leading, 6)
+                .accessibilityLabel("Stop")
             }
             .disabled(store.isBusy)
         }
+    }
+
+    private var overlayHelp: String {
+        let action = store.overlayVisible ? "Hide the overlay" : "Show the overlay"
+        return store.overlayToggleHint.map { "\(action) (\($0))" } ?? action
     }
 
     @ViewBuilder private var status: some View {
@@ -117,8 +135,7 @@ struct LiveView: View {
                 }
                 ActionFooter(store: store)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 4)
         }
     }
 }
@@ -150,13 +167,14 @@ private struct MarkButton: View {
         let marked = store.activeFlash == .marked
         Button { Task { await store.markMoment() } } label: {
             HStack(spacing: 6) {
-                Image(systemName: marked ? "checkmark" : "flag")
+                Image(systemName: marked ? "checkmark" : "flag.fill").font(.system(size: 10, weight: .semibold))
                 Text(marked ? "Marked" : "Mark")
-                if store.shortcutAvailable { ShortcutHint(keys: "⌥M") }
+                if store.shortcutAvailable, !marked { ShortcutHint(keys: "⌥M") }
             }
         }
         .buttonStyle(PanelButtonStyle(kind: .primary, flashed: marked))
         .disabled(paused || store.isBusy)
+        .help(store.shortcutAvailable ? "Mark this moment (⌥M from any app)" : "Mark this moment")
         .accessibilityLabel("Mark moment")
         .accessibilityHint(store.shortcutAvailable ? "Shortcut Option M, works from any app" : "")
     }
@@ -180,12 +198,12 @@ struct ConversationView: View, Equatable {
         VStack(spacing: 0) {
             if paused {
                 Text("Paused · nothing is being captured")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .medium))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(Palette.warn.opacity(0.14))
-                Divider()
+                    .background(Palette.warn.opacity(0.1))
+                Hairline()
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -199,7 +217,7 @@ struct ConversationView: View, Equatable {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 14)
                     .id(Self.end)
                 }
                 .defaultScrollAnchor(.bottom)
@@ -220,40 +238,51 @@ struct ConversationView: View, Equatable {
     }
 
     private static let end = "conversation"
+    /// The time column: as wide as "12:04", so every line's words start on one edge.
+    private static let gutter: CGFloat = 32
+    private static let gutterGap: CGFloat = 8
 
     @ViewBuilder private func row(_ item: ConversationItem) -> some View {
         switch item {
         case .line(let line):
             let me = line.speaker == "me"
-            Text("\(Text(stamp(line.at)).font(Fonts.stamp).foregroundStyle(.secondary))  \(Text(PanelText.speaker(line.speaker, them: themName)).fontWeight(.semibold).foregroundStyle(me ? .secondary : .primary))  \(line.text)")
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .opacity(paused ? 0.5 : 1)
-                .textSelection(.enabled)
+            HStack(alignment: .firstTextBaseline, spacing: Self.gutterGap) {
+                Text(stamp(line.at))
+                    .font(Fonts.stamp)
+                    .foregroundStyle(.tertiary)
+                    .frame(minWidth: Self.gutter, alignment: .leading)
+                    .fixedSize()
+                Text("\(Text(PanelText.speaker(line.speaker, them: themName)).fontWeight(.semibold).foregroundStyle(me ? .secondary : .primary))  \(line.text)")
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .opacity(paused ? 0.5 : 1)
         case .mark(let at):
-            HStack(spacing: 6) {
-                Image(systemName: "flag").font(.system(size: 11, weight: .semibold))
-                Text("Marked \(stamp(at))").font(.system(size: 12, weight: .semibold)).fixedSize()
-                Rectangle().fill(Palette.record.opacity(0.4)).frame(height: 1)
+            HStack(spacing: Self.gutterGap) {
+                Image(systemName: "flag.fill").font(.system(size: 10)).frame(width: Self.gutter, alignment: .leading)
+                Text("Marked \(stamp(at))").font(.system(size: 12, weight: .medium)).fixedSize()
+                Rectangle().fill(Palette.record.opacity(0.3)).frame(height: 0.5)
             }
             .foregroundStyle(Palette.record)
+            .padding(.vertical, 2)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Marked at \(stamp(at))")
         case .warning(let warning):
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "iphone").font(.system(size: 12)).foregroundStyle(Palette.warn).padding(.top, 2)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "iphone").font(.system(size: 12)).foregroundStyle(Palette.warn).frame(width: 14)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(Text("Texted to your phone").fontWeight(.semibold)) · \(warning.n) of 3")
+                    Text("\(Text("Texted to your phone").fontWeight(.medium))\(Text(" · \(warning.n) of 3").foregroundStyle(.secondary))")
+                        .font(Fonts.sub)
                     Text(warning.text).fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.system(size: 12.5))
                 .lineSpacing(2)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(alignment: .leading) { Rectangle().fill(Palette.warn).frame(width: 2).padding(.vertical, 8) }
+            .card(tint: Palette.warn)
+            .padding(.vertical, 2)
             .accessibilityElement(children: .combine)
         case .ask(let entry):
             AskBubble(entry: entry) { retry(entry.id) }
@@ -263,15 +292,22 @@ struct ConversationView: View, Equatable {
     private func stamp(_ at: Date) -> String { PanelText.stamp(at, since: startedAt, in: zone, locale: locale) }
 }
 
-/// The overlay's one-tap questions, here too so they work with the overlay hidden.
+/// The overlay's one-tap questions, here too so they work with the overlay hidden. Closed until the ask field's
+/// chevron opens them, and closed again once one is asked.
 private struct LiveQuickButtons: View {
     let store: PanelStore
 
     var body: some View {
-        FlowRow(spacing: 8) {
+        FlowRow(spacing: 6) {
             ForEach(OverlayRules.buttons, id: \.self) { kind in
-                Button(PanelCopy.quickLabel(kind)) { Task { await store.quickAsk(kind) } }
-                    .buttonStyle(PanelButtonStyle(small: true))
+                Button { Task { await store.quickAsk(kind) } } label: {
+                    HStack(spacing: 5) {
+                        Text(PanelCopy.quickLabel(kind))
+                        if kind == .say, let hint = store.overlaySayHint { ShortcutHint(keys: hint) }
+                    }
+                }
+                .buttonStyle(QuickChipButtonStyle())
+                .accessibilityLabel(PanelCopy.quickLabel(kind))
             }
         }
         .disabled(store.isAsking)

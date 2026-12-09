@@ -4,7 +4,7 @@ public struct ImportRoot: Sendable {
     public let url: URL
     public init(_ url: URL) { self.url = url }
     public static var defaultURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/LiveMeetingListener/imports")
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hereby/imports")
     }
     public var sessions: URL { url.appendingPathComponent("sessions") }
     public var ledger: URL { url.appendingPathComponent("ledger.json") }

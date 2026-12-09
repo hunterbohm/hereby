@@ -5,7 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { arrange } from '../public/board/arrange.mjs';
-import { ask, inOrder, shown, ticks, toTarget } from '../public/board/blocks.mjs';
+import { readFileSync } from 'node:fs';
+import { ask, inOrder, outOfSight, shown, sketchProblem, ticks, toTarget } from '../public/board/blocks.mjs';
 import { boardName, fitView, numberOf, spanOf, withUnit } from '../public/board/model.mjs';
 import { files, scene, wrap } from '../public/board/scene.mjs';
 import { need } from '../public/board/sizes.mjs';
@@ -125,6 +126,32 @@ test('numbers read the way they were said and show the way a board says them; gr
   assert.deepEqual(ticks(0, 340), [0, 100, 200, 300, 400]);
   assert.deepEqual(ticks(0, 9), [0, 2, 4, 6, 8, 10]);
   assert.deepEqual(ticks(5, 5).slice(0, 2), [5, 5.2]);
+});
+
+test('a picture that cannot be shown says so, rather than keep the one before without a word', () => {
+  assert.equal(sketchProblem({}), '');
+  assert.equal(sketchProblem({ broken: true }), 'This picture could not be shown. Say it again.');
+  assert.match(sketchProblem({ broken: true, before: true }), /^The new picture could not be shown, so this is the one before\./);
+  // Hermes saying it could not draw it comes first.
+  assert.equal(sketchProblem({ failed: 'timed out', broken: true }), 'Hermes could not draw this (timed out). Say it again.');
+  // While Hermes is actively redrawing, the old failure or decode note stays hidden under the Redrawing badge.
+  assert.equal(sketchProblem({ broken: true, before: true, drawing: true }), '');
+  assert.equal(sketchProblem({ failed: 'timed out', drawing: true }), '');
+});
+
+test('on any board link, watch-only too, a list cut short scrolls to every row; the shared screen still says "+N more"', () => {
+  // Twelve decisions, 60 high each with 10 between, in a list 200 high: the first three show, nine are below.
+  const rows = Array.from({ length: 12 }, (_, i) => ({ top: i * 70, h: 60 }));
+  assert.equal(outOfSight(rows, { height: 200 }), 9);
+  // Scrolled to its foot, the last decision shows and nothing is below.
+  assert.equal(outOfSight(rows, { height: 200, scroll: 12 * 70 - 10 - 200 }), 0);
+  assert.equal(outOfSight(rows, { height: 200, scroll: 350 }), 4);
+  // The page lets a list scroll on the link, whatever the link may do, and never on the screen or the notes' picture.
+  const css = readFileSync(new URL('../public/board/blocks.css', import.meta.url), 'utf8');
+  assert.match(css, /body:not\(\.screen\):not\(\.print\) \.pane \.blk ul\.rows \{[^}]*overflow-y: auto/);
+  // "+3 more" sits over the list's corner: the wheel and taps there go to the list under it.
+  assert.match(css, /\.blk \.more \{[^}]*pointer-events: none/);
+  assert.doesNotMatch(css, /\.editing[^{]*ul\.rows/, 'not only for a link that can edit');
 });
 
 test('an empty block says what to say to fill it', () => {
@@ -272,9 +299,14 @@ test('beside another board, the block changed last stays in view; one too big fo
   const folded = plan([long, list('g')], { ...HALF, fold: true, recent: ['long'] });
   assert.deepEqual([folded.places.map((p) => p.id), folded.folded], [['g'], ['long']]);
   assert.ok(whole([list('g')], folded));
-  // Nothing fits: every block folds, and none is drawn.
+  // Nothing fits: every block folds, and none is drawn (even on a one-block board).
   const none = plan([long, { ...long, id: 'long2' }], { ...HALF, fold: true });
   assert.deepEqual([none.places, none.folded], [[], ['long', 'long2']]);
+  const oneBig = plan([long], { ...HALF, fold: true });
+  assert.deepEqual([oneBig.places, oneBig.folded], [[], ['long']]);
+  // A single block that fits half the screen stays unfolded.
+  const oneSmall = plan([list('g')], { ...HALF, fold: true });
+  assert.deepEqual([oneSmall.places.map((p) => p.id), oneSmall.folded], [['g'], []]);
 });
 
 test("a board's name is its title, or what its first block is called until it has one", () => {

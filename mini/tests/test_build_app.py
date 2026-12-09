@@ -11,8 +11,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 # build-app.sh reads and writes the app's Info.plist with plutil, which only macOS has.
 pytestmark = pytest.mark.skipif(sys.platform != 'darwin', reason='needs macOS plutil')
-LEGACY_LABEL = 'com.hun' + 'terbohm.livemeetinglistener'
-NEW_LABEL = 'sh.hereby.recorder'
+LABEL = 'sh.hereby.recorder'
 
 LAUNCHCTL = f'''#!{sys.executable}
 import os, plistlib, sys
@@ -30,14 +29,17 @@ elif verb == 'bootout':
     (state / sys.argv[2].split('/')[-1]).unlink()
 elif verb == 'bootstrap':
     value = plistlib.loads(Path(sys.argv[3]).read_bytes())
-    (state / value['Label']).write_text('program = ' + value['ProgramArguments'][0] + '\\n\\tpid = 999998\\n')
+    program = value['ProgramArguments'][0]
+    # Like launchd, a job whose program is missing loads but never gets a process.
+    pid = '\\tpid = 999998\\n' if os.access(program, os.X_OK) else ''
+    (state / value['Label']).write_text('program = ' + program + '\\n' + pid)
 '''
 
 SWIFT = '''#!/bin/sh
 echo "swift $*" >> "$STUB_STATE/calls"
 case "$*" in
     *--show-bin-path*) echo "$STUB_BIN" ;;
-    *) mkdir -p "$STUB_BIN"; printf '#!/bin/sh\\necho new build\\n' > "$STUB_BIN/lml"; chmod +x "$STUB_BIN/lml" ;;
+    *) mkdir -p "$STUB_BIN"; printf '#!/bin/sh\\necho new build\\n' > "$STUB_BIN/hereby"; chmod +x "$STUB_BIN/hereby" ;;
 esac
 '''
 
@@ -48,7 +50,7 @@ def box(tmp_path):
     (package / 'mac' / 'scripts').mkdir(parents=True)
     (package / 'handoff').mkdir()
     (package / 'mini').mkdir()
-    for script in ('build-app.sh', 'assemble-app.sh', 'install-app.sh'):
+    for script in ('build-app.sh', 'assemble-app.sh', 'install-app.sh', 'migrate-names.sh'):
         shutil.copy(REPO / 'mac' / 'scripts' / script, package / 'mac' / 'scripts' / script)
     shutil.copy(REPO / 'mac' / 'Info.plist', package / 'mac' / 'Info.plist')
     shutil.copy(REPO / 'mac' / 'AppIcon.icns', package / 'mac' / 'AppIcon.icns')
@@ -71,28 +73,32 @@ def box(tmp_path):
         (tmp_path / 'bin' / name).chmod(0o755)
     (tmp_path / 'state').mkdir()
     (tmp_path / 'home' / 'Library' / 'LaunchAgents').mkdir(parents=True)
-    app = tmp_path / 'Apps' / 'LiveMeetingListener.app'
-    (app / 'Contents' / 'MacOS').mkdir(parents=True)
     return tmp_path
 
 
-def lml(box, status='sid idle'):
-    path = box / 'Apps' / 'LiveMeetingListener.app' / 'Contents' / 'MacOS' / 'lml'
+APP = 'Hereby.app'
+OLD_APP = 'LiveMeetingListener.app'
+
+
+def installed_app(box, status='sid idle', app=APP, executable='hereby'):
+    """The app already installed: Hereby.app, or LiveMeetingListener.app (executable lml) from before the rename."""
+    path = box / 'Apps' / app / 'Contents' / 'MacOS' / executable
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'#!/bin/sh\n[ "$1" = status ] && echo "{status}" && exit 0\necho old build\n')
     path.chmod(0o755)
     return path
 
 
-def load(box, label):
-    app = box / 'Apps' / 'LiveMeetingListener.app'
+def load(box, label=LABEL, program=None):
+    program = program or box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby'
     (box / 'home' / 'Library' / 'LaunchAgents' / f'{label}.plist').write_bytes(
-        plistlib.dumps({'Label': label, 'ProgramArguments': [str(app / 'Contents' / 'MacOS' / 'lml'), 'run']}))
-    (box / 'state' / label).write_text(f'program = {app}/Contents/MacOS/lml\n\tpid = 999999\n')
+        plistlib.dumps({'Label': label, 'ProgramArguments': [str(program), 'run'], 'AssociatedBundleIdentifiers': [LABEL]}))
+    (box / 'state' / label).write_text(f'program = {program}\n\tpid = 999999\n')
 
 
-def build(box, *flags):
+def build(box, *flags, destination=APP):
     environment = {**os.environ, 'HOME': str(box / 'home'), 'PATH': f"{box / 'bin'}:{os.environ['PATH']}",
-                   'LML_LAUNCHCTL': str(box / 'bin' / 'launchctl'), 'LML_APP_DESTINATION': str(box / 'Apps' / 'LiveMeetingListener.app'),
+                   'LML_LAUNCHCTL': str(box / 'bin' / 'launchctl'), 'LML_APP_DESTINATION': str(box / 'Apps' / destination),
                    'STUB_STATE': str(box / 'state'), 'STUB_BIN': str(box / 'swiftbin')}
     return subprocess.run(['bash', str(box / 'pkg' / 'mac' / 'scripts' / 'build-app.sh'), *flags], capture_output=True, text=True, env=environment)
 
@@ -107,114 +113,81 @@ def verbs(box, verb):
 
 
 def installed(box):
-    return (box / 'Apps' / 'LiveMeetingListener.app' / 'Contents' / 'MacOS' / 'lml').read_text()
+    return (box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby').read_text()
 
 
-def test_before_migration_the_old_label_is_stopped_swapped_and_restarted(box):
-    lml(box)
-    load(box, LEGACY_LABEL)
+def test_the_build_stops_swaps_and_restarts_hereby(box):
+    installed_app(box)
+    load(box)
     result = build(box)
     assert result.returncode == 0, result.stderr
     assert 'new build' in installed(box)
-    out = [line for line in verbs(box, 'bootout')]
-    assert len(out) == 1 and out[0].endswith(LEGACY_LABEL)
-    assert [line for line in verbs(box, 'bootstrap') if LEGACY_LABEL in line]
-    assert not any(NEW_LABEL + '.plist' in line for line in verbs(box, 'bootstrap'))
-    assert (box / 'state' / LEGACY_LABEL).exists() and not (box / 'state' / NEW_LABEL).exists()
-    assert calls(box).index(out[0]) < calls(box).index(verbs(box, 'bootstrap')[0])
-
-
-def test_the_old_label_build_refuses_while_a_session_is_active(box):
-    lml(box, status='sid active 00:01:00')
-    load(box, LEGACY_LABEL)
-    result = build(box)
-    assert result.returncode == 3 and 'Not installing' in result.stderr
-    assert 'old build' in installed(box) and not verbs(box, 'bootout') and not verbs(box, 'bootstrap')
-
-
-def test_the_new_label_build_behaves_as_before(box):
-    lml(box)
-    load(box, NEW_LABEL)
-    result = build(box)
-    assert result.returncode == 0, result.stderr
-    assert 'new build' in installed(box)
-    assert [line.endswith(NEW_LABEL) for line in verbs(box, 'bootout')] == [True]
-    assert any(NEW_LABEL + '.plist' in line for line in verbs(box, 'bootstrap'))
-    assert not any(LEGACY_LABEL in line for line in verbs(box, 'bootstrap'))
+    assert [line.endswith(LABEL) for line in verbs(box, 'bootout')] == [True]
+    assert any(LABEL + '.plist' in line for line in verbs(box, 'bootstrap'))
+    assert calls(box).index(verbs(box, 'bootout')[0]) < calls(box).index(verbs(box, 'bootstrap')[0])
 
 
 def test_the_app_carries_the_helpers_ask_runs_without_a_mini(box):
     result = build(box)
     assert result.returncode == 0, result.stderr
-    helpers = box / 'Apps' / 'LiveMeetingListener.app' / 'Contents' / 'Resources' / 'mini'
+    helpers = box / 'Apps' / APP / 'Contents' / 'Resources' / 'mini'
     assert sorted(path.name for path in helpers.iterdir()) == ['live-meeting-ask', 'live-meeting-quick', 'live_quick.py']
     assert os.access(helpers / 'live-meeting-ask', os.X_OK)
 
 
-def test_the_new_label_build_refuses_while_a_session_is_active(box):
-    lml(box, status='sid active 00:01:00')
-    load(box, NEW_LABEL)
+def test_the_build_refuses_while_a_session_is_active(box):
+    installed_app(box, status='sid active 00:01:00')
+    load(box)
     assert build(box).returncode == 3
     assert 'old build' in installed(box) and not verbs(box, 'bootout')
 
 
-def test_with_both_labels_loaded_the_build_refuses_and_points_at_the_migration(box):
-    lml(box)
-    load(box, LEGACY_LABEL)
-    load(box, NEW_LABEL)
-    result = build(box)
-    assert result.returncode == 1 and 'migrate-labels.sh' in result.stderr
-    assert 'old build' in installed(box) and not verbs(box, 'bootout') and not verbs(box, 'bootstrap')
-    assert not any(line.startswith('swift') for line in calls(box))
-
-
-def test_with_neither_label_loaded_the_build_installs_and_starts_nothing(box):
-    lml(box)
+def test_with_hereby_not_loaded_the_build_installs_and_starts_nothing(box):
+    installed_app(box)
     result = build(box)
     assert result.returncode == 0, result.stderr
     assert 'new build' in installed(box)
     assert not verbs(box, 'bootout') and not verbs(box, 'bootstrap') and not verbs(box, 'kickstart')
 
 
-def installed_id(box, identifier):
-    path = box / 'Apps' / 'LiveMeetingListener.app' / 'Contents' / 'Info.plist'
+def installed_id(box, identifier, app=APP):
+    path = box / 'Apps' / app / 'Contents' / 'Info.plist'
     path.write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier}))
 
 
 def test_a_build_that_changes_the_bundle_id_refuses_without_the_flag_and_stops_nothing(box):
-    lml(box)
-    load(box, LEGACY_LABEL)
-    installed_id(box, LEGACY_LABEL)
+    installed_app(box)
+    load(box)
+    installed_id(box, 'com.example.other')
     result = build(box)
-    assert result.returncode == 1 and '--new-bundle-id' in result.stderr and 'migrate-labels.sh' in result.stderr
+    assert result.returncode == 1 and '--new-bundle-id' in result.stderr
     assert 'microphone and system audio' in result.stderr and 'Nothing was stopped or changed' in result.stderr
     assert 'old build' in installed(box) and not verbs(box, 'bootout') and not verbs(box, 'bootstrap')
     assert not any(line.startswith('swift') for line in calls(box))
 
 
 def test_the_flag_lets_a_changed_bundle_id_through(box):
-    lml(box)
-    load(box, LEGACY_LABEL)
-    installed_id(box, LEGACY_LABEL)
+    installed_app(box)
+    load(box)
+    installed_id(box, 'com.example.other')
     result = build(box, '--new-bundle-id')
     assert result.returncode == 0, result.stderr
     assert 'new build' in installed(box) and len(verbs(box, 'bootout')) == 1
 
 
 def test_the_same_bundle_id_needs_no_flag(box):
-    lml(box)
-    load(box, NEW_LABEL)
-    installed_id(box, NEW_LABEL)
+    installed_app(box)
+    load(box)
+    installed_id(box, LABEL)
     result = build(box)
     assert result.returncode == 0, result.stderr
     assert 'new build' in installed(box)
 
 
 def test_with_no_installed_app_the_build_needs_no_flag(box):
-    shutil.rmtree(box / 'Apps' / 'LiveMeetingListener.app')
     result = build(box)
     assert result.returncode == 0, result.stderr
-    assert (box / 'Apps' / 'LiveMeetingListener.app' / 'Contents' / 'MacOS' / 'lml').exists()
+    assert (box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby').exists()
     assert not verbs(box, 'bootout') and not verbs(box, 'bootstrap')
 
 
@@ -225,78 +198,248 @@ def test_an_unknown_flag_is_a_usage_error(box):
 def test_the_app_records_the_clone_it_was_built_from(box):
     result = build(box)
     assert result.returncode == 0, result.stderr
-    info = plistlib.loads((box / 'Apps' / 'LiveMeetingListener.app' / 'Contents' / 'Info.plist').read_bytes())
+    info = plistlib.loads((box / 'Apps' / APP / 'Contents' / 'Info.plist').read_bytes())
     assert os.path.realpath(info['HerebyCheckout']) == os.path.realpath(box / 'pkg')
     assert info['CFBundleShortVersionString'] == 'v0.0.1'
 
 
-def test_the_app_shows_as_hereby_while_its_file_keeps_its_name(box):
+def test_the_app_is_named_hereby_everywhere_macos_shows_it(box):
     result = build(box)
     assert result.returncode == 0, result.stderr
-    app = box / 'Apps' / 'LiveMeetingListener.app'
+    app = box / 'Apps' / APP
     info = plistlib.loads((app / 'Contents' / 'Info.plist').read_bytes())
     # macOS shows the localized name only while the plain display name matches the file name; otherwise the file name.
-    assert info['CFBundleDisplayName'] == app.stem and info['LSHasLocalizedDisplayName'] is True
-    assert info['CFBundleName'] == 'Hereby'
+    assert info['CFBundleDisplayName'] == app.stem == 'Hereby' and info['LSHasLocalizedDisplayName'] is True
+    assert info['CFBundleName'] == 'Hereby' and info['CFBundleExecutable'] == 'hereby'
+    assert info['CFBundleIdentifier'] == LABEL
+    assert os.access(app / 'Contents' / 'MacOS' / 'hereby', os.X_OK)
     strings = subprocess.run(['plutil', '-convert', 'json', '-o', '-', app / 'Contents' / 'Resources' / 'en.lproj' / 'InfoPlist.strings'],
                              capture_output=True, text=True, check=True)
     assert json.loads(strings.stdout) == {'CFBundleDisplayName': 'Hereby', 'CFBundleName': 'Hereby'}
 
 
-def install(box, new_app, *flags):
-    environment = {**os.environ, 'HOME': str(box / 'home'), 'LML_LAUNCHCTL': str(box / 'bin' / 'launchctl'),
-                   'LML_APP_DESTINATION': str(box / 'Apps' / 'LiveMeetingListener.app'), 'STUB_STATE': str(box / 'state')}
-    return subprocess.run(['bash', str(REPO / 'mac' / 'scripts' / 'install-app.sh'), *flags, str(new_app)],
-                          capture_output=True, text=True, env=environment)
-
-
-def downloaded(box, identifier=NEW_LABEL):
-    """A checked release the updater unpacked, as the install job hands it to install-app.sh."""
-    app = box / 'download' / 'LiveMeetingListener.app'
+def downloaded(box, identifier=LABEL):
+    """A checked release the updater unpacked, as the install job hands it to install-app.sh: it carries the migration."""
+    app = box / 'download' / APP
     (app / 'Contents' / 'MacOS').mkdir(parents=True)
-    (app / 'Contents' / 'MacOS' / 'lml').write_text('#!/bin/sh\necho signed build\n')
-    (app / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier}))
+    (app / 'Contents' / 'MacOS' / 'hereby').write_text('#!/bin/sh\necho signed build\n')
+    (app / 'Contents' / 'MacOS' / 'hereby').chmod(0o755)
+    (app / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier, 'CFBundleExecutable': 'hereby'}))
+    (app / 'Contents' / 'Resources' / 'scripts').mkdir(parents=True)
+    shutil.copy(REPO / 'mac' / 'scripts' / 'migrate-names.sh', app / 'Contents' / 'Resources' / 'scripts' / 'migrate-names.sh')
     return app
 
 
-def test_a_downloaded_release_is_swapped_in_and_the_recorder_restarted(box):
-    lml(box)
-    load(box, NEW_LABEL)
-    installed_id(box, NEW_LABEL)
+def install(box, new_app, *flags, destination=APP, plutil=None):
+    """Runs install-app.sh the way the updater's job does: a copy of the script alone in the update folder, with the
+    installed app's path in LML_APP_DESTINATION, then the job's status written to the update folder by its old path."""
+    update = box / 'home' / 'Library' / 'Application Support' / ('LiveMeetingListener' if destination == OLD_APP else 'Hereby') / 'update'
+    update.mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / 'mac' / 'scripts' / 'install-app.sh', update / 'install-app.sh')
+    path = f"{plutil}:{os.environ['PATH']}" if plutil else os.environ['PATH']
+    environment = {**os.environ, 'HOME': str(box / 'home'), 'LML_LAUNCHCTL': str(box / 'bin' / 'launchctl'), 'PATH': path,
+                   'STUB_STATE': str(box / 'state')}
+    job = ('installer="$1" app="$2" destination="$3" status_file="$4"; shift 4\n'
+           'LML_APP_DESTINATION="$destination" /bin/bash "$installer" "$@" "$app"; code=$?\n'
+           'printf "%s\\n" "$code" > "$status_file"; exit $code\n')
+    return subprocess.run(['/bin/bash', '-c', job, 'hereby-update', str(update / 'install-app.sh'), str(new_app),
+                           str(box / 'Apps' / destination), str(update / 'status'), *flags], capture_output=True, text=True, env=environment)
+
+
+def test_a_downloaded_release_is_swapped_in_and_hereby_restarted(box):
+    installed_app(box)
+    load(box)
+    installed_id(box, LABEL)
     result = install(box, downloaded(box))
     assert result.returncode == 0, result.stderr
     assert 'signed build' in installed(box)
-    assert not (box / 'download' / 'LiveMeetingListener.app').exists()
-    assert [line.endswith(NEW_LABEL) for line in verbs(box, 'bootout')] == [True]
+    assert not (box / 'download' / APP).exists()
+    assert [line.endswith(LABEL) for line in verbs(box, 'bootout')] == [True]
     assert calls(box).index(verbs(box, 'bootout')[0]) < calls(box).index(verbs(box, 'bootstrap')[0])
-    assert not list((box / 'Apps').glob('.lml-build.*'))
+    assert not list((box / 'Apps').glob('.hereby-build.*'))
+    assert 'nothing to move' in result.stdout
 
 
 def test_a_downloaded_release_waits_for_the_call_to_end(box):
-    lml(box, status='sid active 00:01:00')
-    load(box, NEW_LABEL)
+    installed_app(box, status='sid active 00:01:00')
+    load(box)
     result = install(box, downloaded(box))
     assert result.returncode == 3 and 'Not installing' in result.stderr
     assert 'old build' in installed(box) and not verbs(box, 'bootout')
-    assert (box / 'download' / 'LiveMeetingListener.app').exists()
+    assert (box / 'download' / APP).exists()
 
 
 def test_a_downloaded_release_with_another_bundle_id_refuses(box):
-    lml(box)
-    load(box, NEW_LABEL)
-    installed_id(box, NEW_LABEL)
+    installed_app(box)
+    load(box)
+    installed_id(box, LABEL)
     result = install(box, downloaded(box, identifier='com.example.other'))
     assert result.returncode == 1 and '--new-bundle-id' in result.stderr
     assert 'old build' in installed(box) and not verbs(box, 'bootout')
 
 
 def test_check_only_installs_nothing(box):
-    lml(box)
-    load(box, NEW_LABEL)
-    result = install(box, box / 'pkg' / 'mac' / 'Info.plist', '--check-only')
+    installed_app(box)
+    load(box)
+    result = subprocess.run(['bash', str(REPO / 'mac' / 'scripts' / 'install-app.sh'), '--check-only', str(REPO / 'mac' / 'Info.plist')],
+                            capture_output=True, text=True,
+                            env={**os.environ, 'HOME': str(box / 'home'), 'LML_LAUNCHCTL': str(box / 'bin' / 'launchctl'),
+                                 'LML_APP_DESTINATION': str(box / 'Apps' / APP), 'STUB_STATE': str(box / 'state')})
     assert result.returncode == 0, result.stderr
     assert 'old build' in installed(box) and not verbs(box, 'bootout')
 
 
 def test_install_needs_an_app(box):
     assert install(box, box / 'nowhere.app').returncode == 1
+
+
+# An install from before the rename, as v2.16.0 left it: LiveMeetingListener.app running `lml run`, its files under
+# LiveMeetingListener, and four agents, two loaded and running, one loaded and idle, one not loaded.
+def legacy_install(box, status='sid idle'):
+    home = box / 'home'
+    installed_app(box, status=status, app=OLD_APP, executable='lml')
+    installed_id(box, LABEL, app=OLD_APP)
+    data = home / 'Library' / 'Application Support' / 'LiveMeetingListener'
+    session = data / 'sessions' / '20261208-140000-ab12'
+    session.mkdir(parents=True)
+    (session / 'transcript.jsonl').write_text('{"text": "the meeting"}\n')
+    (data / 'schedule.json').write_text('{"events": []}\n')
+    (data / 'bin').mkdir()
+    for name in ('lml-mic', 'lml-import'):
+        (data / 'bin' / name).write_text(f'#!/bin/sh\necho {name}\n')
+        (data / 'bin' / name).chmod(0o700)
+    (home / 'Library' / 'Application Support' / 'LiveMeetingListener-test' / 'sessions').mkdir(parents=True)
+    logs = home / 'Library' / 'Logs' / 'LiveMeetingListener'
+    logs.mkdir(parents=True)
+    (logs / 'mic.log').write_text('earlier mic log\n')
+    agents = home / 'Library' / 'LaunchAgents'
+    inbox = str(home / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs' / 'Meeting Inbox')
+    plists = {
+        LABEL: {'ProgramArguments': [str(box / 'Apps' / OLD_APP / 'Contents' / 'MacOS' / 'lml'), 'run'], 'KeepAlive': True,
+                'StandardOutPath': f'{logs}/stdout.log', 'StandardErrorPath': f'{logs}/stderr.log'},
+        f'{LABEL}.mic': {'ProgramArguments': [f'{data}/bin/lml-mic'], 'KeepAlive': {'SuccessfulExit': False},
+                         'StandardOutPath': f'{logs}/mic.log', 'StandardErrorPath': f'{logs}/mic.err'},
+        f'{LABEL}.import.phone': {'ProgramArguments': [f'{data}/bin/lml-import', 'phone', '--since', '2026-10-24', '--push', '--quiet'],
+                                  'StandardOutPath': f'{logs}/import-phone.log', 'StandardErrorPath': f'{logs}/import-phone.err'},
+        f'{LABEL}.import.inbox': {'ProgramArguments': [f'{data}/bin/lml-import', 'inbox', inbox, '--push', '--quiet'],
+                                  'WatchPaths': [inbox], 'StandardOutPath': f'{logs}/import-inbox.log', 'StandardErrorPath': f'{logs}/import-inbox.err'},
+    }
+    for label, value in plists.items():
+        (agents / f'{label}.plist').write_bytes(plistlib.dumps({'Label': label, **value}))
+    (box / 'state' / LABEL).write_text(f'program = {plists[LABEL]["ProgramArguments"][0]}\n\tpid = 999999\n')
+    (box / 'state' / f'{LABEL}.mic').write_text(f'program = {data}/bin/lml-mic\n\tpid = 999997\n')
+    (box / 'state' / f'{LABEL}.import.phone').write_text(f'program = {data}/bin/lml-import\n')
+    return plists
+
+
+def agent(box, label):
+    return plistlib.loads((box / 'home' / 'Library' / 'LaunchAgents' / f'{label}.plist').read_bytes())
+
+
+def assert_migrated(box):
+    home = box / 'home'
+    support = home / 'Library' / 'Application Support'
+    data = support / 'Hereby'
+    assert 'signed build' in installed(box) or 'new build' in installed(box)
+    assert not (box / 'Apps' / OLD_APP).exists() and not (box / 'Apps' / OLD_APP).is_symlink()
+    # Meetings and settings files moved, not copied; the old folder is a link the old updater's job writes through.
+    assert (data / 'sessions' / '20261208-140000-ab12' / 'transcript.jsonl').read_text() == '{"text": "the meeting"}\n'
+    assert (data / 'schedule.json').exists()
+    assert os.readlink(support / 'LiveMeetingListener') == 'Hereby'
+    assert (support / 'Hereby-test' / 'sessions').is_dir() and not (support / 'LiveMeetingListener-test').exists()
+    assert (home / 'Library' / 'Logs' / 'Hereby' / 'mic.log').read_text() == 'earlier mic log\n'
+    assert not os.path.lexists(home / 'Library' / 'Logs' / 'LiveMeetingListener')
+    assert sorted(path.name for path in (data / 'bin').iterdir()) == ['hereby-import', 'hereby-mic']
+    assert (data / 'bin' / 'hereby-mic').read_text() == '#!/bin/sh\necho lml-mic\n'
+    for path in (home / 'Library' / 'LaunchAgents').glob('*.plist'):
+        assert b'LiveMeetingListener' not in path.read_bytes() and b'lml' not in path.read_bytes(), path.name
+        assert agent(box, path.stem)['AssociatedBundleIdentifiers'] == [LABEL]
+    assert agent(box, LABEL)['ProgramArguments'] == [str(box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby'), 'run']
+    assert agent(box, LABEL)['StandardErrorPath'] == f'{home}/Library/Logs/Hereby/stderr.log'
+    assert agent(box, f'{LABEL}.mic')['ProgramArguments'] == [f'{data}/bin/hereby-mic']
+    inbox = agent(box, f'{LABEL}.import.inbox')
+    assert inbox['ProgramArguments'][0] == f'{data}/bin/hereby-import' and inbox['ProgramArguments'][1:3][0] == 'inbox'
+    assert inbox['WatchPaths'] == [str(home / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs' / 'Meeting Inbox')]
+    assert agent(box, f'{LABEL}.import.phone')['ProgramArguments'][1:] == ['phone', '--since', '2026-10-24', '--push', '--quiet']
+
+
+def test_the_updater_of_a_release_from_before_the_rename_moves_everything_to_hereby(box):
+    legacy_install(box)
+    result = install(box, downloaded(box), destination=OLD_APP)
+    assert result.returncode == 0, result.stderr
+    assert_migrated(box)
+    data = box / 'home' / 'Library' / 'Application Support' / 'Hereby'
+    # The old updater's job wrote its status through the old path, and the new app finds it.
+    assert (data / 'update' / 'status').read_text() == '0\n'
+    # Hereby and the agents that were loaded run from the new paths; the one that was not loaded stays unloaded.
+    assert (box / 'state' / LABEL).read_text().startswith(f"program = {box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby'}\n")
+    assert 'pid = ' in (box / 'state' / LABEL).read_text()
+    assert (box / 'state' / f'{LABEL}.mic').read_text().startswith(f'program = {data}/bin/hereby-mic\n')
+    assert (box / 'state' / f'{LABEL}.import.phone').read_text().startswith(f'program = {data}/bin/hereby-import\n')
+    assert not (box / 'state' / f'{LABEL}.import.inbox').exists()
+    # Hereby stopped before anything moved, and the helpers stopped before their files moved.
+    order = calls(box)
+    assert order.index(next(line for line in order if line == f'bootout gui/{os.getuid()}/{LABEL}')) < \
+        order.index(next(line for line in order if line.endswith(f'/{LABEL}.mic')))
+    assert [line for line in verbs(box, 'bootout') if 'import.inbox' in line] == []
+
+
+def test_installing_again_after_the_move_changes_nothing_more(box):
+    legacy_install(box)
+    assert install(box, downloaded(box), destination=OLD_APP).returncode == 0
+    snapshot = {path: path.read_bytes() for path in (box / 'home' / 'Library' / 'LaunchAgents').glob('*.plist')}
+    shutil.rmtree(box / 'download')
+    (box / 'state' / 'calls').unlink()
+    result = install(box, downloaded(box))
+    assert result.returncode == 0, result.stderr
+    assert 'nothing to move' in result.stdout
+    assert_migrated(box)
+    assert snapshot == {path: path.read_bytes() for path in (box / 'home' / 'Library' / 'LaunchAgents').glob('*.plist')}
+    assert [line.split('/')[-1] for line in verbs(box, 'bootout')] == [LABEL]
+
+
+def test_a_source_build_moves_an_install_from_before_the_rename(box):
+    legacy_install(box)
+    result = build(box)
+    assert result.returncode == 0, result.stderr
+    assert_migrated(box)
+    assert 'pid = ' in (box / 'state' / LABEL).read_text()
+
+
+def test_an_install_from_before_the_rename_is_not_moved_during_a_call(box):
+    legacy_install(box, status='sid active 00:01:00')
+    result = install(box, downloaded(box), destination=OLD_APP)
+    assert result.returncode == 3 and 'Not installing' in result.stderr
+    support = box / 'home' / 'Library' / 'Application Support'
+    assert (support / 'LiveMeetingListener' / 'sessions').is_dir() and not (support / 'Hereby').exists()
+    assert (box / 'Apps' / OLD_APP / 'Contents' / 'MacOS' / 'lml').exists() and not (box / 'Apps' / APP).exists()
+    assert not verbs(box, 'bootout') and not verbs(box, 'bootstrap')
+
+
+def test_two_data_folders_are_never_merged_and_nothing_is_stopped(box):
+    legacy_install(box)
+    (box / 'home' / 'Library' / 'Application Support' / 'Hereby' / 'sessions').mkdir(parents=True)
+    result = install(box, downloaded(box), destination=OLD_APP)
+    assert result.returncode == 1 and 'never merged' in result.stderr
+    assert (box / 'Apps' / OLD_APP).is_dir() and not verbs(box, 'bootout')
+
+
+def test_a_move_that_fails_halfway_leaves_hereby_running_and_a_second_run_finishes_it(box, tmp_path):
+    legacy_install(box)
+    # plutil refuses the first rewritten plist: the files have moved, the agents have not been rewritten.
+    broken = tmp_path / 'broken'
+    broken.mkdir()
+    (broken / 'plutil').write_text('#!/bin/sh\ncase " $* " in *" -lint "*) exit 1 ;; esac\nexec /usr/bin/plutil "$@"\n')
+    (broken / 'plutil').chmod(0o755)
+    result = install(box, downloaded(box), destination=OLD_APP, plutil=broken)
+    assert result.returncode != 0
+    # Every agent that was running runs again, from a path that still leads to its program.
+    for label in (LABEL, f'{LABEL}.mic'):
+        state = (box / 'state' / label).read_text()
+        assert 'pid = ' in state, label
+        assert os.access(state.split('\n')[0].removeprefix('program = '), os.X_OK), label
+    assert (box / 'state' / f'{LABEL}.import.phone').exists()
+    shutil.rmtree(box / 'download')
+    result = install(box, downloaded(box))
+    assert result.returncode == 0, result.stderr
+    assert_migrated(box)

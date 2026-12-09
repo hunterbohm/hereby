@@ -2,10 +2,10 @@ import Foundation
 import Testing
 @testable import LMLCore
 
-private let example = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../recorder.example.toml").standardized
+private let example = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../settings.example.toml").standardized
 private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
 private func temporary() throws -> URL {
-    let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lml-settings-\(UUID().uuidString)")
+    let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hereby-settings-\(UUID().uuidString)")
     try PrivateFiles.directory(directory); return directory
 }
 private func failure(_ toml: String) -> SettingsError? {
@@ -15,7 +15,7 @@ private func failure(_ toml: String) -> SettingsError? {
 struct SettingsFileTests {
     @Test func aMissingFileGivesNoSettingsAndTheDefaultsKeepMeetingsOnTheMac() throws {
         let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
-        #expect(try Settings.load(root.appendingPathComponent("recorder.toml")) == nil)
+        #expect(try Settings.load(root.appendingPathComponent("settings.toml")) == nil)
         let defaults = Settings()
         #expect(defaults.sshHost == nil && defaults.mini == nil)
         #expect(defaults.storageRoot == "~/.local/state/live-meeting")
@@ -25,15 +25,26 @@ struct SettingsFileTests {
     }
     @Test func theFileLivesUnderXDGConfigHomeOrDotConfig() {
         let home = URL(fileURLWithPath: "/Users/sam")
-        #expect(Settings.url(environment: [:], home: home).path == "/Users/sam/.config/hereby/recorder.toml")
-        #expect(Settings.url(environment: ["XDG_CONFIG_HOME": ""], home: home).path == "/Users/sam/.config/hereby/recorder.toml")
-        #expect(Settings.url(environment: ["XDG_CONFIG_HOME": "/tmp/conf"], home: home).path == "/tmp/conf/hereby/recorder.toml")
+        #expect(Settings.url(environment: [:], home: home).path == "/Users/sam/.config/hereby/settings.toml")
+        #expect(Settings.url(environment: ["XDG_CONFIG_HOME": ""], home: home).path == "/Users/sam/.config/hereby/settings.toml")
+        #expect(Settings.url(environment: ["XDG_CONFIG_HOME": "/tmp/conf"], home: home).path == "/tmp/conf/hereby/settings.toml")
+    }
+    @Test func anInstallFromBeforeTheRenameKeepsItsRecorderTomlUntilSettingsTomlExists() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("hereby"), environment = ["XDG_CONFIG_HOME": root.path]
+        try PrivateFiles.directory(folder)
+        try Data("retention_days = 3\n".utf8).write(to: folder.appendingPathComponent("recorder.toml"))
+        #expect(Settings.url(environment: environment).lastPathComponent == "recorder.toml")
+        #expect(try Settings.load(Settings.url(environment: environment))?.retentionDays == 3)
+        try Data("retention_days = 5\n".utf8).write(to: folder.appendingPathComponent("settings.toml"))
+        #expect(Settings.url(environment: environment).lastPathComponent == "settings.toml")
+        #expect(try Settings.load(Settings.url(environment: environment))?.retentionDays == 5)
     }
     @Test func theExampleFileSetsEverySettingTheMacUses() throws {
         let settings = try #require(try Settings.load(example))
         #expect(settings.mini == Mini(host: "studio", root: "~/.local/state/live-meeting"))
         #expect(settings.meetingApps == ["us.zoom", "com.google.Chrome", "com.apple.FaceTime"])
-        #expect(settings.micOrder == ["Shure", "AirPods", "MacBook Pro Microphone"])
+        #expect(settings.micOrder == ["Shure", "MacBook Pro Microphone"])
         #expect(settings.retentionDays == 14)
         #expect(settings.screenContext)
         #expect(settings.autoUpdate)
@@ -102,7 +113,7 @@ struct SettingsFileTests {
     }
     @Test func aLoadErrorNamesTheFile() throws {
         let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("recorder.toml")
+        let url = root.appendingPathComponent("settings.toml")
         try Data("retention_days = 0\n".utf8).write(to: url)
         #expect(throws: SettingsError(file: url.path, field: "retention_days", problem: "must be a whole number of days, 1 or more")) { try Settings.load(url) }
         #expect("\(SettingsError(file: url.path, field: "retention_days", problem: "must be a whole number of days, 1 or more"))"
@@ -154,7 +165,7 @@ struct SettingsUseTests {
         try PrivateFiles.directory(script.deletingLastPathComponent())
         try Data("#!/usr/bin/env python3\n".utf8).write(to: script)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        let helpers = try #require(MeetingHelpers.resolve(try Settings(toml: "agent_command = \"claude -p --no-session-persistence\"\n"), paths: paths, executable: checkout.appendingPathComponent("mac/.build/debug/lml")))
+        let helpers = try #require(MeetingHelpers.resolve(try Settings(toml: "agent_command = \"claude -p --no-session-persistence\"\n"), paths: paths, executable: checkout.appendingPathComponent("mac/.build/debug/hereby")))
         let asking = StubRunner([0], stdout: Data("Friday.\n".utf8))
         #expect(try await ControlActions(paths: paths, helpers: helpers, runner: asking).ask("anything") == "Friday.")
         let command = try #require(await asking.recorded().first)
@@ -178,24 +189,62 @@ struct SettingsUseTests {
         #expect(try Settings(toml: "mic_apps = []\n").micApps.isEmpty)
         #expect(try Settings(toml: "meeting_apps = []\n").micApps == ["com.granola.app.helper"])
     }
-    @Test func theMicOrderPicksTheFirstFragmentThatMatches() {
-        let names = ["MacBook Pro Microphone", "Ari's AirPods Pro", "Shure MV7"]
-        #expect(MicOrder.pick(names, order: ["Shure", "AirPods"]) == 2)
-        #expect(MicOrder.pick(names, order: ["airpods", "Shure"]) == 1)
-        #expect(MicOrder.pick(names, order: ["Yeti"]) == nil)
-        #expect(MicOrder.pick(names, order: []) == nil)
+}
+
+struct MicOrderSaveTests {
+    @Test func savingReplacesOnlyTheMicOrderAndKeepsEveryOtherLineAndComment() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("settings.toml")
+        let before = """
+        # Who I am
+        user_name = "the user"
+        # Mics, most wanted first
+        mic_order = [
+            "Yeti",   # the desk mic
+            "AirPods",
+        ] # trailing note
+        retention_days = 7
+
+        """
+        try before.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try Settings.save(micOrder: ["Blue \"Yeti\" X", "Røde\\NT"], to: file)
+        let after = try String(contentsOf: file, encoding: .utf8)
+        #expect(after == """
+        # Who I am
+        user_name = "the user"
+        # Mics, most wanted first
+        mic_order = ["Blue \\"Yeti\\" X", "Røde\\\\NT"] # trailing note
+        retention_days = 7
+
+        """)
+        let settings = try #require(try Settings.load(file))
+        #expect(settings.micOrder == ["Blue \"Yeti\" X", "Røde\\NT"] && settings.retentionDays == 7)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
     }
 
-    @Test func theMicSwitchGuardPausesAfterTooManySwitchesBack() {
-        var guard_ = MicSwitchGuard(limit: 3, window: 10, pause: 60)
-        #expect([0.0, 1, 2].map { guard_.verdict(at: $0) } == [.switchBack, .switchBack, .switchBack])
-        #expect(guard_.verdict(at: 3) == .pauseStarted)
-        #expect(guard_.verdict(at: 62) == .paused)
-        #expect(guard_.verdict(at: 63) == .switchBack, "the pause ends 60 s after it began")
+    @Test func savingAddsTheMicOrderToAFileWithoutOneOrMakesTheFile() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("settings.toml")
+        try "retention_days = 3".write(to: file, atomically: true, encoding: .utf8)
+        try Settings.save(micOrder: ["Shure"], to: file)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "retention_days = 3\nmic_order = [\"Shure\"]\n")
+        let fresh = root.appendingPathComponent("new/hereby/settings.toml")
+        try Settings.save(micOrder: ["Shure", "MacBook"], to: fresh)
+        #expect(try Settings.load(fresh)?.micOrder == ["Shure", "MacBook"])
     }
 
-    @Test func theMicSwitchGuardForgetsSwitchesOutsideTheWindow() {
-        var guard_ = MicSwitchGuard(limit: 3, window: 10, pause: 60)
-        #expect([0.0, 5, 10.5, 15.5, 21].map { guard_.verdict(at: $0) } == Array(repeating: .switchBack, count: 5))
+    @Test func savingWritesThroughASymlinkAndLeavesABrokenFileAlone() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("dotfiles.toml"), link = root.appendingPathComponent("settings.toml")
+        try "mic_order = [\"Yeti\"]\n".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        try Settings.save(micOrder: ["Shure"], to: link)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == target.path)
+        #expect(try Settings.load(target)?.micOrder == ["Shure"])
+        let broken = "mic_order = [\"Yeti\"\nnot a setting\n"
+        try broken.write(to: target, atomically: true, encoding: .utf8)
+        #expect(throws: SettingsError.self) { try Settings.save(micOrder: ["Shure"], to: link) }
+        #expect(try String(contentsOf: target, encoding: .utf8) == broken)
     }
 }

@@ -16,7 +16,7 @@ public final class FakeUpdates: UpdateActions {
     }
 
     private let state: Mutex<State>
-    public let logPath = "~/Library/Application Support/LiveMeetingListener/update/update.log"
+    public let logPath = "~/Library/Application Support/Hereby/update/update.log"
 
     public init(newer: ReleaseVersion? = ReleaseVersion(2, 14, 0)) { state = Mutex(State(newer: newer)) }
 

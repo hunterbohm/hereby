@@ -20,6 +20,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { newShort } from './links.js';
 import { boardName, fitView, isBoard } from '../public/board/model.mjs';
 import { apply, clean, emptyBoard, HERMES_ONLY, LIMITS, recap, recapText } from './ops.js';
+import { cleanSvg } from '../public/board/svg.mjs';
 
 // Commands kept so a Hermes that reconnects can pick up what it missed.
 const KEPT_EVENTS = 50;
@@ -93,8 +94,24 @@ class Budget {
 }
 
 // A room kept from before blocks: its boards, and those its undo steps keep, become lists, every section and note kept.
+// Every picture kept is checked again (svg.mjs), so a rule added there since applies to a room that was already open; one
+// it now refuses is taken off, and its block says so. The same picture in the undo steps is checked once.
 function upgraded(state) {
-  const keep = (board) => (isBoard(board) ? board : clean(board));
+  const checked = new Map();
+  const recheck = (board) => {
+    for (const block of board.blocks) {
+      if (block?.type !== 'sketch' || typeof block.svg !== 'string') continue;
+      if (!checked.has(block.svg)) checked.set(block.svg, cleanSvg(block.svg));
+      const svg = checked.get(block.svg);
+      if (svg) block.svg = svg;
+      else {
+        delete block.svg;
+        if (!block.drawing) block.failed ??= 'it did not pass the picture checks';
+      }
+    }
+    return board;
+  };
+  const keep = (board) => (isBoard(board) ? recheck(board) : clean(board));
   state.boards = (state.boards || []).map(keep);
   for (const step of state.history || []) {
     for (const n of Object.keys(step?.boards || {})) step.boards[n] = keep(step.boards[n]);
@@ -467,13 +484,18 @@ export class BoardRoom extends DurableObject {
     const key = `h:${cmd || `-${++this.steps}`}`;
     if (msg?.t === 'caption') {
       if (!CAPTION_STATES.has(msg.state)) return { ok: false, error: 'unknown caption state' };
-      this.caption = { state: msg.state, text: str(msg.text, 600), detail: str(msg.detail, 200), id: cmd };
-      this.broadcast({ t: 'caption', ...this.caption }, { hermes: false });
+      const detail = str(msg.detail, 200);
+      // A background picture that finishes after a newer command has started logs its line without replacing the newer caption.
+      const staleSketch = Boolean(msg.sketch && this.caption?.id && cmd && this.caption.id !== cmd);
+      if (!staleSketch) {
+        this.caption = { state: msg.state, text: str(msg.text, 600), detail, id: cmd };
+        this.broadcast({ t: 'caption', ...this.caption }, { hermes: false });
+      }
       // What a command did names its undo step, and is a line in the change log.
       const step = state.history.at(-1);
-      if (msg.state === 'done' && cmd && this.caption.detail) {
-        if (step?.key === key) step.what = this.caption.detail;
-        this.logged(this.caption.detail, 'Hermes');
+      if (msg.state === 'done' && cmd && detail) {
+        if (step?.key === key) step.what = detail;
+        this.logged(detail, 'Hermes');
         // Kept, so the log line and the undo step's words outlive the room being moved or woken again.
         this.save();
       }

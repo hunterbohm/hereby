@@ -1,4 +1,4 @@
-"""The recorder's settings from recorder.toml: who the user is and where meetings go.
+"""Hereby's settings from settings.toml: who the user is and where meetings go.
 
 The Mac reads the same file with mac/Sources/LMLCore/Settings.swift, and both accept the same keys.
 """
@@ -97,8 +97,11 @@ class Settings:
 
 
 def path(environ=os.environ):
-    """$XDG_CONFIG_HOME/hereby/recorder.toml, or ~/.config/hereby/recorder.toml without it."""
-    return Path(environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'hereby' / 'recorder.toml'
+    """$XDG_CONFIG_HOME/hereby/settings.toml, or ~/.config/hereby/settings.toml without it. Until that file exists, an
+    install from before the rename keeps reading its recorder.toml there."""
+    folder = Path(environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'hereby'
+    file, legacy = folder / 'settings.toml', folder / 'recorder.toml'
+    return legacy if not file.exists() and legacy.exists() else file
 
 
 def _fold(items):

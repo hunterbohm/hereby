@@ -14,7 +14,7 @@ for argument in "$@"; do
     esac
 done
 package_dir="$(cd "$(dirname "$0")/.." && pwd)"
-app_dir="${LML_APP_DESTINATION:-$HOME/Applications/LiveMeetingListener.app}"
+app_dir="${LML_APP_DESTINATION:-$HOME/Applications/Hereby.app}"
 if ! version="$(git -C "$package_dir" describe --tags --exact-match HEAD 2>/dev/null)"; then
     printf 'The app requires a tagged commit.\n' >&2
     exit 1
@@ -23,7 +23,7 @@ fi
 "$package_dir/scripts/install-app.sh" --check-only ${flags[@]+"${flags[@]}"} "$package_dir/Info.plist"
 
 mkdir -p "$(dirname "$app_dir")"
-staging="$(mktemp -d "$(dirname "$app_dir")/.lml-assemble.XXXXXX")"
+staging="$(mktemp -d "$(dirname "$app_dir")/.hereby-assemble.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 "$package_dir/scripts/assemble-app.sh" "$staging/new.app" "$version"
 # The app checks this clone's remote for newer release tags and updates it from the panel's Update link.

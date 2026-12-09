@@ -749,3 +749,37 @@ test('a block Hermes sends again just as it is changes nothing: no board sent, n
   send(made, { t: 'undo', cmd: 'v3' });
   assert.equal(made.state.boards.length, 0);
 });
+
+test('a background picture finishing logs its line without replacing a newer command caption', async () => {
+  const { made, page } = await room();
+  send(made, { t: 'new', cmd: 'v1' },
+    { t: 'caption', state: 'done', detail: 'Added goal: ship Friday', cmd: 'v2' },
+    { t: 'caption', state: 'done', detail: 'Drew Stripe', cmd: 'v1', sketch: true });
+  assert.equal(made.caption.detail, 'Added goal: ship Friday');
+  assert.equal(page.filter((m) => m.t === 'caption').at(-1).detail, 'Added goal: ship Friday');
+  assert.equal(made.state.log.at(-1).what, 'Drew Stripe');
+  // When no newer command owns the caption, the finished picture still shows its line.
+  send(made, { t: 'caption', state: 'done', detail: 'Drew Payments', cmd: 'v2', sketch: true });
+  assert.equal(made.caption.detail, 'Drew Payments');
+});
+
+test('a room that wakes checks every picture it kept again: what the checks now refuse is gone, from the undo steps too', async () => {
+  const storage = new Storage();
+  // Kept before a rule was added: a reverse-order character in a label, and an id the page uses.
+  const kept = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520"><g id="stage"><text x="1" y="2">ok‮evil</text></g></svg>';
+  const bad = '<svg><!DOCTYPE x></svg>';
+  const sketch = (id, svg, extra = {}) => ({ id, type: 'sketch', title: id, items: [], svg, ...extra });
+  const board = (...blocks) => ({ v: 2, title: 'Arch', blocks });
+  await storage.put('state', { opened: true, expires: LATER, seq: 3, current: 1, last: 1,
+    boards: [board(sketch('a', kept), sketch('b', bad), sketch('c', bad, { drawing: true }))],
+    history: [{ key: 'k', count: 1, current: 1, last: 1, boards: { 1: board(sketch('a', kept), sketch('h', bad)) }, what: 'Drew a' }] });
+  const { made } = await room(storage);
+  const [a, b, c] = made.state.boards[0].blocks;
+  assert.equal(a.svg, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520"><g><text x="1" y="2">okevil</text></g></svg>');
+  const [ha, hb] = made.state.history[0].boards[1].blocks;
+  assert.equal(ha.svg, a.svg);
+  assert.deepEqual([hb.svg, hb.failed], [undefined, 'it did not pass the picture checks']);
+  // One the checks now refuse whole is taken off, and its block says it could not be drawn (unless a redraw is in flight).
+  assert.deepEqual([b.svg, b.failed], [undefined, 'it did not pass the picture checks']);
+  assert.deepEqual([c.svg, c.failed], [undefined, undefined]);
+});

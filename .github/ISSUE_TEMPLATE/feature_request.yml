@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest something Hereby should do, or do differently.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Issues here are public. Leave out real names, companies and transcript text.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The situation and what gets in the way today. Describe the job, not the button you want.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: How you picture it working. Rough is fine.
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy and consent
+      description: Would this send anything off the Mac, keep more than Hereby keeps today, or change what the other people on a call are told? Say how.
+  - type: textarea
+    id: workaround
+    attributes:
+      label: What you do now instead

@@ -3,7 +3,7 @@ import SwiftUI
 import Carbon.HIToolbox
 import LMLCore
 
-/// Keyboard focus without activating the recorder, so the meeting app stays frontmost.
+/// Keyboard focus without activating Hereby, so the meeting app stays frontmost.
 private final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }

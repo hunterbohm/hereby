@@ -56,7 +56,7 @@ final class OverlayCommand: @unchecked Sendable {
         for edge in edges { queue.async { [self] in run(edge) } }
     }
 
-    /// Frees the screen before the recorder quits, waiting briefly.
+    /// Frees the screen before Hereby quits, waiting briefly.
     func finish() {
         let edges = OverlayEdge.off.changes(from: sent)
         if let last = edges.last { sent = last }
@@ -75,7 +75,7 @@ final class OverlayCommand: @unchecked Sendable {
         var attr = posix_spawnattr_t(nil as OpaquePointer?)
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        // Like Foundation's Process: default signal handling and an empty mask, whatever the recorder itself ignores.
+        // Like Foundation's Process: default signal handling and an empty mask, whatever Hereby itself ignores.
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
         posix_spawnattr_setpgroup(&attr, 0)
         var all = sigset_t(), none = sigset_t()

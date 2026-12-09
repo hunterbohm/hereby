@@ -7,23 +7,30 @@ struct AfterView: View {
 
     var body: some View {
         PanelLayout {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    if content.pinned {
-                        Button { store.back() } label: { Label("Back", systemImage: "chevron.left") }
-                            .buttonStyle(LinkButtonStyle())
-                            .keyboardShortcut(isConfirming ? nil : .cancelAction)
+            // The call's name first, then one quiet line for where it stands.
+            VStack(alignment: .leading, spacing: 4) {
+                if content.pinned {
+                    Button { store.back() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").font(.system(size: 9, weight: .semibold))
+                            Text("Back")
+                        }
                     }
-                    FilingPill(state: content.state)
-                    Spacer(minLength: 8)
-                    if let facts = PanelText.afterFacts(content, in: store.timeZone, locale: store.locale) {
-                        Text(facts).font(Fonts.tag).foregroundStyle(.secondary).lineLimit(1)
-                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .keyboardShortcut(isConfirming ? nil : .cancelAction)
+                    .padding(.leading, -8)
+                    .padding(.top, -6)
                 }
                 Text(content.title)
                     .font(Fonts.title)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 4) {
+                    FilingPill(state: content.state)
+                    if let facts = PanelText.afterFacts(content, in: store.timeZone, locale: store.locale) {
+                        Text("· \(facts)").font(Fonts.sub).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
             }
             .accessibilityElement(children: .contain)
         } content: {
@@ -38,19 +45,20 @@ struct AfterView: View {
                 ActionFooter(store: store).padding(.top, store.action == .idle ? 0 : 12)
             }
         } footer: {
-            HStack(spacing: 10) {
+            // One filled button for the one thing to do; the rest are words until the pointer finds them.
+            HStack(spacing: 2) {
                 if let note = content.noteURL {
                     Button("Open note") { store.open(note) }
                         .buttonStyle(PanelButtonStyle(kind: .primary))
                         .keyboardShortcut(.defaultAction)
                 }
+                Spacer(minLength: 8)
                 Button("Forget") { Task { await store.perform(.forget(sid: content.sid)) } }
-                    .buttonStyle(PanelButtonStyle())
+                    .buttonStyle(QuietButtonStyle())
                     .accessibilityLabel("Forget this call")
-                Spacer(minLength: 0)
                 if !content.pinned {
                     Button("All recent") { store.navigate(.list) }
-                        .buttonStyle(LinkButtonStyle())
+                        .buttonStyle(QuietButtonStyle())
                         .accessibilityLabel("All recent meetings")
                 }
             }
@@ -98,9 +106,9 @@ struct AfterView: View {
                     ForEach(Array(moments.enumerated()), id: \.offset) { _, moment in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(PanelText.stamp(moment.at, since: content.startedAt, in: store.timeZone, locale: store.locale))
-                                .fontWeight(.semibold)
-                                .monospacedDigit()
+                                .font(Fonts.sub.weight(.medium).monospacedDigit())
                                 .foregroundStyle(Palette.record)
+                                .frame(minWidth: 14, alignment: .leading)
                                 .fixedSize()
                             Text(moment.text).fixedSize(horizontal: false, vertical: true)
                         }

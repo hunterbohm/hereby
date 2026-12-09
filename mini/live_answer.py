@@ -73,7 +73,7 @@ def answer(question, *, root=None, now=None, runner=None, hermes_runner=run_comm
         return emit(NO_MEETING)
     def delivery(result):
         if 'them_silent' in session.meta.get('warnings', []):
-            result += "\n(their audio isn't reaching me; check `lml doctor`)"
+            result += "\n(their audio isn't reaching me; check `hereby doctor`)"
         return emit(result)
     try:
         return call(root, session.sid, lambda: context(root, session, now, question),

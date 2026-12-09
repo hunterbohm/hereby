@@ -4,7 +4,7 @@ import ImageIO
 import ScreenCaptureKit
 import Synchronization
 
-/// One picture of the screen under the pointer, for a live question: the overlay and the recorder's own windows are
+/// One picture of the screen under the pointer, for a live question: the overlay and Hereby's own windows are
 /// left out, and it is scaled so its long side is at most `maxSide` pixels and sent as base64 JPEG.
 public enum ScreenGrab {
     public static let maxSide = 1280

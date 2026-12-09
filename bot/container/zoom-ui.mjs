@@ -116,3 +116,20 @@ export class ShareFollow {
     return true;
   }
 }
+
+// Zoom's chat panel can narrow the toolbar and hide Stop Share while the bot is still sharing: if a share is expected
+// (already up or still starting) and Stop Share is hidden behind an open chat panel, close the chat and look again.
+export async function checkShare({ visible, chatOpen, closeChat, expectUp }) {
+  if (await visible()) return true;
+  if (!expectUp || !await chatOpen()) return false;
+  await closeChat();
+  return visible();
+}
+
+// Stops a Zoom share even when the open chat panel hides Stop Share: presses it directly when shown, otherwise closes
+// the chat panel first and presses it.
+export async function stopShare({ pressStop, closeChat }) {
+  if (await pressStop()) return true;
+  await closeChat();
+  return pressStop();
+}

@@ -56,6 +56,6 @@ struct UpdateRow: View {
         }
         .buttonStyle(LinkButtonStyle())
         .disabled(store.isBusy)
-        .accessibilityHint("Installs the new version and restarts the recorder")
+        .accessibilityHint("Installs the new version and restarts Hereby")
     }
 }

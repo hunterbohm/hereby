@@ -1,0 +1,14 @@
+{
+  "visible": [
+    "mac/Sources/LMLPanel/**",
+    "mac/Sources/hereby/Main.swift",
+    "bot/public/**",
+    "**/*.css",
+    "**/*.html"
+  ],
+  "extra_not_visible": [
+    "mac/Tests/**",
+    "import/Tests/**",
+    "mini/tests/**"
+  ]
+}

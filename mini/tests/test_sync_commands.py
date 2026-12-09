@@ -153,7 +153,7 @@ while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     stub.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
     monkeypatch.delenv('LML_DONE_CMD', raising=False)
-    settings = Path(os.environ['XDG_CONFIG_HOME']) / 'hereby' / 'recorder.toml'
+    settings = Path(os.environ['XDG_CONFIG_HOME']) / 'hereby' / 'settings.toml'
     settings.parent.mkdir(parents=True)
     settings.write_text('done_command = "hermes cron run listener-meeting-processing"\n')
 
@@ -430,12 +430,14 @@ exec "$VIRTUAL_ENV/bin/python" "{package}/cli.py" "$@"
 ''',
         home / 'command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh':
             '#!/bin/sh\necho wake-gate-output\n',
+        tmp_path / 'bin/launchctl': f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tmp_path / "launchctl.log"}"\n',
     }
     for path, text in executables.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         path.chmod(0o755)
-    return home, {**os.environ, 'HOME': str(home), 'PATH': f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}'}
+    return home, {**os.environ, 'HOME': str(home), 'LML_LAUNCHCTL': str(tmp_path / 'bin/launchctl'),
+                  'PATH': f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}'}
 
 
 def test_install_links_commands_and_converges_the_hermes_job(fake_home):
@@ -453,19 +455,22 @@ def test_install_links_commands_and_converges_the_hermes_job(fake_home):
 
     def installed():
         links = {path.name: os.readlink(path) for path in (home / '.local/bin').iterdir()}
-        return links, watch.is_symlink(), watch.read_bytes(), json.loads((home / '.hermes/cron/jobs.json').read_text())
+        plist = (home / 'Library/LaunchAgents/sh.hereby.phone-answer.plist').read_bytes()
+        return links, watch.is_symlink(), watch.read_bytes(), plist, json.loads((home / '.hermes/cron/jobs.json').read_text())
 
     assert "'create'" in install('--dry-run')
     assert not (home / '.local').exists() and watch.is_symlink() and not (home / '.hermes/cron').exists()
+    assert not (home / 'Library/LaunchAgents/sh.hereby.phone-answer.plist').exists()
     install()
     first = installed()
-    links, watch_is_link, _, jobs = first
-    assert links == {command: str(MINI / command) for command in COMMANDS + ['live-meeting-sync-status', 'meeting-bot']}
+    links, watch_is_link, _, plist_bytes, jobs = first
+    assert links == {command: str(MINI / command) for command in COMMANDS + [
+        'live-meeting-phone', 'live-meeting-phone-answer', 'live-meeting-phone-sync', 'live-meeting-sync-status', 'meeting-bot']}
     assert not watch_is_link and canonical.read_text() == '#!/bin/sh\necho wake-gate-output\n'
     assert subprocess.run(['bash', str(watch)], env=env, capture_output=True, text=True).stdout == 'wake-gate-output\n'
     by_name = {item['name']: item for item in jobs}
     job = dict(by_name['listener-meeting-processing'])
-    assert len(jobs) == 2 and 'meeting-processing' in job.pop('prompt')
+    assert len(jobs) == 4 and 'meeting-processing' in job.pop('prompt')
     assert job == {'name': 'listener-meeting-processing', 'schedule': 'every 60m', 'deliver': 'local',
                    'skills': ['meeting-processing'], 'script': 'listener-watch.sh', 'no_agent': False,
                    'enabled_toolsets': ['terminal', 'file', 'skills']}
@@ -473,6 +478,29 @@ def test_install_links_commands_and_converges_the_hermes_job(fake_home):
     assert tick == {'name': 'meeting-bot-tick', 'schedule': '* * * * *', 'deliver': 'photon', 'failure_deliver': 'local',
                     'script': 'meeting-bot-tick.sh', 'no_agent': True}
     assert (home / '.hermes/scripts/meeting-bot-tick.sh').read_bytes() == (MINI / 'hermes-meeting-bot-tick.sh').read_bytes()
+    updater = dict(by_name['hereby-auto-update'])
+    assert updater == {'name': 'hereby-auto-update', 'schedule': '*/5 * * * *', 'deliver': 'local', 'failure_deliver': 'local',
+                       'script': 'hereby-auto-update.sh', 'no_agent': True}
+    assert (home / '.hermes/scripts/hereby-auto-update.sh').read_bytes() == (MINI / 'hermes-hereby-auto-update.sh').read_bytes()
+    phone_sync = dict(by_name['hereby-phone-sync'])
+    assert phone_sync == {'name': 'hereby-phone-sync', 'schedule': '*/5 * * * *', 'deliver': 'local', 'failure_deliver': 'local',
+                          'script': 'hereby-phone-sync.sh', 'no_agent': True}
+    assert (home / '.hermes/scripts/hereby-phone-sync.sh').read_bytes() == (MINI / 'hermes-phone-sync.sh').read_bytes()
+    import plistlib, stat
+    plist_path = home / 'Library/LaunchAgents/sh.hereby.phone-answer.plist'
+    assert stat.S_IMODE(plist_path.stat().st_mode) == 0o600
+    agent = plistlib.loads(plist_bytes)
+    assert agent['Label'] == 'sh.hereby.phone-answer'
+    assert agent['ProgramArguments'] == [str(home / '.local/bin/live-meeting-phone-answer')]
+    assert agent['KeepAlive'] is True and agent['RunAtLoad'] is True
+    launchctl_calls = (home.parent / 'launchctl.log').read_text().splitlines()
+    assert any(line.startswith('bootstrap ') and str(plist_path) in line for line in launchctl_calls)
     assert "'edit'" in install('--dry-run')
     install()
     assert installed() == first
+    # When HEREBY_RELAY_URL is set at install time, it is persisted into the LaunchAgent environment.
+    env_with_relay = {**env, 'HEREBY_RELAY_URL': 'https://relay.example'}
+    result = subprocess.run(['sh', str(MINI / 'install.sh')], env=env_with_relay, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    agent_with_env = plistlib.loads(plist_path.read_bytes())
+    assert agent_with_env['EnvironmentVariables']['HEREBY_RELAY_URL'] == 'https://relay.example'

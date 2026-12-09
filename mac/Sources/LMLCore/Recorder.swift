@@ -44,7 +44,7 @@ public struct RecorderError: Error, Equatable, Sendable {
     public init(reply: String) { self.reply = reply }
 }
 
-/// Panel actions over the recorder's control socket; Ask goes to the meeting helpers (PLAN.md contract C5).
+/// Panel actions over Hereby's control socket; Ask goes to the meeting helpers (PLAN.md contract C5).
 public struct ControlActions: RecorderActions {
     public static let askTimeout: TimeInterval = 120
     public static let liveAskTimeout: TimeInterval = 30
@@ -59,7 +59,7 @@ public struct ControlActions: RecorderActions {
     private let setup: @Sendable (Bool) -> Void
     private let relaunch: @Sendable () -> Void
     /// `screenContext` sends the screen with every live question; Read screen always sends it. `access` and `relaunch`
-    /// run in the recorder's own process (see `requestAccess`, `setupWindow` and `restart`).
+    /// run in Hereby's own process (see `requestAccess`, `setupWindow` and `restart`).
     public init(paths: SessionPaths, helpers: MeetingHelpers?, runner: any ProcessRunner = LocalProcessRunner(), screenContext: Bool = false,
                 grab: @escaping @Sendable (_ ask: Bool) async -> String? = { await ScreenGrab.jpegBase64(ask: $0) },
                 access: @escaping @Sendable (Permission) async -> Void = { _ in },

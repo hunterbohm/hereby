@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// The newest signed release, as `appcast.json` on the release page describes it. `mac/scripts/release.sh` writes it with
-/// `lml-release feed`; `ReleaseUpdater` reads it. The signature is Ed25519 over the zip's bytes, the same scheme as
+/// `hereby-release feed`; `ReleaseUpdater` reads it. The signature is Ed25519 over the zip's bytes, the same scheme as
 /// Sparkle's `sparkle:edSignature`, so the keys would carry over to Sparkle unchanged.
 public struct ReleaseFeed: Codable, Sendable, Equatable {
     public var version: ReleaseVersion

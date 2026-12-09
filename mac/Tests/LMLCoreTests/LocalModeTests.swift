@@ -297,12 +297,13 @@ struct DoneCommandTests {
     }
 
     @Test func theSettingWinsAndTheDefaultIsTheHandoffScript() throws {
-        let executable = repository.appendingPathComponent("mac/.build/debug/lml")
+        let executable = repository.resolvingSymlinksInPath().appendingPathComponent("mac/.build/debug/hereby")
         let set = try Settings(toml: "done_command = \"hermes cron run listener-meeting-processing\"\n")
         #expect(try DoneCommand.resolve(set, executable: executable) == DoneCommand(words: ["hermes", "cron", "run", "listener-meeting-processing"]))
-        #expect(try DoneCommand.resolve(Settings(), executable: executable) == handoff)
+        // Resolved like the lookup does: under /tmp, SwiftPM builds from /private/tmp and resolving drops /private again.
+        #expect(try DoneCommand.resolve(Settings(), executable: executable) == DoneCommand.handoff(script: script.resolvingSymlinksInPath()))
         #expect(Settings().doneCommand == nil)
-        #expect(try DoneCommand.resolve(Settings(), executable: URL(fileURLWithPath: "/nowhere/lml")) == nil)
+        #expect(try DoneCommand.resolve(Settings(), executable: URL(fileURLWithPath: "/nowhere/hereby")) == nil)
         #expect(throws: SettingsError.self) { _ = try DoneCommand.resolve(Settings(toml: "done_command = \"run 'x\"\n"), executable: executable) }
     }
 
@@ -313,7 +314,7 @@ struct DoneCommandTests {
         try FileManager.default.createDirectory(at: app.appendingPathComponent("Resources"), withIntermediateDirectories: true)
         let bundled = app.appendingPathComponent("Resources/hereby-handoff.sh")
         try FileManager.default.copyItem(at: script, to: bundled)
-        let executable = app.appendingPathComponent("MacOS/lml")
+        let executable = app.appendingPathComponent("MacOS/hereby")
         #expect(DoneCommand.locateHandoff(executable: executable)?.path == bundled.resolvingSymlinksInPath().path)
     }
 }

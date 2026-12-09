@@ -1,0 +1,61 @@
+# Hereby for iPhone. `xcodegen generate` writes Hereby.xcodeproj, which is not tracked.
+name: Hereby
+options:
+  bundleIdPrefix: sh.hereby
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: PWPAYDPDFX
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+packages:
+  HerebyCore:
+    path: HerebyCore
+targets:
+  Hereby:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: HerebyApp
+      - path: Shared
+    dependencies:
+      - package: HerebyCore
+      - target: HerebyLiveActivity
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.hereby.ios
+        PRODUCT_NAME: Hereby
+        INFOPLIST_FILE: HerebyApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: HerebyApp/Hereby.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+  HerebyLiveActivity:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: HerebyLiveActivity
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.hereby.ios.LiveActivity
+        INFOPLIST_FILE: HerebyLiveActivity/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+schemes:
+  Hereby:
+    build:
+      targets:
+        Hereby: all
+    run:
+      config: Debug
+    archive:
+      config: Release

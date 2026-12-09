@@ -1,8 +1,8 @@
 // Zoom's popups and the board share's follow-up (zoom-ui.mjs), against a small fake page. Run: node --test bot/container/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { HOST_ONLY, pressPopups, SHARE_DISABLED, SHARE_RETRY_FOR_MS, SHARE_RETRY_MS, SHARE_SETTLE_MS, ShareFollow,
-  ZOOM_POPUPS } from './zoom-ui.mjs';
+import { checkShare, HOST_ONLY, pressPopups, SHARE_DISABLED, SHARE_RETRY_FOR_MS, SHARE_RETRY_MS, SHARE_SETTLE_MS, ShareFollow,
+  stopShare, ZOOM_POPUPS } from './zoom-ui.mjs';
 
 // A fake element: its own words, a label, children, and whether it is on screen. Only what pressPopups uses, with the
 // few selectors it asks for.
@@ -170,4 +170,32 @@ test('a refusal ends a pending share at once', () => {
   share.refused();
   time.add(SHARE_SETTLE_MS);
   assert.equal(share.failed(), false);
+});
+
+test('when Zoom chat hides Stop Share, checking or stopping closes chat first so the share stays accurate', async () => {
+  let chat = true;
+  let sharing = true;
+  let closed = 0;
+  const visible = async () => sharing && !chat;
+  const chatOpen = async () => chat;
+  const closeChat = async () => { chat = false; closed += 1; };
+  // Running share hidden behind open chat: closes chat and sees it is still up.
+  assert.equal(await checkShare({ visible, chatOpen, closeChat, expectUp: true }), true);
+  assert.equal(closed, 1);
+  // Idle (no share expected) with chat open: leaves chat alone.
+  chat = true;
+  sharing = false;
+  assert.equal(await checkShare({ visible, chatOpen, closeChat, expectUp: false }), false);
+  assert.equal(closed, 1);
+  // Stopping a share hidden behind open chat: closes chat and presses Stop Share.
+  chat = true;
+  sharing = true;
+  const pressStop = async () => {
+    if (!sharing || chat) return false;
+    sharing = false;
+    return true;
+  };
+  assert.equal(await stopShare({ pressStop, closeChat }), true);
+  assert.equal(sharing, false);
+  assert.equal(closed, 2);
 });

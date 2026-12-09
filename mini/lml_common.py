@@ -142,8 +142,13 @@ def config(path=None):
     return value if isinstance(value, dict) else {}
 
 
+def forgotten_sids(root):
+    return {sid for item in read_jsonl(Path(root) / 'forgotten.jsonl')
+            if isinstance((sid := item.get('sid')), str) and sid}
+
+
 def forgotten(root, sid):
-    return any(item.get('sid') == sid for item in read_jsonl(Path(root) / 'forgotten.jsonl'))
+    return sid in forgotten_sids(root)
 
 
 @dataclass

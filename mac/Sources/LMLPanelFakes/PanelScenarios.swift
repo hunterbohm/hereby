@@ -11,6 +11,8 @@ public struct PanelScenario {
     public let name: String
     public let recorder: FakeRecorder
     public let store: PanelStore
+    /// What the user does once the panel is up, like pointing at a row: the panel clears its selection as it appears.
+    public var shown: (@MainActor () -> Void)?
 }
 
 @MainActor
@@ -26,9 +28,24 @@ public enum PanelScenarios {
                                                   second: parts.count > 2 ? parts[2] : 0))!
     }
 
-    public static func makeStore(_ snapshot: RecorderSnapshot, now: Date) -> (FakeRecorder, PanelStore) {
+    public static let builtInMic = Mic(id: 1, name: "MacBook Pro Microphone", kind: .builtIn)
+    public static let airPods = Mic(id: 2, name: "Ari's AirPods Pro", kind: .bluetooth)
+    public static let deskMic = Mic(id: 3, name: "Shure MV7+", kind: .external)
+
+    /// A desk mic, the Mac's own, and AirPods unless `connected` says otherwise, with a settings file of its own per
+    /// store. The file holds `settings`, or starts out missing.
+    public static func mics(_ connected: [Mic] = [builtInMic, airPods, deskMic], settings: String? = nil) -> MicSettings {
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hereby-scenario-\(UUID().uuidString)/settings.toml")
+        if let settings {
+            try! FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! settings.write(to: file, atomically: true, encoding: .utf8)
+        }
+        return MicSettings(connected: { connected }, settings: { file })
+    }
+
+    public static func makeStore(_ snapshot: RecorderSnapshot, now: Date, mics: MicSettings = mics()) -> (FakeRecorder, PanelStore) {
         let fake = FakeRecorder(snapshot)
-        let store = PanelStore(snapshot: snapshot, actions: fake, clock: { now }, openURL: { _ in })
+        let store = PanelStore(snapshot: snapshot, actions: fake, clock: { now }, mics: mics, openURL: { _ in })
         store.timeZone = zone
         store.locale = locale
         return (fake, store)
@@ -141,8 +158,9 @@ public enum PanelScenarios {
 
     public static func all() async -> [PanelScenario] {
         var list: [PanelScenario] = []
-        func add(_ name: String, _ snapshot: RecorderSnapshot, now: Date, _ prepare: (FakeRecorder, PanelStore) async -> Void = { _, _ in }) async {
-            let (fake, store) = makeStore(snapshot, now: now)
+        func add(_ name: String, _ snapshot: RecorderSnapshot, now: Date, mics: MicSettings = mics(),
+                 _ prepare: (FakeRecorder, PanelStore) async -> Void = { _, _ in }) async {
+            let (fake, store) = makeStore(snapshot, now: now, mics: mics)
             await prepare(fake, store)
             list.append(PanelScenario(name: name, recorder: fake, store: store))
         }
@@ -153,7 +171,31 @@ public enum PanelScenarios {
                      FeedBuilder.agenda("Focus block", start: time("16:00"), end: time("17:30"), meeting: false),
                      FeedBuilder.agenda("Intro with Larkspur", start: time("17:30"), end: time("18:00"), url: "https://zoom.us/j/5512345678")]
         let idleFeed = FeedBuilder.feed(at: idleNow.addingTimeInterval(-30), next: upNext, today: today, recent: recentRows(now: idleNow))
+        /// A mic list with the pointer on one of its lines.
+        func point(_ name: String, at entry: MicOrder.Entry, mics: MicSettings = mics()) {
+            let (fake, store) = makeStore(RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics)
+            store.homeOpened = [.mic]
+            list.append(PanelScenario(name: name, recorder: fake, store: store) { store.homeSelection = .mic(entry) })
+        }
         await add("idle", RecorderSnapshot(feed: idleFeed), now: idleNow)
+        await add("idle-mics-open", RecorderSnapshot(feed: idleFeed), now: idleNow) { _, store in store.homeOpened = [.mic] }
+        point("idle-mics-hover", at: .mic(airPods))
+        point("idle-mics-hover-first", at: .mic(deskMic))
+        await add("idle-mics-chosen", RecorderSnapshot(feed: idleFeed), now: idleNow) { _, store in
+            store.homeOpened = [.mic]
+            store.preferMic(airPods)
+            store.preferMic(deskMic)
+        }
+        // The desk mic the order names first is unplugged: it keeps its place, and the next one down is used.
+        let unplugged = { mics([builtInMic, airPods], settings: "mic_order = [\"Shure MV7+\", \"AirPods\"]\n") }
+        await add("idle-mics-unplugged", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: unplugged())
+        await add("idle-mics-unplugged-open", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: unplugged()) { _, store in
+            store.homeOpened = [.mic]
+        }
+        point("idle-mics-forget", at: .absent("Shure MV7+"), mics: unplugged())
+        await add("idle-mics-one", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics([builtInMic]))
+        await add("idle-mics-none", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics([]))
+        await add("idle-mics-error", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics(settings: "mic_order = [\"Shure MV7+\"\n"))
         await add("idle-connecting", RecorderSnapshot(), now: idleNow)
         await add("idle-empty", RecorderSnapshot(feed: FeedBuilder.feed(at: idleNow)), now: idleNow)
         let stale = RecorderSnapshot(feed: FeedBuilder.feed(at: idleNow.addingTimeInterval(-25 * 60), next: upNext,

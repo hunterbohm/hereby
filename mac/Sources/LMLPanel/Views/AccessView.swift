@@ -8,20 +8,22 @@ struct AccessView: View {
     var body: some View {
         let copy = PanelCopy.access(content, now: store.now, in: store.timeZone, locale: store.locale)
         PanelLayout {
-            HStack {
-                Pill(text: "Needs access", symbol: "exclamationmark.triangle", tone: .warn)
-                Spacer(minLength: 8)
-                HealthLine(micOK: content.micOK, audioOK: content.audioOK)
+            // What is wrong first, then one quiet line for which source is off.
+            VStack(alignment: .leading, spacing: 4) {
+                Text(copy.title).font(Fonts.title).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Pill(text: "Needs access", symbol: "exclamationmark.triangle.fill", tone: .warn)
+                    Text("·").font(Fonts.sub).foregroundStyle(.secondary).accessibilityHidden(true)
+                    HealthLine(micOK: content.micOK, audioOK: content.audioOK)
+                }
             }
+            .accessibilityElement(children: .combine)
         } content: {
             VStack(alignment: .leading, spacing: 0) {
                 ProblemBanner(store: store, includeCapture: false).padding(.bottom, store.health.miniReachable ? 0 : 12)
-                Text(copy.title).font(Fonts.titleSmall)
                 Text(copy.detail)
-                    .font(Fonts.sub)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 4)
                 if let next = copy.next {
                     Text(next)
                         .font(Fonts.sub)
@@ -32,7 +34,7 @@ struct AccessView: View {
             }
             .accessibilityElement(children: .combine)
         } footer: {
-            HStack {
+            HStack(spacing: 2) {
                 if !store.snapshot.access.ready {
                     Button("Set up access") { store.showSetup() }
                         .buttonStyle(PanelButtonStyle(kind: .primary))
@@ -44,7 +46,7 @@ struct AccessView: View {
                 }
                 Spacer(minLength: 0)
                 Button("All recent") { store.navigate(.list) }
-                    .buttonStyle(LinkButtonStyle())
+                    .buttonStyle(QuietButtonStyle())
                     .accessibilityLabel("All recent meetings")
             }
         }

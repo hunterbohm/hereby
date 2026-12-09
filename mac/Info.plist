@@ -4,12 +4,12 @@
 <key>CFBundleIdentifier</key><string>sh.hereby.recorder</string>
 <key>CFBundleName</key><string>Hereby</string>
 <!-- macOS names an app by its file name unless this matches the file name, and then shows the localized name from
-     en.lproj/InfoPlist.strings, "Hereby". The file stays LiveMeetingListener.app: the LaunchAgent, the updater and the
-     install scripts find the app by that path. -->
-<key>CFBundleDisplayName</key><string>LiveMeetingListener</string>
+     en.lproj/InfoPlist.strings. The bundle id stays sh.hereby.recorder: macOS keys the microphone, system audio and
+     screen grants to it. -->
+<key>CFBundleDisplayName</key><string>Hereby</string>
 <key>LSHasLocalizedDisplayName</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleExecutable</key><string>lml</string>
+<key>CFBundleExecutable</key><string>hereby</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>

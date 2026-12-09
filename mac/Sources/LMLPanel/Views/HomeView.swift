@@ -1,10 +1,11 @@
+import CoreAudio
 import SwiftUI
 import LMLCore
 
-/// Ready and before a call: the next call large on top, then one keyboard list (like a macOS menu) of what comes
-/// later today, recent calls, and Record in person. ↑ and ↓ move the blue selection, Return opens it; with nothing
-/// selected Return joins the next call, and with text typed it asks about any meeting. Opened from a call, the call
-/// takes the next call's place on top, and Escape or Return goes back to it.
+/// Ready and before a call: the next call and Join on top, and nothing else at rest. Under it one quiet list, like a
+/// macOS menu: the ask field, then "Later today", "Recent" and "Mic for calls", each closed behind one row that opens it. ↑ and ↓ move
+/// the selection, Return opens it; with nothing selected Return joins the next call, and with text typed it asks about
+/// any meeting. Opened from a call, the call takes the next call's place on top, and Escape or Return goes back to it.
 struct HomeView: View {
     enum Mode: Equatable {
         case idle(IdleContent)
@@ -13,14 +14,13 @@ struct HomeView: View {
 
     let mode: Mode
     @Bindable var store: PanelStore
-    @State private var selection: Int?
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
         let rows = self.rows
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                ProblemBanner(store: store).padding(.bottom, store.health.isOK ? 0 : 12)
+                ProblemBanner(store: store).padding(.bottom, store.health.isOK ? 0 : 14)
                 if store.snapshot.phase == .armed { ArmedLine().padding(.bottom, 12) }
                 if let live = store.live {
                     BackToCall(content: live.content, paused: live.paused, store: store)
@@ -28,40 +28,48 @@ struct HomeView: View {
                         HermesCard(target: target, store: store).padding(.top, 12)
                     }
                 } else if connecting {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("Connecting to the mini…").foregroundStyle(.secondary)
                     }
                     .accessibilityElement(children: .combine)
                 } else if let meeting = heroMeeting {
-                    NextCallHero(meeting: meeting, owed: owed, owedLabel: owedLabel, store: store)
+                    NextCallHero(meeting: meeting, owed: owed, owedLabel: owedLabel, imminent: isBefore, store: store)
                 } else {
-                    Text("No calls coming up").font(Fonts.titleSmall).foregroundStyle(.secondary)
+                    Text("No calls coming up").font(Fonts.title).foregroundStyle(.secondary)
                 }
             }
-            .padding(16)
-            Divider().padding(.horizontal, 12)
-            askField(rows)
-                .padding(.horizontal, 8)
-                .padding(.top, 8)
-            if let entry = store.anyAsk {
-                AskBubble(entry: entry) { Task { await store.submitAnyAsk(entry.question) } }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 16)
+            Hairline().padding(.horizontal, 16)
+            VStack(alignment: .leading, spacing: 0) {
+                askField(rows)
+                if let entry = store.anyAsk {
+                    AskBubble(entry: entry) { Task { await store.submitAnyAsk(entry.question) } }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                }
+                HomeList(rows: rows, open: open, recent: recent, selection: $store.homeSelection, store: store) { activate($0) }
             }
-            HomeList(sections: sections(rows), selection: $selection, store: store)
-                .padding(.horizontal, 6)
-                .padding(.top, 4)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
             ActionFooter(store: store)
                 .padding(.horizontal, 16)
-                .padding(.top, store.action == .idle ? 0 : 8)
+                .padding(.bottom, store.action == .idle ? 0 : 10)
             UpdateRow(store: store)
-            Divider().padding(.top, 6)
-            HomeFooter(store: store)
+            Hairline()
+            HomeFooter(store: store, record: rows.contains(.recordInPerson)
+                ? (store.homeSelection == .recordInPerson, { activate(.recordInPerson) }) : nil)
         }
-        // The selection is a position in the list, so any change to the list clears it rather than let it land on
-        // another row that Return would then open.
-        .onChange(of: rows.map(\.withoutHermes)) { selection = nil }
+        // Any change to what the list holds clears selection, and collapsing a group clears selection if its row hid.
+        // Toggling a group header keeps selection on that header because its identity stays in `rows`.
+        .onChange(of: allRows.map(\.withoutHermes)) { store.homeSelection = nil }
+        .onChange(of: rows.map(\.selection)) { _, visible in
+            if let selected = store.homeSelection, !visible.contains(selected) {
+                store.homeSelection = nil
+            }
+        }
     }
 
     // MARK: Content
@@ -70,6 +78,8 @@ struct HomeView: View {
         if case .idle(let content) = mode { return content.connecting }
         return false
     }
+
+    private var isBefore: Bool { if case .before = mode { true } else { false } }
 
     private var heroMeeting: PanelMeeting? {
         guard store.live == nil else { return nil }
@@ -89,92 +99,145 @@ struct HomeView: View {
         return ""
     }
 
-    private var rows: [HomeRow] {
-        var out: [HomeRow] = []
+    /// A call with no link that is about to start: Record in person takes Join's place on top, and Return presses it.
+    private var heroRecords: Bool {
+        guard isBefore, let meeting = heroMeeting else { return false }
+        return meeting.meetingURL.flatMap(PanelLinks.url) == nil
+    }
+
+    /// The lists the user opened. Until they open or close one by hand, "All recent" opens Recent and nothing else is open.
+    private var open: Set<HomeGroup> { store.homeOpened ?? (store.focus == .list ? [.recent] : []) }
+
+    private var later: [PanelAgendaItem] {
         let today: [PanelAgendaItem]
         switch mode {
         case .idle(let content): today = content.today
         case .before(let content): today = content.today
         }
         let hero = heroMeeting
-        for item in today where !(hero.map { $0.start == item.start && $0.title == item.title } ?? false) {
-            out.append(.event(item))
+        return today.filter { item in !(hero.map { $0.start == item.start && $0.title == item.title } ?? false) }
+    }
+
+    private var recent: [AfterContent] {
+        if case .idle(let content) = mode { return content.recent }
+        return []
+    }
+
+    /// Every row the list can show, with both groups open.
+    private var allRows: [HomeRow] { rows(open: [.later, .recent, .mic]) }
+    var rows: [HomeRow] { rows(open: open) }
+
+    private func rows(open: Set<HomeGroup>) -> [HomeRow] {
+        var out: [HomeRow] = []
+        let later = self.later
+        if !later.isEmpty {
+            out.append(.group(.later, count: later.count))
+            if open.contains(.later) {
+                out += later.enumerated().map { HomeRow.event($0.element, index: $0.offset) }
+            }
         }
         switch mode {
-        case .idle(let content): out += content.recent.map(HomeRow.recent)
-        case .before(let content): if let last = content.lastCall { out.append(.recent(last)) }
+        case .idle(let content):
+            if !content.recent.isEmpty {
+                out.append(.group(.recent, count: content.recent.count))
+                if open.contains(.recent) { out += content.recent.map(HomeRow.recent) }
+            }
+        case .before(let content):
+            // One call is not worth a row to open it.
+            if let last = content.lastCall { out.append(.recent(last)) }
         }
-        // The recorder takes one recording at a time.
-        if store.live == nil { out.append(.recordInPerson) }
+        if store.listsMics {
+            out.append(.group(.mic, count: store.micEntries.count))
+            if open.contains(.mic), store.canOrderMics {
+                out += store.micEntries.enumerated().map { HomeRow.mic($0.element, place: $0.offset + 1) }
+            }
+        }
+        // Hereby takes one recording at a time, and the hero already offers it for a call with no link.
+        if store.live == nil, !heroRecords { out.append(.recordInPerson) }
         return out
     }
 
-    private func sections(_ rows: [HomeRow]) -> [HomeSection] {
-        var later: [Int] = [], recent: [Int] = [], actions: [Int] = []
-        for (index, row) in rows.enumerated() {
-            switch row {
-            case .event: later.append(index)
-            case .recent: recent.append(index)
-            case .recordInPerson: actions.append(index)
+    func activate(_ row: HomeRow) {
+        if case .group(let group, _) = row {
+            // One mic, or none, is a line to read: there is no order to open.
+            if group == .mic, !store.canOrderMics { return }
+            var next = open
+            if !next.insert(group).inserted { next.remove(group) }
+            withAnimation(.snappy(duration: 0.2)) { store.homeOpened = next }
+            if let selected = store.homeSelection, !rows(open: next).map(\.selection).contains(selected) {
+                store.homeSelection = nil
             }
+        } else {
+            row.activate(store)
         }
-        let recentTitle: String
-        if case .before = mode { recentTitle = "Last call" } else { recentTitle = "Recent" }
-        return [HomeSection(title: "Later today", rows: later.map { ($0, rows[$0]) }),
-                HomeSection(title: recentTitle, rows: recent.map { ($0, rows[$0]) }),
-                HomeSection(title: nil, rows: actions.map { ($0, rows[$0]) })]
-            .filter { !$0.rows.isEmpty }
     }
 
     // MARK: Keyboard
 
+    /// The ask field is a row of the list, not a boxed well: it has the keyboard from the moment the panel opens.
     private func askField(_ rows: [HomeRow]) -> some View {
-        TextField("", text: $store.anyDraft)
-            .textFieldStyle(.plain)
-            .font(Fonts.body)
-            .focused($fieldFocused)
-            .background(alignment: .leading) {
-                if store.anyDraft.isEmpty {
-                    Text("Ask about any meeting").foregroundStyle(.tertiary).allowsHitTesting(false)
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            TextField("", text: $store.anyDraft)
+                .textFieldStyle(.plain)
+                .font(Fonts.body)
+                .focused($fieldFocused)
+                .background(alignment: .leading) {
+                    if store.anyDraft.isEmpty {
+                        Text("Ask about any meeting").foregroundStyle(.tertiary).allowsHitTesting(false)
+                    }
                 }
+                .onSubmit { submit(rows) }
+                .onKeyPress(.downArrow) { move(1, in: rows); return .handled }
+                .onKeyPress(.upArrow) { move(-1, in: rows); return .handled }
+                .onKeyPress(.escape) {
+                    if store.homeSelection != nil { store.homeSelection = nil; return .handled }
+                    guard store.live != nil, store.action == .idle else { return .ignored }
+                    store.navigate(.auto)
+                    return .handled
+                }
+                .accessibilityLabel("Ask about any meeting")
+                .accessibilityHint("Arrow keys move through the list below")
+            if store.isAskingAny {
+                ProgressView().controlSize(.mini)
+            } else if !store.anyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ShortcutHint(keys: "↩")
             }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
-            .onSubmit { submit(rows) }
-            .onKeyPress(.downArrow) { move(1, count: rows.count); return .handled }
-            .onKeyPress(.upArrow) { move(-1, count: rows.count); return .handled }
-            .onKeyPress(.escape) {
-                if selection != nil { selection = nil; return .handled }
-                guard store.live != nil, store.action == .idle else { return .ignored }
-                store.navigate(.auto)
-                return .handled
-            }
-            .disabled(store.isAskingAny)
-            .accessibilityLabel("Ask about any meeting")
-            .accessibilityHint("Arrow keys move through the list below")
-            .onAppear { fieldFocused = true }
-    }
-
-    private func move(_ step: Int, count: Int) {
-        guard count > 0 else { return }
-        if let index = selection {
-            let next = index + step
-            selection = next < 0 ? nil : min(next, count - 1)
-        } else if step > 0 {
-            selection = 0
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .disabled(store.isAskingAny)
+        .onAppear {
+            fieldFocused = true
+            store.homeSelection = nil
         }
     }
 
-    private func submit(_ rows: [HomeRow]) {
+    func move(_ step: Int, in rows: [HomeRow]) {
+        guard !rows.isEmpty else { store.homeSelection = nil; return }
+        if let selected = store.homeSelection, let index = rows.firstIndex(where: { $0.selection == selected }) {
+            let next = index + step
+            store.homeSelection = next < 0 ? nil : rows[min(next, rows.count - 1)].selection
+        } else if step > 0 {
+            store.homeSelection = rows[0].selection
+        }
+    }
+
+    func submit(_ rows: [HomeRow]) {
         if !store.anyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Task { await store.submitAnyAsk() }
-        } else if let index = selection, rows.indices.contains(index) {
-            rows[index].activate(store)
+        } else if let selected = store.homeSelection, let row = rows.first(where: { $0.selection == selected }) {
+            activate(row)
         } else if store.live != nil {
             store.navigate(.auto)
         } else if let url = heroMeeting?.meetingURL.flatMap(PanelLinks.url) {
             store.open(url)
+        } else if heroRecords, !store.isBusy {
+            Task { await store.perform(.startInPerson) }
         }
     }
 }
@@ -189,14 +252,10 @@ struct BackToCall: View {
         Button { store.navigate(.auto) } label: {
             HStack(spacing: 8) {
                 Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                if paused {
-                    Image(systemName: "pause.fill").font(.system(size: 10))
-                } else {
-                    Circle().fill(Palette.record).frame(width: 8, height: 8)
-                }
+                TallyLight(status: paused ? .paused : .recording)
                 Text(content.title).font(Fonts.titleSmall).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 8)
-                Elapsed(startedAt: content.startedAt, stoppedAt: content.stoppedAt, paused: paused, store: store, font: Fonts.sub)
+                Elapsed(startedAt: content.startedAt, stoppedAt: content.stoppedAt, paused: paused, store: store)
             }
             .contentShape(Rectangle())
         }
@@ -208,11 +267,13 @@ struct BackToCall: View {
 
 // MARK: Hero
 
-/// The next call, large: when, a countdown, the title, the brief, and Join.
+/// The next call, alone on top: how long until it, its title, the brief, and Join.
 struct NextCallHero: View {
     let meeting: PanelMeeting
     let owed: [String]
     let owedLabel: String
+    /// Inside the call's Before window: with no link, Record in person takes Join's place.
+    let imminent: Bool
     let store: PanelStore
 
     var body: some View {
@@ -221,25 +282,24 @@ struct NextCallHero: View {
         let countdown = PanelText.countdown(to: meeting.start, end: meeting.end, now: store.now, in: store.timeZone,
                                             locale: store.locale)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(["Next call", platform].compactMap { $0 }.joined(separator: " · "))
-                Spacer(minLength: 8)
-                Text(PanelText.upcoming(meeting.start, now: store.now, in: store.timeZone, locale: store.locale))
-                    .monospacedDigit()
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Countdown(value: countdown.value, unit: countdown.unit)
+                Spacer(minLength: 0)
+                // Once it has started the countdown itself says when.
+                if meeting.start > store.now {
+                    Text(PanelText.clock(meeting.start, in: store.timeZone, locale: store.locale))
+                        .font(Fonts.sub)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
             }
-            .font(Fonts.sub)
-            .foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(countdown.value).font(.system(size: 40, weight: .light)).monospacedDigit()
-                Text(countdown.unit).font(.system(size: 15)).foregroundStyle(.secondary)
-            }
-            .padding(.top, 8)
             .accessibilityElement(children: .combine)
             Text(meeting.title)
                 .font(Fonts.title)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
+                .padding(.top, 3)
             // Before a call the owed tasks are listed one by one, so the brief's own "You owe …" line would repeat them.
             let brief = Array(meeting.brief.filter { owed.isEmpty || !$0.hasPrefix(owedLabel) }.prefix(2))
             if !brief.isEmpty {
@@ -250,71 +310,132 @@ struct NextCallHero: View {
                 }
                 .font(Fonts.sub)
                 .foregroundStyle(.secondary)
-                .padding(.top, 8)
+                .padding(.top, 6)
             }
             if !owed.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(owedLabel).font(Fonts.sub).foregroundStyle(.secondary)
+                    Text(owedLabel).font(Fonts.label).foregroundStyle(.secondary).padding(.bottom, 1)
                     ForEach(Array(owed.enumerated()), id: \.offset) { _, task in
-                        Label { Text(task).fixedSize(horizontal: false, vertical: true) } icon: {
-                            Image(systemName: "square").foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: "square").font(.system(size: 11)).foregroundStyle(.tertiary).frame(width: 14)
+                            Text(task).fixedSize(horizontal: false, vertical: true)
                         }
                         .font(Fonts.sub)
                     }
                 }
-                .padding(.top, 10)
+                .padding(.top, 12)
                 .accessibilityElement(children: .combine)
             }
             if let url {
                 let hermes = store.hermesTarget(for: meeting)
                 HStack(spacing: 8) {
                     Button { store.open(url) } label: {
-                        HStack {
+                        HStack(spacing: 7) {
+                            Image(systemName: "video.fill").font(.system(size: 11))
                             Text("Join \(platform ?? "call")")
                             Spacer(minLength: 8)
                             ShortcutHint(keys: "↩")
                         }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(RoundedRectangle(cornerRadius: 8))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(JoinButtonStyle())
                     .accessibilityLabel("Join \(platform ?? "call")")
                     if let hermes, store.hermes(hermes).phase == .off {
                         SendHermesButton(target: hermes, store: store)
                     }
                 }
-                .padding(.top, 12)
+                .padding(.top, 16)
                 if let hermes {
                     let state = store.hermes(hermes)
                     if state.phase != .off { HermesCard(target: hermes, store: store).padding(.top, 8) }
                 }
+            } else if imminent {
+                Button { Task { await store.perform(.startInPerson) } } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "mic.fill").font(.system(size: 11))
+                        Text("Record in person")
+                        Spacer(minLength: 8)
+                        ShortcutHint(keys: "↩")
+                    }
+                }
+                .buttonStyle(JoinButtonStyle())
+                .disabled(store.isBusy)
+                .padding(.top, 16)
             } else {
-                Text("No call link. Use Record in person below when it starts.")
+                Text("No call link. Record in person when it starts.")
                     .font(Fonts.sub)
                     .foregroundStyle(.secondary)
-                    .padding(.top, 10)
+                    .padding(.top, 6)
             }
+        }
+    }
+}
+
+/// The time left, set like a clock face: the figures large and light, their units small beside them.
+private struct Countdown: View {
+    let value: String
+    let unit: String
+
+    var body: some View {
+        text
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .accessibilityLabel("Next call, " + [value, unit].filter { !$0.isEmpty }.joined(separator: " "))
+    }
+
+    private var text: Text {
+        let figure = Font.system(size: 34, weight: .light).monospacedDigit()
+        func small(_ words: some StringProtocol) -> Text {
+            Text(" " + words).font(.system(size: 15)).foregroundStyle(.secondary)
+        }
+        let lead = Text(value).font(figure)
+        // A clock time in the unit ("started 3:00 PM") is not a figure; the minutes after an hour ("h 20 min") are.
+        guard Int(value) != nil else { return unit.isEmpty ? lead : Text("\(lead) \(small(unit))") }
+        return unit.split(separator: " ").reduce(lead) { out, word in
+            Int(word) == nil ? Text("\(out)\(small(word))") : Text("\(out)  \(Text(word).font(figure))")
         }
     }
 }
 
 // MARK: List
 
-enum HomeRow: Equatable {
-    case event(PanelAgendaItem)
-    case recent(AfterContent)
+public enum HomeSelection: Equatable, Sendable {
+    case group(HomeGroup)
+    case event(Int)
+    case recent(String)
+    case mic(MicOrder.Entry)
     case recordInPerson
+}
+
+enum HomeRow: Equatable {
+    /// The one row a closed list shows: its name and how many it holds.
+    case group(HomeGroup, count: Int)
+    case event(PanelAgendaItem, index: Int)
+    case recent(AfterContent)
+    /// A line of the mic order and its place in it, counted from 1.
+    case mic(MicOrder.Entry, place: Int)
+    case recordInPerson
+
+    var selection: HomeSelection {
+        switch self {
+        case .group(let group, _): .group(group)
+        case .event(_, let index): .event(index)
+        case .recent(let row): .recent(row.sid)
+        case .mic(let entry, _): .mic(entry)
+        case .recordInPerson: .recordInPerson
+        }
+    }
 
     @MainActor func activate(_ store: PanelStore) {
         switch self {
-        case .event(let item):
+        case .group:
+            break   // Opening a list is the view's own state; see `HomeView.activate`.
+        case .event(let item, _):
             if let url = item.meetingURL.flatMap(PanelLinks.url) { store.open(url) }
         case .recent(let row):
             store.navigate(.call(row.sid, fromList: true))
+        case .mic(let entry, _):
+            // A mic that is not connected stays where it is; only its Forget button changes it.
+            if let mic = entry.mic { store.preferMic(mic) }
         case .recordInPerson:
             Task { await store.perform(.startInPerson) }
         }
@@ -324,65 +445,86 @@ enum HomeRow: Equatable {
 extension HomeRow {
     /// The row as the keyboard selection sees it: Hermes changing on a row is not a change to the list.
     var withoutHermes: HomeRow {
-        guard case .event(var item) = self else { return self }
+        guard case .event(var item, let index) = self else { return self }
         item.hermes = nil
-        return .event(item)
+        return .event(item, index: index)
     }
 }
 
-struct HomeSection {
-    let title: String?
-    let rows: [(Int, HomeRow)]
-}
-
+/// The rows under the ask field. Record in person is a row for the keyboard, but it is drawn in the footer.
 struct HomeList: View {
-    let sections: [HomeSection]
-    @Binding var selection: Int?
+    let rows: [HomeRow]
+    let open: Set<HomeGroup>
+    let recent: [AfterContent]
+    @Binding var selection: HomeSelection?
     let store: PanelStore
+    let activate: (HomeRow) -> Void
 
     var body: some View {
+        let lastMic = rows.lastIndex { if case .mic = $0 { true } else { false } }
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
-                if let title = section.title {
-                    Text(title)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
-                        .accessibilityAddTraits(.isHeader)
-                } else {
-                    Spacer().frame(height: 4)
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                if row != .recordInPerson {
+                    HomeRowView(row: row, selected: selection == row.selection, open: open, hint: hint(row), store: store) { activate(row) }
+                        .onHover { inside in
+                            if inside { selection = row.selection }
+                            else if selection == row.selection { selection = nil }
+                        }
                 }
-                ForEach(section.rows, id: \.0) { index, row in
-                    HomeRowView(row: row, selected: selection == index, store: store)
-                        .onHover { inside in if inside { selection = index } }
-                }
+                if index == lastMic { MicNote() }
             }
         }
         .disabled(store.isBusy)
+    }
+
+    /// What a closed Recent still owes the user, so closing it hides nothing that needs them, and a mic order that
+    /// can't be read or saved.
+    private func hint(_ row: HomeRow) -> (text: String, alert: Bool)? {
+        if case .group(.mic, _) = row { return store.micProblem.map { (PanelCopy.micProblem($0), true) } }
+        guard case .group(.recent, _) = row, !open.contains(.recent) else { return nil }
+        if recent.contains(where: { $0.state == .failed }) { return (PanelText.filing(.failed), true) }
+        let tasks = recent.reduce(0) { sum, call in
+            guard call.state == .filed, let review = call.review, review.sent, !review.answered else { return sum }
+            return sum + review.tasks
+        }
+        return tasks > 0 ? ("\(PanelText.count(tasks, "task")) to approve", false) : nil
     }
 }
 
 private struct HomeRowView: View {
     let row: HomeRow
     let selected: Bool
+    let open: Set<HomeGroup>
+    let hint: (text: String, alert: Bool)?
     let store: PanelStore
+    let activate: () -> Void
+
+    private var isActionable: Bool {
+        switch row {
+        case .event(let item, _): item.meetingURL != nil
+        case .group(.mic, _): store.canOrderMics
+        case .mic(let entry, _): entry.mic.map { !store.micSaved($0) } ?? false
+        default: true
+        }
+    }
+
+    /// A mic `mic_order` names that is not connected: it is drawn dim.
+    private var absent: String? {
+        if case .mic(.absent(let fragment), _) = row { fragment } else { nil }
+    }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         HStack(spacing: 8) {
-            Button { row.activate(store) } label: {
+            Button(action: activate) {
                 HStack(spacing: 10) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 13))
-                        .frame(width: 16)
-                        .foregroundStyle(selected ? Color.white : Color.secondary)
+                    icon.frame(width: 16)
                     HStack(spacing: 6) {
-                        Text(title).lineLimit(1).truncationMode(.tail)
+                        Text(title).lineLimit(1).truncationMode(.tail).foregroundStyle(absent == nil ? .primary : .secondary)
                         if let detail {
                             Text(detail)
                                 .font(Fonts.sub)
-                                .foregroundStyle(selected ? Color.white.opacity(0.8) : (failed ? Palette.record : Color.secondary))
+                                .foregroundStyle(failed ? AnyShapeStyle(Palette.record) : AnyShapeStyle(absent == nil ? .secondary : .tertiary))
                                 .lineLimit(1)
                         }
                     }
@@ -390,8 +532,8 @@ private struct HomeRowView: View {
                     Spacer(minLength: 8)
                     if let trailing {
                         Text(trailing)
-                            .font(Fonts.stamp)
-                            .foregroundStyle(selected ? Color.white.opacity(0.8) : Color.secondary)
+                            .font(underWay ? Fonts.label : Fonts.stamp)
+                            .foregroundStyle(underWay ? Color.primary : (hint?.alert == true ? Palette.record : Color.secondary))
                             .fixedSize()
                     }
                 }
@@ -399,34 +541,76 @@ private struct HomeRowView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel([title, detail, trailing].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityValue(value)
+            .help(help)
             if let hermes {
-                HermesRowSwitch(target: hermes, selected: selected, store: store)
+                HermesRowSwitch(target: hermes, store: store)
+            }
+            if let absent, selected {
+                Button("Forget") { store.forgetMic(absent) }
+                    .buttonStyle(QuietButtonStyle())
+                    .focusable(false)
+                    .padding(.trailing, -6)
+                    .help("Stop keeping a place for this mic")
+                    .accessibilityLabel("Forget \(absent)")
             }
         }
-        .foregroundStyle(selected ? Color.white : Color.primary)
         .padding(.horizontal, 10)
-        .frame(height: 28)
-        .background(selected ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .frame(height: 30)
+        .background(selected && isActionable ? Palette.surfaceHover : Color.clear, in: shape)
+        .contentShape(shape)
+    }
+
+    @ViewBuilder private var icon: some View {
+        if case .group(let group, _) = row, isActionable {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .rotationEffect(.degrees(open.contains(group) ? 90 : 0))
+        } else if case .mic(_, let place) = row {
+            // The list is an order, so each line carries its place in it.
+            Text("\(place)").font(Fonts.stamp).foregroundStyle(absent == nil ? .secondary : .tertiary)
+        } else {
+            Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(.tertiary)
+        }
+    }
+
+    private var value: String {
+        if case .mic(_, let place) = row { return "Number \(place)" }
+        guard case .group(let group, _) = row, isActionable else { return "" }
+        return open.contains(group) ? "Open" : "Closed"
+    }
+
+    private var help: String {
+        switch row {
+        case .group(.mic, _): store.micProblem.map(PanelCopy.micProblemHelp) ?? PanelCopy.micNote
+        case .mic(.mic(let mic), _) where mic.kind == .bluetooth: PanelCopy.micBluetoothHelp
+        default: ""
+        }
     }
 
     /// Meet calls the mini sent a key for, unless Hermes already took notes in them.
     private var hermes: HermesTarget? {
-        guard case .event(let item) = row, let target = store.hermesTarget(for: item), store.hermes(target).phase != .done else { return nil }
+        guard case .event(let item, _) = row, let target = store.hermesTarget(for: item), store.hermes(target).phase != .done else { return nil }
         return target
     }
 
     private var symbol: String {
         switch row {
-        case .event(let item): item.meetingURL == nil ? "calendar" : "video"
+        case .event(let item, _): item.meetingURL == nil ? "calendar" : "video"
         case .recent: "doc.text"
-        case .recordInPerson: "mic"
+        case .group, .mic, .recordInPerson: "mic"
         }
     }
 
     private var title: String {
         switch row {
-        case .event(let item): item.title
+        case .group(.later, _): "Later today"
+        case .group(.recent, _): "Recent"
+        case .group(.mic, _): PanelCopy.micTitle
+        case .event(let item, _): item.title
+        case .mic(.mic(let mic), _): mic.name
+        case .mic(.absent(let fragment), _): fragment
         case .recent(let row): row.title
         case .recordInPerson: "Record in person"
         }
@@ -434,10 +618,27 @@ private struct HomeRowView: View {
 
     private var detail: String? {
         switch row {
+        case .group(.mic, _): micInUse
+        case .group(_, let count): "\(count)"
         case .event: nil
+        case .mic(let entry, _): PanelCopy.micDetail(entry)
         case .recent(let row): PanelText.recentDetail(row)
         case .recordInPerson: nil
         }
+    }
+
+    /// The mic the next call gets, on the closed row. An open list shows it as its first connected line, and a
+    /// settings file that doesn't parse leaves it unknown.
+    private var micInUse: String? {
+        if case .unreadable = store.micProblem { return nil }
+        if open.contains(.mic), store.canOrderMics { return nil }
+        return store.mics.first?.name ?? PanelCopy.micNone
+    }
+
+    /// An event that has started: its "Now" is the one time in the list that is not a clock time.
+    private var underWay: Bool {
+        if case .event(let item, _) = row { return item.start <= store.now }
+        return false
     }
 
     private var failed: Bool {
@@ -447,7 +648,11 @@ private struct HomeRowView: View {
 
     private var trailing: String? {
         switch row {
-        case .event(let item):
+        case .group:
+            hint?.text
+        case .mic(_, let place):
+            selected && isActionable ? (place == 1 ? "Keep first" : "Use first") : nil
+        case .event(let item, _):
             item.start <= store.now ? "Now" : PanelText.clock(item.start, in: store.timeZone, locale: store.locale)
         case .recent(let row):
             (row.startedAt ?? row.endedAt).map { PanelText.past($0, now: store.now, in: store.timeZone, locale: store.locale) }
@@ -457,31 +662,83 @@ private struct HomeRowView: View {
     }
 }
 
-/// Status on the left, the overlay's shortcuts as keycaps on the right.
+/// What the order under "Mic for calls" does, as the last line of the open list.
+private struct MicNote: View {
+    var body: some View {
+        Text(PanelCopy.micNote)
+            .font(Fonts.tag)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 36)
+            .padding(.trailing, 10)
+            .padding(.top, 3)
+            .padding(.bottom, 7)
+    }
+}
+
+private struct JoinButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration) }
+
+    private struct Face: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var hovering = false
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+            configuration.label
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(Color.accentColor.opacity(hovering ? 0.9 : 1), in: shape)
+                .contentShape(shape)
+                .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.5)
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
+/// Hereby's status on the left, and the one thing to start by hand on the right.
 struct HomeFooter: View {
     let store: PanelStore
+    /// Record in person: whether the keyboard selection is on it, and what pressing it does. Nil during a call.
+    let record: (selected: Bool, action: () -> Void)?
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(status)
-            Spacer(minLength: 8)
-            if let key = store.overlayToggleHint {
-                HStack(spacing: 4) { ShortcutHint(keys: key); Text("Overlay") }
+            HStack(spacing: 7) {
+                TallyLight(status: status.light)
+                Text(status.text).foregroundStyle(.secondary)
+                if let version = PanelCopy.appVersion() {
+                    Text(version).foregroundStyle(.tertiary)
+                }
             }
-            if let key = store.overlaySayHint {
-                HStack(spacing: 4) { ShortcutHint(keys: key); Text("What to say") }
+            .font(Fonts.tag)
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 8)
+            if let record {
+                Button(action: record.action) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "mic").font(.system(size: 11))
+                        Text("Record in person")
+                    }
+                }
+                .buttonStyle(QuietButtonStyle(selected: record.selected))
+                .disabled(store.isBusy)
+                .help("Start a mic-only recording")
+                .accessibilityLabel("Record in person")
             }
         }
-        .font(Fonts.tag)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .frame(height: 38)
     }
 
-    private var status: String {
-        if let live = store.live { return live.paused ? "Paused" : "Recording" }
-        if store.snapshot.phase == .armed { return "Call detected" }
-        return store.health.isOK ? "Ready" : "Needs attention"
+    private var status: (text: String, light: TallyLight.Status) {
+        if let live = store.live { return live.paused ? ("Paused", .paused) : ("Recording", .recording) }
+        if store.snapshot.phase == .armed { return ("Call detected", .armed) }
+        return store.health.isOK ? ("Ready", .ready) : ("Needs attention", .attention)
     }
 }

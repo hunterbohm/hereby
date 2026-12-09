@@ -9,17 +9,17 @@ public enum PanelHost {
     /// of a process that runs the AppKit event loop.
     @MainActor public static func start(model: any RecorderModel, actions: any RecorderActions, hasMini: Bool = true,
                                         overlay: OverlayOptions = OverlayOptions(), updates: (any UpdateActions)? = nil,
-                                        autoUpdate: Bool = false) {
+                                        autoUpdate: Bool = false, mics: MicSettings? = nil) {
         guard controller == nil else { return }
         controller = StatusController(model: model, actions: actions, hasMini: hasMini, overlay: overlay, updates: updates,
-                                      autoUpdate: autoUpdate)
+                                      autoUpdate: autoUpdate, mics: mics)
     }
 
-    /// Tells `overlay_command` the overlay is gone, so a window manager gives the room back before the recorder quits.
+    /// Tells `overlay_command` the overlay is gone, so a window manager gives the room back before Hereby quits.
     @MainActor public static func finish() { controller?.finish() }
 }
 
-/// The overlay's settings from `recorder.toml`.
+/// The overlay's settings from `settings.toml`.
 public struct OverlayOptions: Sendable {
     public var toggleKey: Shortcut?
     public var sayKey: Shortcut?
@@ -48,9 +48,9 @@ final class StatusController: NSObject, NSPopoverDelegate {
     private var setup: SetupWindow?
 
     init(model: any RecorderModel, actions: any RecorderActions, hasMini: Bool, overlay options: OverlayOptions,
-         updates: (any UpdateActions)?, autoUpdate: Bool) {
+         updates: (any UpdateActions)?, autoUpdate: Bool, mics: MicSettings?) {
         store = PanelStore(snapshot: model.snapshot, actions: actions, hasMini: hasMini, updates: updates, autoUpdate: autoUpdate,
-                           openURL: { NSWorkspace.shared.open($0) })
+                           mics: mics, openURL: { NSWorkspace.shared.open($0) })
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         item.button?.target = self
@@ -92,6 +92,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
         }
         if let closedAt, Date().timeIntervalSince(closedAt) < 0.3 { return }
         store.tick()
+        store.refreshMics()
         previousApp = NSWorkspace.shared.frontmostApplication
         NSApp.activate()
         if let window = button.window, let point = PanelAnchor.point(for: window) {
@@ -195,7 +196,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         let window = self.window ?? make()
         self.window = window
         if let screen = NSScreen.main {
-            let size = window.frame.size, area = screen.visibleFrame
+            let size = window.frame.size, area = TopBar.usableFrame(of: screen)
             window.setFrameTopLeftPoint(CGPoint(x: area.maxX - size.width - 16, y: area.maxY - 12))
         }
         window.orderFrontRegardless()

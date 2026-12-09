@@ -6,7 +6,7 @@ public enum MeetingHelpers: Sendable, Equatable {
     case remote(Mini)
     case local(scripts: URL, root: URL)
 
-    /// The recorder's LaunchAgent has no PATH, and Python 3.11 and the agent's tools are not in /usr/bin.
+    /// Hereby's LaunchAgent has no PATH, and Python 3.11 and the agent's tools are not in /usr/bin.
     public static func path(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
         home.appendingPathComponent(".local/bin").path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     }

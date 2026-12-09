@@ -2,6 +2,7 @@
 // page shows that as an image. Each attack here must come out harmless. Run: node --test bot/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { cleanSvg, drawsSomething } from '../public/board/svg.mjs';
 
 const BOX = '<rect x="10" y="10" width="100" height="40" rx="14" fill="#ffffff"/>';
@@ -148,5 +149,42 @@ test('a label may say "<", a cut emoji becomes one mark, and a dash pattern is n
   assert.ok(cleanSvg(wrap('<path d="M0 0L9 9" stroke-dasharray="8 6"/>')).includes('stroke-dasharray="8 6"'));
   for (const fine of ['0.5', '1 1', '1,0.5,1']) {
     assert.equal(cleanSvg(wrap(`<path d="M0 0L9 9" stroke-dasharray="${fine}"/>`)).includes('stroke-dasharray'), false, fine);
+  }
+});
+
+test('an unquoted attribute before /> still self-closes, and bidi overrides are stripped from labels', () => {
+  const self = cleanSvg(wrap('<rect x=5 y=10 width=20 height=20/><circle cx=40 cy=20 r=8/>'));
+  assert.equal(self, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520"><rect x="5" y="10" width="20" height="20"/><circle cx="40" cy="20" r="8"/></svg>');
+  const bidi = cleanSvg(wrap('<text x="1" y="1">ok\u202ereversed\u202c\u2066iso\u2069</text>'));
+  assert.ok(bidi.includes('>okreversediso</text>'), bidi);
+});
+
+test("a picture may not take or point at an id the page uses; its own ids and markers still work", () => {
+  // Every id the page gives an element, read from the page itself, so a new one there must be added to svg.mjs too.
+  const page = [...readFileSync(new URL('../public/board/index.html', import.meta.url), 'utf8').matchAll(/\sid=(?:"([^"]+)"|'([^']+)')/g)]
+    .map((m) => m[1] ?? m[2]);
+  assert.ok(page.includes('stage') && page.includes('tabs'), 'the page ids were read');
+  for (const id of [...page, 'hb-head', 'HB-x']) {
+    const got = cleanSvg(wrap(`<defs><marker id="${id}"><path d="M0 0L9 5z"/></marker></defs>`
+      + `<g id="${id}"><line x1="0" y1="0" x2="9" y2="9" stroke="#000" marker-end="url(#${id})" fill="url(#${id})"/></g>`));
+    assert.doesNotMatch(got, new RegExp(`id="${id}"|#${id}\\)`), id);
+    assert.match(got, /<line x1="0" y1="0" x2="9" y2="9" stroke="#000"\/>/, `${id}: the line itself stays`);
+  }
+  const own = cleanSvg(wrap('<defs><marker id="arrow"><path d="M0 0L9 5z"/></marker></defs><g id="api">'
+    + '<line x1="0" y1="0" x2="9" y2="9" marker-end="url(#arrow)"/></g>'));
+  for (const part of ['<marker id="arrow">', '<g id="api">', 'marker-end="url(#arrow)"']) assert.ok(own.includes(part), part);
+});
+
+test('a picture kept already comes out the same when checked again, as a room checks it when it wakes', () => {
+  const pictures = [
+    wrap(`<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>${BOX}`
+      + '<line x1="1" y1="2" x2="3" y2="4" marker-end="url(#a)"/><text x="5" y="6">p95 &lt; 200 ms &amp; up<tspan dy="9">v2</tspan></text>'),
+    wrap('<rect x=5 y=10 width=20 height=20/><g transform="translate(10 20) rotate(45)"><circle r="4" fill="rgba(0, 0, 0, .5)"/></g>'),
+    '<svg width="300" height="200"><polygon points="0,0 10,10 20,0" stroke-dasharray="4 2"/></svg>',
+  ];
+  for (const picture of pictures) {
+    const once = cleanSvg(picture);
+    assert.ok(once, picture);
+    assert.equal(cleanSvg(once), once);
   }
 });

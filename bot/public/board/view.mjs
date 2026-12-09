@@ -54,7 +54,7 @@ export function plan(blocks, { width, height = Infinity, previous = null, phone 
       folded: [] };
   }
   if (!Number.isFinite(height)) return { ...arrange(list, { width, height, gap: GAP, previous }), density: 1, folded: [] };
-  if (fold && list.length > 1) {
+  if (fold && list.length) {
     const whole = fitting(list, width, height, previous);
     if (whole) return { ...whole, folded: [] };
     const order = [...new Set([...recent.map((id) => list.find((b) => b.id === id)).filter(Boolean), ...list])];

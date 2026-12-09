@@ -983,7 +983,7 @@ def test_the_owner_name_comes_from_the_recorders_settings(app, service, clock, a
     clock.to(START + timedelta(minutes=2))
     tick(app)
     assert answers.questions == [], 'no owner name set, so nobody is answered'
-    (config / 'recorder.toml').write_text('user_name = "Dana Whitfield"\n')
+    (config / 'settings.toml').write_text('user_name = "Dana Whitfield"\n')
     service.say(bot_id, 'Dana Whitfield', 'Hermes, second question?')
     service.say(bot_id, 'Kim', 'Hermes, third question?')
     clock.to(START + timedelta(minutes=3))
@@ -994,7 +994,7 @@ def test_the_owner_name_comes_from_the_recorders_settings(app, service, clock, a
 def test_the_bot_is_sent_with_the_notice_from_the_recorders_settings(app, service, clock, tmp_path):
     config = tmp_path / 'xdg' / 'hereby'
     config.mkdir(parents=True)
-    (config / 'recorder.toml').write_text('notetaker_notice = "Hi, I\'m Dana\'s AI notetaker. I\'m recording this call."\n')
+    (config / 'settings.toml').write_text('notetaker_notice = "Hi, I\'m Dana\'s AI notetaker. I\'m recording this call."\n')
     bot_id = start_call(app, service, clock)
     assert service.bots[bot_id]['created_with']['notice'] == "Hi, I'm Dana's AI notetaker. I'm recording this call."
 
@@ -1352,7 +1352,7 @@ def test_a_call_cut_short_is_still_filed_and_the_user_is_told_why(app, service, 
 
 def test_filing_that_fails_is_retried_then_given_up_with_the_audio_kept(app, service, clock, spawned):
     calls = []
-    fake_transcribe(app, calls, fail='lml-import failed: speech assets not installed')
+    fake_transcribe(app, calls, fail='hereby-import failed: speech assets not installed')
     bot_id = start_call(app, service, clock)
     end_call(app, service, clock, bot_id, spawned)
     for attempt in range(1, 4):
@@ -1559,7 +1559,7 @@ def test_errors_exit_nonzero_with_one_line_on_stderr(app):
         assert code == 1 and out == '' and err.count('\n') == 1
 
 
-# lml-import, ffmpeg and the command wiring.
+# hereby-import, ffmpeg and the command wiring.
 
 def fake_executable(path, body):
     path.write_text('#!' + sys.executable + '\n' + body)
@@ -1569,7 +1569,7 @@ def fake_executable(path, body):
 
 def test_transcribe_calls_lml_import_file_with_a_start_time_and_no_push(tmp_path, monkeypatch):
     log = tmp_path / 'argv.json'
-    fake = fake_executable(tmp_path / 'lml-import', f'''import json, sys, pathlib
+    fake = fake_executable(tmp_path / 'hereby-import', f'''import json, sys, pathlib
 args = sys.argv[1:]
 pathlib.Path({str(log)!r}).write_text(json.dumps(args))
 root = pathlib.Path(args[args.index('--root') + 1])
@@ -1594,7 +1594,7 @@ print(json.dumps({{'id': 'file:sha256:x', 'outcome': 'imported', 'sid': '{SID}',
     ({'id': 'f', 'outcome': 'pending', 'reason': 'waiting'}, 0, 'did not produce a session'),
 ])
 def test_transcribe_reads_lml_imports_outcome(tmp_path, monkeypatch, line, exit_code, result):
-    fake = fake_executable(tmp_path / 'lml-import', f'import json, sys\nprint(json.dumps({line!r}))\nsys.exit({exit_code})\n')
+    fake = fake_executable(tmp_path / 'hereby-import', f'import json, sys\nprint(json.dumps({line!r}))\nsys.exit({exit_code})\n')
     monkeypatch.setenv('LML_IMPORT_BIN', str(fake))
     wav = tmp_path / 'call.wav'
     wav.write_bytes(b'x')
@@ -1609,7 +1609,7 @@ def test_transcribe_says_plainly_when_lml_import_is_not_installed(tmp_path, monk
     monkeypatch.setenv('LML_IMPORT_BIN', str(tmp_path / 'missing'))
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     monkeypatch.setenv('PATH', str(tmp_path))
-    with pytest.raises(Failure, match='lml-import is not installed on the mini'):
+    with pytest.raises(Failure, match='hereby-import is not installed on the mini'):
         meeting_bot.transcribe(tmp_path / 'a.wav', START, tmp_path / 'work')
 
 
@@ -1726,7 +1726,7 @@ def test_forgetting_herebys_own_recording_of_a_call_forgets_what_the_bot_kept_of
 
 
 def test_a_finished_call_is_kept_as_long_as_the_recorders_notes(app, service, clock, spawned, tmp_path, monkeypatch):
-    atomic_write(tmp_path / 'xdg' / 'hereby' / 'recorder.toml', 'retention_days = 3\n')
+    atomic_write(tmp_path / 'xdg' / 'hereby' / 'settings.toml', 'retention_days = 3\n')
     bot_id = filed_with_copies(app, service, clock, spawned, monkeypatch)
     # The shared logs from before each call had its own, last written long ago.
     legacy = app.store.root / 'brain.log'

@@ -364,7 +364,26 @@ struct IconTests {
         #expect(icons.allSatisfy { $0.image() != nil })
         let names = icons.map(PanelCopy.accessibilityName)
         #expect(Set(names).count == icons.count)
-        #expect(names[7] == "Meeting recorder needs attention, microphone access is off")
-        #expect(names[10] == "Meeting recorder needs attention, can't reach the mini")
+        #expect(names[7] == "Hereby needs attention, microphone access is off")
+        #expect(names[10] == "Hereby needs attention, can't reach the mini")
+    }
+
+    @Test func appVersionFormatsReleaseTagsAndHidesDevBuilds() {
+        #expect(PanelCopy.appVersion(info: ["CFBundleShortVersionString": "v2.14.0"]) == "v2.14.0")
+        #expect(PanelCopy.appVersion(info: ["CFBundleShortVersionString": "2.14.0"]) == "v2.14.0")
+        #expect(PanelCopy.appVersion(info: ["CFBundleShortVersionString": "local-build"]) == nil)
+        #expect(PanelCopy.appVersion(info: ["CFBundleShortVersionString": "dev"]) == nil)
+        #expect(PanelCopy.appVersion(info: [:]) == nil)
+    }
+
+    @Test func setupSubtitleAdaptsToRemainingPermissionActions() {
+        let fresh = SetupContent(AccessState(microphone: .notAsked, systemAudio: .notAsked))
+        #expect(PanelCopy.setupSubtitle(for: fresh) == "Each Allow opens a prompt from macOS")
+        let denied = SetupContent(AccessState(microphone: .denied, systemAudio: .granted))
+        #expect(PanelCopy.setupSubtitle(for: denied) == "Turn on Hereby in System Settings")
+        let restart = SetupContent(AccessState(microphone: .granted, systemAudio: .restart))
+        #expect(PanelCopy.setupSubtitle(for: restart) == "Restart Hereby to finish setup")
+        let done = SetupContent(AccessState(microphone: .granted, systemAudio: .granted))
+        #expect(PanelCopy.setupSubtitle(for: done) == "Everything is on — ready for your next call")
     }
 }

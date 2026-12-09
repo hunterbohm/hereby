@@ -85,7 +85,7 @@ public struct NotesReader: Sendable {
     }
 
     private func readStore() throws -> ([Attachment], [Int64: [FragmentRow]]) {
-        let copy = scratch.appendingPathComponent("lml-import-notes-\(UUID().uuidString)")
+        let copy = scratch.appendingPathComponent("hereby-import-notes-\(UUID().uuidString)")
         try PrivateFiles.directory(copy)
         defer { try? FileManager.default.removeItem(at: copy) }
         for suffix in ["", "-wal", "-shm"] {

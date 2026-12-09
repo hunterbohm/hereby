@@ -233,7 +233,7 @@ def main():
         print(exc, file=sys.stderr)
         return 1
     except Exception:
-        print('Recorder health check failed.', file=sys.stderr)
+        print('Hereby health check failed.', file=sys.stderr)
     try:
         tick(print_only=args.print_only, deliver=lambda text: print(text, flush=True))
     except lml_settings.SettingsError as exc:

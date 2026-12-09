@@ -56,6 +56,16 @@ struct ReleaseVersionTests {
         #expect(!(ReleaseVersion(2, 13, 0) < ReleaseVersion(2, 13, 0)))
     }
 
+    @Test func lsRemoteTagsNeedTheVPrefix() {
+        let output = """
+        1111111111111111111111111111111111111111\trefs/tags/2.14.0
+        3333333333333333333333333333333333333333\trefs/tags/2.14.0^{}
+        2222222222222222222222222222222222222222\trefs/tags/v2.13.0
+        """
+        #expect(ReleaseTags.versions(lsRemote: output) == [ReleaseVersion(2, 13, 0)])
+        #expect(ReleaseTags.newer(than: ReleaseVersion(2, 12, 0), lsRemote: output) == ReleaseVersion(2, 13, 0))
+    }
+
     @Test func lsRemoteOutputYieldsTheReleaseTagsOnly() {
         #expect(ReleaseTags.versions(lsRemote: lsRemote) == [ReleaseVersion(2, 9, 0), ReleaseVersion(2, 13, 0), ReleaseVersion(2, 14, 0)])
         #expect(ReleaseTags.versions(lsRemote: "") == [])

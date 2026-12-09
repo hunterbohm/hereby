@@ -1,0 +1,303 @@
+"""What the mini sends the iPhone through Hereby Relay: the next 36 hours of meetings and the filed past ones.
+
+Each record is sealed by `hereby phone push` under a key (`feed`, `meeting:<ref>`), so Relay stores only ciphertext.
+A hash per key in <root>/phone/pushed.json keeps a run to what changed, and a meeting that was removed or forgotten
+becomes a `gone` record under its old key so the phone drops it too.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import any_answer
+from lml_common import atomic_write, dt, forgotten_sids, load_sessions, locked, now_local, read_json, root_path
+from lml_events import is_meeting
+from lml_notes import front_matter, section
+from lml_status import (MEETINGS, Ledger, _clip, _dict, _front, _items, _note_times, _plain, _read, _stamp,
+                        load_sources, marked_moments, meeting_card)
+
+FEED_WINDOW = timedelta(hours=36)
+FEED_MAX = 40
+PEOPLE_MAX = 30
+WINDOW_DAYS = 30  # Relay keeps a drop 30 days, so older notes would only expire there.
+MEETINGS_MAX = 400
+BATCH = 25
+LIST_MAX = 30
+ITEM_CHARS = 280
+LINE_CHARS = 2000
+TRANSCRIPT_BYTES = 200_000
+DROP_BYTES = 480_000  # Relay refuses a drop over 512 KiB.
+PUSH_S = 180
+PUSH_COMMAND = 'hereby phone push'
+TRANSCRIPT_LINE = re.compile(r'^\[(\d{1,2}:\d{2}(?::\d{2})?)\][ \t]*([^:\n]{1,80}):[ \t]*(.*)$')
+CHECKBOX = re.compile(r'^[ \t]*[-*+][ \t]+\[([ xX])\][ \t]+(.+)$')
+SESSION_MARK = re.compile(r'\(session ([^)\s]+)\)')
+ISO_DAY = re.compile(r'\b\d{4}-\d{2}-\d{2}\b')
+FEED = 'feed'
+
+
+def _utc(now):
+    return now.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def _schedule(root):
+    schedule = _dict(read_json(Path(root) / 'schedule.json', {}))
+    events = schedule.get('events')
+    events = events if isinstance(events, list) else []
+    return [*events, schedule['next']] if isinstance(schedule.get('next'), dict) else events
+
+
+def build_feed(root, now, vault, calendar):
+    """The `feed` record: meetings that end after now and start within 36 hours, soonest first."""
+    root, vault = Path(root), Path(vault)
+    horizon, rows, seen = now + FEED_WINDOW, [], set()
+    for event in _schedule(root):
+        try:
+            start, end, key = dt(event['start']), dt(event['end']), str(event['key'])
+            if end <= now or start >= horizon or key in seen or not is_meeting(event):
+                continue
+            card = meeting_card(root, event, calendar, vault)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        seen.add(key)
+        entry = {'key': key, 'title': card['title'], 'start': card['start'], 'end': card['end'],
+                 'people': card['people'][:PEOPLE_MAX], 'brief': card['brief'], 'owed': card['owed']}
+        for name in ('ical_uid', 'meeting_url'):
+            if isinstance(card.get(name), str) and card[name]:
+                entry[name] = card[name]
+        rows.append((start, key, entry))
+    upcoming = [entry for _, _, entry in sorted(rows, key=lambda row: row[:2])][:FEED_MAX]
+    return {'type': 'feed', 'v': 1, 'at': _utc(now), 'upcoming': upcoming}
+
+
+def meeting_ref(path):
+    """A name for a filed note that stays the same while the note stays where it is."""
+    return hashlib.sha256(Path(path).stem.encode('utf-8')).hexdigest()[:16]
+
+
+def _sid_of(note_id):
+    return note_id[3:] if isinstance(note_id, str) and note_id.startswith('lm-') and len(note_id) > 3 else None
+
+
+class Found:
+    """A filed meeting note and the capture, review and phone recording the mini knows about it."""
+
+    def __init__(self, meeting, ref, sid, note_id):
+        self.meeting, self.ref, self.sid, self.note_id = meeting, ref, sid, note_id
+
+    @property
+    def key(self):
+        return 'meeting:' + self.ref
+
+
+def scan(root, now, vault, ledger):
+    """Every filed meeting note, except those of a forgotten capture."""
+    today, gone = now.date().isoformat(), forgotten_sids(root)
+    filed = {Path(name).stem: note_id for note_id, name in ledger.filed.items() if isinstance(name, str)}
+    reviewed = {Path(review['meeting']).stem: note_id for note_id, review in ledger.reviews.items()
+                if isinstance(review.get('meeting'), str)}
+    found = []
+    for meeting in any_answer.meetings(Path(vault) / MEETINGS, today):
+        try:
+            datetime.fromisoformat(meeting.date)
+        except ValueError:
+            continue
+        if meeting.path is None:
+            continue
+        stem = meeting.path.stem
+        note_id = filed.get(stem) or reviewed.get(stem)
+        marker = SESSION_MARK.search(meeting.notes + meeting.transcript)
+        sid = _sid_of(note_id) or (marker.group(1) if marker else None)
+        if sid and sid in gone:
+            continue
+        found.append(Found(meeting, meeting_ref(meeting.path), sid, note_id or (sid and 'lm-' + sid)))
+    return found
+
+
+def _tasks(notes):
+    tasks = []
+    for name in ('Action items', 'Next steps'):
+        for line in section(notes, [name]).splitlines():
+            match = CHECKBOX.match(line)
+            if not match:
+                continue
+            due = ISO_DAY.search(match.group(2))
+            title = _clip(_plain(match.group(2)), ITEM_CHARS)
+            if title:
+                tasks.append({'title': title, 'due': due.group(0) if due else None, 'done': match.group(1) != ' '})
+    return tasks[:LIST_MAX]
+
+
+def _transcript(text, day, zone):
+    """[{at, who, text}] for each `[HH:MM:SS] Name: words` line; a line without that lead continues the last one."""
+    rows = []
+    for line in text.splitlines():
+        match = TRANSCRIPT_LINE.match(line.strip())
+        if match:
+            hour, minute, *second = match.group(1).split(':')
+            clock = f'{int(hour):02d}:{minute}:{second[0] if second else "00"}'
+            try:
+                at = dt(f'{day}T{clock}{zone}').isoformat()
+            except ValueError:
+                at = f'{day}T{clock}'
+            rows.append({'at': at, 'who': match.group(2).strip(), 'text': match.group(3).strip()})
+        elif line.strip() and rows:
+            rows[-1]['text'] += ' ' + line.strip()
+        elif line.strip():
+            rows.append({'at': f'{day}T00:00:00', 'who': '', 'text': line.strip()})
+    return [dict(row, text=row['text'][:LINE_CHARS]) for row in rows if row['text']]
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+
+
+def cap_transcript(rows, limit=TRANSCRIPT_BYTES):
+    """The newest lines that fit in `limit` serialized bytes, still oldest first."""
+    kept, used = [], 2
+    for row in reversed(rows):
+        used += _size(row) + 2
+        if used > limit:
+            break
+        kept.append(row)
+    return kept[::-1]
+
+
+def _offset(start):
+    seconds = int(start.utcoffset().total_seconds()) if start.utcoffset() is not None else 0
+    sign, seconds = ('-' if seconds < 0 else '+'), abs(seconds)
+    return f'{sign}{seconds // 3600:02d}:{seconds % 3600 // 60:02d}'
+
+
+def meeting_record(item, sessions, ledger, tz):
+    meeting, session = item.meeting, sessions.get(item.sid)
+    text = _read(meeting.path)
+    times = _note_times(_front(text), tz)
+    if times:
+        start, end = times
+    else:
+        start = end = datetime.fromisoformat(meeting.date).replace(tzinfo=tz)
+    people = [name for name in meeting.people.split(', ') if name]
+    record = {'type': 'meeting', 'v': 1, 'ref': item.ref, 'title': meeting.title,
+              'start': _stamp(start, tz), 'end': _stamp(end, tz), 'people': people[:PEOPLE_MAX],
+              'summary': [_clip(i, ITEM_CHARS) for i in _items(section(meeting.notes, ['Summary']))][:LIST_MAX],
+              'decisions': [_clip(i, ITEM_CHARS) for i in _items(section(meeting.notes, ['Decisions']))][:LIST_MAX],
+              'tasks': _tasks(meeting.notes),
+              'moments': marked_moments(session, tz)[:LIST_MAX] if session else [],
+              'transcript': cap_transcript(_transcript(meeting.transcript, meeting.date, _offset(start)))}
+    if item.sid:
+        record['sid'] = item.sid
+    relay_id = session.meta.get('relay_id') if session else None
+    if isinstance(relay_id, str) and relay_id:
+        record['phone_id'] = relay_id
+    review_id = ledger.review_ids.get(item.note_id) if item.note_id else None
+    if review_id:
+        record['review_id'] = review_id
+    while record['transcript'] and _size(record) > DROP_BYTES:
+        record['transcript'] = record['transcript'][len(record['transcript']) // 4 + 1:]
+    return record
+
+
+def build_meetings(root, now, vault, ledger, *, tz=None, found=None, all_history=False):
+    """[("meeting:<ref>", record)] for filed meetings, newest first (last 30 days by default; all on backfill)."""
+    root, tz = Path(root), tz or now.tzinfo
+    found = scan(root, now, vault, ledger) if found is None else found
+    if all_history:
+        chosen = found
+    else:
+        cutoff = (now - timedelta(days=WINDOW_DAYS)).date().isoformat()
+        chosen = (i for i in found if i.meeting.date >= cutoff)
+    recent = sorted(chosen, key=lambda i: (i.meeting.date, i.ref), reverse=True)
+    if not all_history:
+        recent = recent[:MEETINGS_MAX]
+    sessions = {s.sid: s for s in load_sessions(root, now)}
+    return [(i.key, meeting_record(i, sessions, ledger, tz)) for i in recent]
+
+
+def gone_record(key):
+    return {'type': 'gone', 'v': 1, 'ref': key.split(':', 1)[1] if ':' in key else key}
+
+
+def fingerprint(record):
+    """A record's content hash. The feed's `at` is when it was built, not what it says, so it is left out."""
+    body = {name: value for name, value in record.items() if name != 'at'} if record.get('type') == 'feed' else record
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def _pushed(root):
+    value = read_json(Path(root) / 'phone' / 'pushed.json', {})
+    hashes = _dict(value).get('hashes')
+    return {key: sha for key, sha in _dict(hashes).items() if isinstance(key, str) and isinstance(sha, str)}
+
+
+def _save(root, hashes):
+    path = Path(root) / 'phone' / 'pushed.json'
+    atomic_write(path, {'v': 1, 'hashes': hashes})
+    path.chmod(0o600)
+
+
+def push(records, command):
+    """Hand records to `hereby phone push` in a private temp file; True when it exits 0."""
+    fd, name = tempfile.mkstemp(prefix='hereby-phone-', suffix='.jsonl')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            for key, record in records:
+                stream.write(json.dumps({'key': key, 'body': record}, ensure_ascii=False) + '\n')
+        try:
+            result = subprocess.run([*shlex.split(command), name], capture_output=True, timeout=PUSH_S)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def sync(root=None, now=None, *, vault=None, processing=None, calendar=None, backfill=False, command=None):
+    """Push what changed since the last good push. With backfill, push everything again. Returns a summary."""
+    root, now = Path(root or root_path()), now or now_local()
+    command = command or os.environ.get('HEREBY_PHONE_PUSH_CMD') or PUSH_COMMAND
+    state, cal, vault, tz = load_sources(now, processing=processing, calendar=calendar, vault=vault)
+    ledger = Ledger(state)
+    with locked(root / 'phone' / '.lock'):
+        known = _pushed(root)
+        found = scan(root, now, vault, ledger)
+        wanted = [(FEED, build_feed(root, now, vault, cal)),
+                  *build_meetings(root, now, vault, ledger, tz=tz, found=found, all_history=backfill)]
+        alive = {FEED} | {i.key for i in found}
+        wanted += [(key, gone_record(key)) for key in sorted(known) if key.startswith('meeting:') and key not in alive]
+        hashes = {} if backfill else dict(known)
+        todo = [(key, record) for key, record in wanted if hashes.get(key) != fingerprint(record)]
+        done = 0
+        for index in range(0, len(todo), BATCH):
+            batch = todo[index:index + BATCH]
+            if not push(batch, command):
+                return {'ok': False, 'pushed': done, 'pending': len(todo) - done}
+            for key, record in batch:
+                if record['type'] == 'gone':
+                    hashes.pop(key, None)
+                else:
+                    hashes[key] = fingerprint(record)
+            _save(root, hashes)
+            done += len(batch)
+        return {'ok': True, 'pushed': done, 'pending': 0}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='live-meeting-phone-sync', description='Push the iPhone feed and filed meetings.')
+    parser.add_argument('--backfill', action='store_true', help='forget what was pushed and push everything again')
+    parser.add_argument('--command', help='the push command (default: hereby phone push)')
+    args = parser.parse_args(argv)
+    result = sync(backfill=args.backfill, command=args.command)
+    print(json.dumps(result))
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

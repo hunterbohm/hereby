@@ -307,22 +307,29 @@ function drawList(body, block, { link, instant }) {
   body.querySelector(':scope > .blk-empty')?.remove();
   list.hidden = !block.items.length;
   if (!block.items.length) body.append(empty(block, link));
-  // A list with more rows than fit says how many are out of sight: counted once drawn, and again whenever the list
-  // changes size (a block glides to its new size, so the first count can see it half way).
+  // A list with more rows than fit says how many are out of sight: counted once drawn, again whenever the list changes
+  // size (a block glides to its new size, so the first count can see it half way), and as it scrolls (on the link a
+  // list cut short scrolls, blocks.css, so every row can be read there).
   requestAnimationFrame(() => countHidden(body, list));
-  if (!list.watch && typeof ResizeObserver === 'function') {
-    list.watch = new ResizeObserver(() => countHidden(body, list));
-    list.watch.observe(list);
+  if (!list.watch) {
+    list.watch = true;
+    list.addEventListener('scroll', () => countHidden(body, list), { passive: true });
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => countHidden(body, list)).observe(list);
   }
   return rows;
 }
 
+// How many of a list's rows are below what shows of it: `rows` each its top (from the list's top) and height, `height`
+// what shows, `scroll` how far the list is scrolled.
+export function outOfSight(rows, { height, scroll = 0 }) {
+  return rows.filter((row) => row.top - scroll + row.h > height + 2).length;
+}
+
 function countHidden(body, list) {
   let more = body.querySelector(':scope > .more');
-  let hidden = 0;
-  if (!list.hidden) {
-    for (const row of list.children) if (row.dataset.key && row.offsetTop - list.offsetTop + row.offsetHeight > list.clientHeight + 2) hidden += 1;
-  }
+  const rows = list.hidden ? [] : [...list.children].filter((row) => row.dataset.key)
+    .map((row) => ({ top: row.offsetTop - list.offsetTop, h: row.offsetHeight }));
+  const hidden = outOfSight(rows, { height: list.clientHeight, scroll: list.scrollTop });
   if (!hidden) more?.remove();
   else {
     more ??= body.appendChild(el('span', 'more'));
@@ -1553,6 +1560,11 @@ async function paint(frame, picture) {
     await image.decode();
   } catch {
     URL.revokeObjectURL(url);
+    // The newest picture would not show: the block says so, over the one before it if there is one.
+    if (frame.picture === picture) {
+      frame.broken = picture;
+      sketchNote(frame);
+    }
     return;
   }
   // Only the newest picture asked for goes up; one that took longer to load than a later one is dropped.
@@ -1563,6 +1575,24 @@ async function paint(frame, picture) {
     URL.revokeObjectURL(old.src);
     old.remove();
   }
+}
+
+// What a picture's block says under it: nothing while a redraw is running, else that Hermes could not draw it
+// (`failed`), else that the newest picture could not be shown (`broken`), over the one before it when there is one
+// (`before`), else nothing.
+export function sketchProblem({ failed = '', broken = false, before = false, drawing = false } = {}) {
+  if (drawing) return '';
+  if (failed) return `Hermes could not draw this (${failed}). Say it again.`;
+  if (broken) return before ? 'The new picture could not be shown, so this is the one before. Say it again.'
+    : 'This picture could not be shown. Say it again.';
+  return '';
+}
+
+function sketchNote(frame) {
+  const note = frame.querySelector('.sketch-failed');
+  note.textContent = sketchProblem({ failed: frame.failed, broken: Boolean(frame.picture) && frame.broken === frame.picture,
+    before: Boolean(frame.querySelector(':scope > img.sketch-img')), drawing: frame.classList.contains('drawing') });
+  note.hidden = !note.textContent;
 }
 
 function drawSketch(body, block) {
@@ -1581,16 +1611,16 @@ function drawSketch(body, block) {
   frame.classList.toggle('has', Boolean(picture));
   frame.querySelector('.sketch-wait q').textContent = block.brief || '';
   frame.querySelector('.sketch-badge').textContent = picture ? 'Redrawing' : 'Drawing';
-  const failed = frame.querySelector('.sketch-failed');
-  failed.textContent = block.failed ? `Hermes could not draw this (${block.failed}). Say it again.` : '';
-  failed.hidden = !block.failed;
+  frame.failed = block.failed || '';
   if (frame.picture !== picture) {
     frame.picture = picture;
+    frame.broken = null;
     if (picture) {
       const job = paint(frame, picture).finally(() => painting.delete(job));
       painting.add(job);
     } else frame.querySelector(':scope > img.sketch-img')?.remove();
   }
+  sketchNote(frame);
   return new Map([[block.id, frame]]);
 }
 

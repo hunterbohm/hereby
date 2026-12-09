@@ -10,9 +10,15 @@ public struct MeetingClients: Sendable {
     }
     public func allowed(_ bundle: String) -> Bool { prefixes.contains { bundle.hasPrefix($0) } }
     public func micOnly(_ bundle: String) -> Bool { micPrefixes.contains { bundle.hasPrefix($0) } }
-    /// The meeting apps in `snapshot` that are using audio, other than `ownPID`: the apps a session records as its own.
-    public func callApps(_ snapshot: ProcessSnapshot, ownPID: Int32) -> [String] {
-        snapshot.procs.filter { $0.pid != ownPID && ($0.input || $0.output) && (allowed($0.bundle) || micOnly($0.bundle)) }.map(\.bundle)
+    /// The apps in `snapshot` a call is on, other than `ownPID`: the meeting apps using the mic. With none, a call
+    /// counts only while a calendar meeting is on (`scheduled`), and is on the meeting apps playing audio. An app that
+    /// only plays sound beside a call on the mic (a browser tab) is not on it, so a later call in that app is a new
+    /// call, not the held one coming back. Empty when there is no call signal.
+    public func callApps(_ snapshot: ProcessSnapshot, ownPID: Int32, scheduled: Bool) -> [String] {
+        let external = snapshot.procs.filter { $0.pid != ownPID }
+        let mic = external.filter { $0.input && (allowed($0.bundle) || micOnly($0.bundle)) }
+        guard mic.isEmpty, scheduled else { return mic.map(\.bundle) }
+        return external.filter { $0.output && allowed($0.bundle) }.map(\.bundle)
     }
 }
 
@@ -46,9 +52,7 @@ public struct Detector: Sendable {
     public let clients: MeetingClients
     public init(ownPID: Int32, clients: MeetingClients) { self.ownPID = ownPID; self.clients = clients }
     public func signal(_ snapshot: ProcessSnapshot, schedule: Schedule?) -> Bool {
-        let external = snapshot.procs.filter { $0.pid != ownPID }
-        if external.contains(where: { $0.input && (clients.allowed($0.bundle) || clients.micOnly($0.bundle)) }) { return true }
-        return !(schedule?.current(at: snapshot.ts).isEmpty ?? true) && external.contains { $0.output && clients.allowed($0.bundle) }
+        !clients.callApps(snapshot, ownPID: ownPID, scheduled: !(schedule?.current(at: snapshot.ts).isEmpty ?? true)).isEmpty
     }
     public mutating func update(_ snapshot: ProcessSnapshot, schedule: Schedule?) -> Transition? {
         let on = signal(snapshot, schedule: schedule)

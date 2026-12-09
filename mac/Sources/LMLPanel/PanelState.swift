@@ -196,7 +196,7 @@ public struct HermesTarget: Equatable, Sendable {
         self.init(key: key, title: item.title, start: item.start, feed: item.hermesState)
     }
 
-    /// The event a capture matched, found by the start and title the recorder took from the feed.
+    /// The event a capture matched, found by the start and title Hereby took from the feed.
     static func matching(_ feed: PanelFeed?, start: Date, title: String?) -> HermesTarget? {
         guard let feed else { return nil }
         let fits: (String, Date) -> Bool = { name, at in at == start && (title == nil || title == name) }
@@ -256,7 +256,7 @@ public struct AfterContent: Equatable, Sendable {
     public var summary: [String] = []
     public var moments: [PanelMoment]?
     public var pinned = false
-    /// The recorder holds this ended call until then in case it comes back, and files it after.
+    /// Hereby holds this ended call until then in case it comes back, and files it after.
     public var heldUntil: Date?
 
     init(_ row: PanelRecent, local: RecorderSnapshot) {

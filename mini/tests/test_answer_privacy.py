@@ -153,7 +153,7 @@ def test_ambiguous_shows_labelled_briefs(root, now, hermes):
 
 def test_them_silent_suffix(root, now, hermes):
     make_session(root, now, warnings=['them_silent'])
-    assert answer('Budget?', root=root, now=now, runner=hermes).endswith("(their audio isn't reaching me; check `lml doctor`)")
+    assert answer('Budget?', root=root, now=now, runner=hermes).endswith("(their audio isn't reaching me; check `hereby doctor`)")
 
 
 def test_prompt_preview_and_lock_mapping(root, hermes):

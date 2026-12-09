@@ -7,10 +7,15 @@ if [[ $# -ne 2 ]]; then printf 'usage: assemble-app.sh APP VERSION\n' >&2; exit 
 app="$1"
 version="$2"
 package_dir="$(cd "$(dirname "$0")/.." && pwd)"
+dev_dir="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || true)}"
+# CLT 27.2's MacOSX27.2.sdk uses SwiftUIMacros for @State, which only full Xcode ships; fall back to MacOSX26.sdk when present.
+if [[ -z "${SDKROOT:-}" && "$dev_dir" == /Library/Developer/CommandLineTools && ! -f "$dev_dir/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" && -d "$dev_dir/SDKs/MacOSX26.sdk" ]]; then
+    export SDKROOT="$dev_dir/SDKs/MacOSX26.sdk"
+fi
 swift build --package-path "$package_dir" -c release
 binary_dir="$(swift build --package-path "$package_dir" -c release --show-bin-path)"
 mkdir -p "$app/Contents/MacOS"
-cp "$binary_dir/lml" "$app/Contents/MacOS/lml"
+cp "$binary_dir/hereby" "$app/Contents/MacOS/hereby"
 cp "$package_dir/Info.plist" "$app/Contents/Info.plist"
 mkdir -p "$app/Contents/Resources"
 cp "$package_dir/../handoff/hereby-handoff.sh" "$app/Contents/Resources/hereby-handoff.sh"

@@ -14,7 +14,7 @@ public enum Channel: String, Codable, CaseIterable, Sendable {
 }
 
 public enum JSON {
-    // Building an ISO8601DateFormatter costs far more than using one, and the recorder decodes dates every
+    // Building an ISO8601DateFormatter costs far more than using one, and Hereby decodes dates every
     // second. ISO8601DateFormatter is thread-safe once configured.
     nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
@@ -178,7 +178,7 @@ public struct SessionPaths: Sendable {
     public let test: Bool
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, test: Bool = false) {
         self.test = test
-        root = home.appendingPathComponent("Library/Application Support/LiveMeetingListener\(test ? "-test" : "")")
+        root = home.appendingPathComponent("Library/Application Support/Hereby\(test ? "-test" : "")")
     }
     public init(root: URL, test: Bool = false) { self.root = root; self.test = test }
     public var sessions: URL { root.appendingPathComponent("sessions") }

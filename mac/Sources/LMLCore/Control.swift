@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Synchronization
 
 public struct ControlCommand: Codable, Sendable {
     public enum Action: String, Codable, Sendable, CaseIterable { case start, stop, pause, resume, forget, mark, ping }
@@ -14,7 +15,7 @@ public struct ControlCommand: Codable, Sendable {
 }
 
 extension ControlCommand {
-    /// The answer to `ping`: the recorder's own process id, so a caller can tell which process replied.
+    /// The answer to `ping`: Hereby's own process id, so a caller can tell which process replied.
     public static func pingReply(pid: Int32) -> String { "pong \(pid)" }
     public static func pingPID(_ reply: String) -> Int32? {
         let words = reply.split(separator: " ")
@@ -177,25 +178,84 @@ public final class ControlConnection: Sendable {
     public func reply(_ message: String) throws { try sendLine(Data(message.utf8), fd: fd) }
 }
 
-public final class ControlServer: Sendable {
+public final class ControlServer: @unchecked Sendable {
     private let fd: Int32
     private let url: URL
-    public init(root: URL) throws {
+    private let boundInode: ino_t?
+    private let readSource: DispatchSourceRead?
+    private let sourceState = Mutex<(suspended: Bool, cancelled: Bool)>((false, false))
+    public init(root: URL, onReadable: (@Sendable () -> Void)? = nil) throws {
         url = root.appendingPathComponent("control.sock")
         var address = try socketAddress(url.path)
-        fd = try socketFD()
+        let sock = try socketFD()
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        guard withSocketAddress(&address, { bind(fd, $0, $1) }) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        guard chmod(url.path, 0o600) == 0, listen(fd, 8) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw POSIXError(.EIO) }
+        do {
+            guard withSocketAddress(&address, { bind(sock, $0, $1) }) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard chmod(url.path, 0o600) == 0, listen(sock, 8) == 0, fcntl(sock, F_SETFL, O_NONBLOCK) == 0 else { throw POSIXError(.EIO) }
+        } catch {
+            Darwin.close(sock)
+            throw error
+        }
+        var info = stat()
+        boundInode = lstat(url.path, &info) == 0 ? info.st_ino : nil
+        fd = sock
+        if let onReadable {
+            let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: DispatchQueue.global(qos: .utility))
+            readSource = source
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                let fire: Bool = self.sourceState.withLock { s in
+                    guard !s.cancelled, !s.suspended else { return false }
+                    s.suspended = true
+                    source.suspend()
+                    return true
+                }
+                if fire { onReadable() }
+            }
+            source.setCancelHandler { Darwin.close(sock) }
+            source.resume()
+        } else {
+            readSource = nil
+        }
     }
-    deinit { Darwin.close(fd); try? FileManager.default.removeItem(at: url) }
+    /// Stops watching and removes this server's socket file if still bound to its inode. Safe to call more than once.
+    public func close() {
+        let action: (shouldClose: Bool, needsResume: Bool) = sourceState.withLock { s in
+            guard !s.cancelled else { return (false, false) }
+            s.cancelled = true
+            let wasSuspended = s.suspended
+            s.suspended = false
+            return (true, wasSuspended)
+        }
+        guard action.shouldClose else { return }
+        if let source = readSource {
+            source.cancel()
+            if action.needsResume { source.resume() }
+        } else {
+            Darwin.close(fd)
+        }
+        var current = stat()
+        if let boundInode, lstat(url.path, &current) == 0, current.st_ino == boundInode {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+    deinit { close() }
     /// The next well-formed command, or nil when none is waiting. A connection that sends an unknown action, bad JSON, or
-    /// nothing is answered `bad_request` where possible and dropped. It never throws for that, because the recorder treats
+    /// nothing is answered `bad_request` where possible and dropped. It never throws for that, because Hereby treats
     /// a thrown error here as a reason to close the capture and exit.
     public func acceptCommand() async throws -> ControlConnection? {
         while true {
             let client = accept(fd, nil, nil)
-            if client < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return nil }
+            if client < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if let source = readSource {
+                    sourceState.withLock { s in
+                        guard !s.cancelled, s.suspended else { return }
+                        s.suspended = false
+                        source.resume()
+                    }
+                }
+                return nil
+            }
             if client < 0 && (errno == EINTR || errno == ECONNABORTED) { continue }
             guard client >= 0 else { throw POSIXError(.EIO) }
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)

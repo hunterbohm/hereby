@@ -6,7 +6,7 @@ import { Voice } from './voice.mjs';
 import { BoardLink } from './board-link.mjs';
 import { Notice } from './notice.mjs';
 import { Tile, tileScript } from './tile.mjs';
-import { HOST_ONLY, pressPopups, SHARE_DISABLED, ShareFollow, ZOOM_POPUPS } from './zoom-ui.mjs';
+import { checkShare, HOST_ONLY, pressPopups, SHARE_DISABLED, ShareFollow, stopShare, ZOOM_POPUPS } from './zoom-ui.mjs';
 
 const AUDIO = '/tmp/call.ogg';
 const WAITING_ROOM_MS = Number(process.env.WAITING_ROOM_MS || 600000);
@@ -29,7 +29,7 @@ let voice = null;
 let board = null;
 let joinNotice = null;
 let tile = null;
-let browser, context, page, boardContext, boardPage, platform, recorder, ticker, waitingSince, aloneSince, inCallSince, lostSince, othersSeen = false;
+let browser, context, page, boardContext, boardPage, platform, recorder, ticker, waitingSince, aloneSince, countUnknownSince, inCallSince, lostSince, othersSeen = false;
 // The whiteboard's window title. Chrome shares the window or tab with this title when the call asks what to present.
 const BOARD_TITLE = 'Hermes whiteboard';
 // A request to start a board, while it is still being said: the board goes on screen while Hermes works on it.
@@ -199,14 +199,16 @@ async function tick() {
       if (board) openBoard().catch((e) => console.log('board tab', e.message));
     }
     await joinNotice.pinStep();
-    if (tile && joinNotice.posted) await sharpenTile();
+    if (tile && joinNotice.posted && !presentAsked) await sharpenTile();
     const told = joinNotice.posted;
     // A host can turn chat off, which must not stop the call: only a tick that fails counts toward being stuck.
-    if (bot.options.chat && told) await platform.readChat().catch((e) => console.log('chat', e.message.split('\n')[0]));
+    if (bot.options.chat && told && !presentAsked) await platform.readChat().catch((e) => console.log('chat', e.message.split('\n')[0]));
     await checkAlone();
     await takeDownUnusedShare();
     tile?.update();
-    return voice?.update({ inCall: told, alone: bot.people === 1 });
+    // If participant counting stays unavailable past Meet's brief tip window (60 s), stop streaming billable silence.
+    const unknownLong = countUnknownSince !== null && countUnknownSince !== undefined && Date.now() - countUnknownSince > 60000;
+    return voice?.update({ inCall: told, alone: bot.people === 1 || (bot.people === null && (aloneSince !== null || unknownLong)) });
   }
   // A call whose controls stay gone with no notice saying why was lost (the waiting room limit is for joining).
   if (bot.state === 'in_call') {
@@ -248,7 +250,11 @@ async function checkAlone() {
   if (now - inCallSince > MAX_CALL_MS) return leave('max_duration');
   const count = await platform.peopleCount();
   bot.people = count;
-  if (count === null) return;
+  if (count === null) {
+    countUnknownSince ??= now;
+    return;
+  }
+  countUnknownSince = null;
   if (count > 1) {
     othersSeen = true;
     aloneSince = null;
@@ -449,6 +455,7 @@ const meet = {
     if (!await visible(page.getByRole('button', { name: /leave call/i }).first())) return false;
     return !await page.evaluate((source) => {
       const waiting = new RegExp(source, 'i');
+      if (!waiting.test(document.body.textContent || '')) return false;
       // The innermost element holding the words, which can also hold an icon.
       return [...document.querySelectorAll('div, span')].some((el) => waiting.test(el.textContent)
         && ![...el.children].some((child) => waiting.test(child.textContent))
@@ -781,20 +788,19 @@ const zoom = {
   async startShare(deadline) {
     const late = () => Date.now() > deadline;
     if (late()) throw new Error('Zoom was busy');
-    if (await zoom.presenting()) return;
+    if (await zoom.shareVisible()) return;
     // With the chat panel open, Zoom's toolbar is too narrow for Share and tucks it into its More menu (and can hide
     // a running share's Stop Share the same way), so the bot closes the chat first; reading the chat opens it again.
     if (!await zoomPressShown(/^share( screen)?$/)) {
-      await zoomPress(/^close the chat panel$/);
-      await page.waitForTimeout(500);
-      if (await zoom.presenting()) return;
+      await zoom.closeChat();
+      if (await zoom.shareVisible()) return;
       if (late()) throw new Error('Zoom was busy');
       if (!await zoomPressShown(/^share( screen)?$/)) throw new Error('Zoom has no share button');
     }
     // From here a share can still start after the bot stops waiting for it (presentBoard).
     sharePressed = true;
     do {
-      if (await zoom.presenting()) return;
+      if (await zoom.shareVisible()) return;
       // A host who lets only the host share: Zoom says so in a dialog, which the bot closes at once (left open, it
       // stayed over the call after the host let everyone share, a real call on 2026-11-22).
       if ((await zoom.press(SHARE_DISABLED)).length) throw Object.assign(new Error(HOST_ONLY), { refused: true });
@@ -802,7 +808,7 @@ const zoom = {
     } while (!late());
     // Share was pressed: one last look, so a share that started at the deadline is reported as started (the caller
     // waits 5 s longer than the deadline).
-    if (await zoom.presenting()) return;
+    if (await zoom.shareVisible()) return;
     throw new Error('Zoom did not start sharing');
   },
 
@@ -835,16 +841,37 @@ const zoom = {
       .some((el) => el.getClientRects().length > 0)).catch(() => true);
   },
 
+  async chatOpen() {
+    const frame = await zoomFrame();
+    return visible(frame.locator('div.tiptap.ProseMirror').first());
+  },
+
+  async closeChat() {
+    await zoomPress(/^close the chat panel$/);
+    await page.waitForTimeout(500);
+  },
+
   // Zoom keeps a hidden Stop Share button on the page even when nobody shares, so only a shown one counts.
-  async presenting() {
+  async shareVisible() {
     const frame = await zoomFrame();
     return frame.evaluate(() => [...document.querySelectorAll('button')]
       .some((b) => b.getClientRects().length > 0
         && /^stop shar(e|ing)$/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()))).catch(() => false);
   },
 
-  // Presses the shown Stop Share button, not one of Zoom's hidden copies.
-  stopPresenting: () => zoomPressShown(/^stop shar(e|ing)$/),
+  // Takes its turn with the chat so an open chat panel hiding Stop Share never makes a running share read as stopped.
+  presenting: () => zoomInTurn(() => checkShare({
+    visible: () => zoom.shareVisible(),
+    chatOpen: () => zoom.chatOpen(),
+    closeChat: () => zoom.closeChat(),
+    expectUp: bot.presenting || shareFollow.pending !== null,
+  })),
+
+  // Presses the shown Stop Share button, closing the chat panel first if it hides the button.
+  stopPresenting: () => zoomInTurn(() => stopShare({
+    pressStop: () => zoomPressShown(/^stop shar(e|ing)$/),
+    closeChat: () => zoom.closeChat(),
+  })),
 };
 
 // Adds the messages not seen before to the chat log, leaving out the bot's own and the page's own words. One that

@@ -173,6 +173,32 @@ def hermes_states():
         return {}
 
 
+# What the phone feed reads from a card but the Mac panel's `next` never carried.
+PHONE_ONLY = ('people', 'ical_uid')
+
+
+def meeting_card(root, event, calendar, vault, hermes=None):
+    """One calendar event as the Mac panel and the iPhone feed show it: its note, brief, owed tasks and attendees."""
+    key = str(event['key'])
+    relative = _dict(_dict(calendar.get('events')).get(event.get('event_id') or '')).get('path')
+    if not isinstance(relative, str) or not (vault / relative).is_file():
+        relative = None
+    stem = Path(relative).stem if relative else None
+    try:
+        brief = _read(root / 'briefs' / (safe_key(key) + '.md'))
+    except ValueError:
+        brief = ''
+    others = [name.strip() for name in event.get('people') or [] if isinstance(name, str) and name.strip()]
+    uid = event.get('ical_uid') or event.get('event_id')
+    return {'title': event.get('title') or (note_title(stem) if stem else 'Untitled meeting'),
+            'start': event['start'], 'end': event['end'], 'meeting_url': event.get('meeting_url'),
+            'note': stem, 'note_url': note_url(vault, relative) if relative else None,
+            'brief': brief_lines(brief) if brief else [], 'owed': owed(vault, _read(vault / relative)) if relative else [],
+            'with': others[0].split()[0] if len(others) == 1 else None,
+            'key': key, 'hermes': dict((hermes or {}).get(key, OFF)),
+            'people': others, 'ical_uid': uid if isinstance(uid, str) and uid else None}
+
+
 def next_meeting(root, events, now, calendar, vault, hermes=None):
     upcoming = []
     for event in events if isinstance(events, list) else []:
@@ -185,21 +211,8 @@ def next_meeting(root, events, now, calendar, vault, hermes=None):
     if not upcoming:
         return None
     _, key, event = min(upcoming, key=lambda item: item[:2])
-    relative = _dict(_dict(calendar.get('events')).get(event.get('event_id') or '')).get('path')
-    if not isinstance(relative, str) or not (vault / relative).is_file():
-        relative = None
-    stem = Path(relative).stem if relative else None
-    try:
-        brief = _read(root / 'briefs' / (safe_key(key) + '.md'))
-    except ValueError:
-        brief = ''
-    others = [name for name in event.get('people') or [] if isinstance(name, str) and name.strip()]
-    return {'title': event.get('title') or (note_title(stem) if stem else 'Untitled meeting'),
-            'start': event['start'], 'end': event['end'], 'meeting_url': event.get('meeting_url'),
-            'note': stem, 'note_url': note_url(vault, relative) if relative else None,
-            'brief': brief_lines(brief) if brief else [], 'owed': owed(vault, _read(vault / relative)) if relative else [],
-            'with': others[0].split()[0] if len(others) == 1 else None,
-            'key': key, 'hermes': dict((hermes or {}).get(key, OFF))}
+    card = meeting_card(root, event, calendar, vault, hermes)
+    return {name: value for name, value in card.items() if name not in PHONE_ONLY}
 
 
 def today(events, now, tz, hermes=None):
@@ -231,12 +244,18 @@ class Ledger:
         listener = _dict(state.get('listener'))
         self.processed = _strings(listener.get('processed'))
         self.skipped = {key: reason for key, reason in _dict(listener.get('skipped')).items() if isinstance(key, str)}
-        self.filed = {record.get('note_id'): name for name, record in _dict(state.get('filed')).items()
-                      if isinstance(record, dict)}
+        self.filed = {record['note_id']: name for name, record in _dict(state.get('filed')).items()
+                      if isinstance(record, dict) and isinstance(record.get('note_id'), str) and record['note_id']}
         self.reviews = {}
-        reviews = _dict(_dict(state.get('granola')).get('reviews')).values()
-        for review in sorted((r for r in reviews if isinstance(r, dict)), key=lambda r: str(r.get('created_at') or '')):
-            self.reviews[review.get('note_id')] = review
+        self.review_ids = {}
+        reviews = _dict(_dict(state.get('granola')).get('reviews')).items()
+        for slug, review in sorted(((k, r) for k, r in reviews if isinstance(r, dict)),
+                                   key=lambda item: str(item[1].get('created_at') or '')):
+            note_id = review.get('note_id')
+            if not isinstance(note_id, str) or not note_id:
+                continue
+            self.reviews[note_id] = review
+            self.review_ids[note_id] = str(review.get('review_id') or review.get('id') or slug)
 
     def state(self, note_id, done_at, arrived, now):
         if note_id in self.processed:
@@ -384,9 +403,8 @@ def live_session(root, sessions, now, tz):
     return {'sid': session.sid, 'warnings': warnings}
 
 
-def status(root, now, *, processing=None, calendar=None, vault=None, tz=None):
-    """C4 status.json for the panel. Reads only; a missing or malformed source gives nulls or []."""
-    root = Path(root)
+def load_sources(now, *, processing=None, calendar=None, vault=None, tz=None):
+    """The meeting-processing state, calendar-sync state, vault folder and display time zone every feed reads."""
     processing = _dict(read_json(processing or _env('MEETING_PROCESSING_STATE', '~/.hermes/data/meeting-processing.json'), {}))
     calendar = _dict(read_json(calendar or _env('CALENDAR_SYNC_STATE', '~/.hermes/data/calendar-sync.json'), {}))
     vault = Path(vault or os.environ.get('MEETING_VAULT') or lml_settings.load().vault).expanduser()
@@ -394,6 +412,13 @@ def status(root, now, *, processing=None, calendar=None, vault=None, tz=None):
         tz = tz or ZoneInfo(os.environ.get('CALENDAR_SYNC_TZ') or 'America/Chicago')
     except (KeyError, ValueError, OSError):
         tz = now.tzinfo
+    return processing, calendar, vault, tz
+
+
+def status(root, now, *, processing=None, calendar=None, vault=None, tz=None):
+    """C4 status.json for the panel. Reads only; a missing or malformed source gives nulls or []."""
+    root = Path(root)
+    processing, calendar, vault, tz = load_sources(now, processing=processing, calendar=calendar, vault=vault, tz=tz)
     schedule = _dict(read_json(root / 'schedule.json', {}))
     events = schedule.get('events')
     if isinstance(events, list) and isinstance(schedule.get('next'), dict):

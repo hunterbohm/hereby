@@ -1,7 +1,8 @@
 // What the bot's camera tile says (tile.mjs). Run with `node --test`.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CAPTION_MS, HINT_MS, Tile } from './tile.mjs';
+import vm from 'node:vm';
+import { CAPTION_MS, HINT_MS, Tile, tileScript } from './tile.mjs';
 
 const rig = () => {
   let now = 0;
@@ -72,4 +73,41 @@ test('the tile says when Hermes is not listening, and sends nothing when nothing
   tile.update();
   tile.listening(false);
   assert.equal(shown.length, count);
+});
+
+test('a very long word in the tile caption is cut at the front to fit inside the safe area', () => {
+  const drawn = [];
+  const ctx = {
+    font: '',
+    measureText: (t) => ({ width: t.length * 30 }),
+    fillRect() {},
+    beginPath() {},
+    arc() {},
+    stroke() {},
+    fill() {},
+    roundRect() {},
+    fillText(text) { drawn.push(text); },
+  };
+  const win = {};
+  const sandbox = {
+    location: { host: 'meet.google.com' },
+    navigator: { mediaDevices: { getUserMedia: async () => null, enumerateDevices: async () => [] } },
+    document: {
+      createElement: () => ({ width: 0, height: 0, getContext: () => ctx, captureStream: () => ({ getVideoTracks: () => [{ clone: () => ({}) }] }) }),
+      fonts: { add() {} },
+    },
+    window: win,
+    setInterval: () => 0,
+    MediaStream: class {},
+  };
+  vm.runInNewContext(`(${tileScript.toString()})()`, sandbox);
+  drawn.length = 0;
+  win.hermesTile({ tone: 'listening', title: 'Listening', lead: '', say: '',
+    caption: 'https://example.com/very/long/unbroken/path/for/the/whiteboard/test', board: false });
+  const captionLines = drawn.filter((t) => t.startsWith('“'));
+  assert.ok(captionLines.length >= 1 && captionLines.length <= 2);
+  for (const line of captionLines) {
+    assert.ok(ctx.measureText(line).width <= 700, `${line} exceeds 700px`);
+  }
+  assert.ok(captionLines[0].startsWith('“…'));
 });

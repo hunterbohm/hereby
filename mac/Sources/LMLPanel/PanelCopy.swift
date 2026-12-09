@@ -25,22 +25,52 @@ public enum PanelCopy {
         }
     }
 
-    /// Read screen's answer when the recorder can't take a picture of the screen.
+    /// Read screen's answer when Hereby can't take a picture of the screen.
     public static let noScreen = "Hereby can't see your screen. Turn on Screen Recording for Hereby in System Settings › Privacy & Security, then try again."
 
     static let privacy = "x-apple.systempreferences:com.apple.preference.security?"
 
     public static func updateTitle(_ version: ReleaseVersion) -> String { "Update to \(version.tag)" }
-    public static func updating(_ version: ReleaseVersion) -> String { "Updating to \(version.tag)… The recorder restarts when it's done." }
+    public static func updating(_ version: ReleaseVersion) -> String { "Updating to \(version.tag)… Hereby restarts when it's done." }
     public static func updateFailed(_ version: ReleaseVersion) -> String { "Couldn't update to \(version.tag). The log says why:" }
 
     public static func updateRefusal(_ refusal: UpdateRefusal) -> String {
         switch refusal {
-        case .inCall: "Not now: updating restarts the recorder. Update after the call."
+        case .inCall: "Not now: updating restarts Hereby. Update after the call."
         case .uncommitted: "Not updated: the folder the app was built from has uncommitted changes. Commit or undo them, then try again."
         case .notOnTag: "Not updated: the folder the app was built from isn't on a release, so it was left alone. Update it by hand."
         case .noCheckout: "Not updated: the folder the app was built from is gone. Build the new version by hand."
         case .running: "An update is already running."
+        }
+    }
+
+    // The mic list (STATES.md, Mic for calls).
+    public static let micTitle = "Mic for calls"
+    public static let micNone = "None connected"
+    /// Under the open list, and the closed row's tooltip.
+    public static let micNote = "When a call starts, Hereby switches your Mac to the first of these that's connected."
+    public static let micBluetoothHelp = "While a Bluetooth headset's mic is on, the headset plays everything at call quality."
+
+    /// What a line of the mic list says beside its name, when there is something to say.
+    public static func micDetail(_ entry: MicOrder.Entry) -> String? {
+        switch entry {
+        case .absent: "Not connected"
+        case .mic(let mic): mic.kind == .bluetooth ? "Lowers sound quality" : nil
+        }
+    }
+
+    public static func micProblem(_ problem: MicProblem) -> String {
+        switch problem {
+        case .unreadable(let file): "\(file.lastPathComponent) has an error"
+        case .unsaved: "Couldn't save"
+        }
+    }
+
+    public static func micProblemHelp(_ problem: MicProblem) -> String {
+        switch problem {
+        case .unreadable(let file):
+            "Hereby can't read \((file.path as NSString).abbreviatingWithTildeInPath), so it keeps the last mic order it read. Fix the file, then open this panel again."
+        case .unsaved: "The settings file couldn't be written, so the order is as it was."
         }
     }
 
@@ -151,16 +181,24 @@ public enum PanelCopy {
         }
     }
 
+    /// Installed release version from Info.plist, shown subtly in the panel footer (`#125`).
+    /// Returns nil when running unbundled (tests/snapshots) or on non-release dev builds.
+    public static func appVersion(info: [String: Any]? = Bundle.main.infoDictionary) -> String? {
+        guard let raw = (info?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != "dev", raw != "local-build" else { return nil }
+        return raw.hasPrefix("v") ? raw : "v\(raw)"
+    }
+
     public static func accessibilityName(_ icon: StatusIcon) -> String {
         switch icon {
-        case .idle: "Meeting recorder, idle"
-        case .armed: "Meeting recorder, call detected, about to record"
-        case .recording: "Meeting recorder, recording"
-        case .paused: "Meeting recorder, paused"
-        case .filed: "Meeting recorder, notes filed"
-        case .marked: "Meeting recorder, moment marked"
-        case .markMissed: "Meeting recorder, moment not marked"
-        case .problem(let health): "Meeting recorder needs attention, " + problems(health).map(\.headline).joined(separator: ", ")
+        case .idle: "Hereby, idle"
+        case .armed: "Hereby, call detected, about to record"
+        case .recording: "Hereby, recording"
+        case .paused: "Hereby, paused"
+        case .filed: "Hereby, notes filed"
+        case .marked: "Hereby, moment marked"
+        case .markMissed: "Hereby, moment not marked"
+        case .problem(let health): "Hereby needs attention, " + problems(health).map(\.headline).joined(separator: ", ")
         }
     }
 

@@ -34,7 +34,10 @@ struct ProblemBanner: View {
         if !problems.isEmpty {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
                     .foregroundStyle(Palette.warn)
+                    .frame(width: 14)
+                    .padding(.top, 1)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(problems, id: \.headline) { problem in
@@ -55,10 +58,9 @@ struct ProblemBanner: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(Palette.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.warn.opacity(0.45)))
+            .card(tint: Palette.warn)
         }
     }
 
@@ -71,9 +73,13 @@ struct ProblemBanner: View {
 
 struct ArmedLine: View {
     var body: some View {
-        Label("Call detected. Recording starts in a few seconds.", systemImage: "ear")
-            .font(Fonts.sub)
-            .foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            TallyLight(status: .armed)
+            Text("Call detected. Recording starts in a few seconds.")
+                .font(Fonts.sub)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -105,12 +111,13 @@ struct ConfirmCard: View {
     let store: PanelStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(copy.title).fontWeight(.semibold)
             Text(copy.detail)
                 .font(Fonts.sub)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 6)
             HStack(spacing: 8) {
                 Spacer()
                 Button("Cancel") { store.cancel() }
@@ -120,10 +127,8 @@ struct ConfirmCard: View {
                     .buttonStyle(DestructiveButtonStyle())
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
+        .padding(12)
+        .card()
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.title)
     }
@@ -131,13 +136,14 @@ struct ConfirmCard: View {
 
 struct DestructiveButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         configuration.label
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(.white)
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(Palette.record, in: RoundedRectangle(cornerRadius: 8))
-            .opacity(configuration.isPressed ? 0.8 : 1)
+            .background(Palette.record, in: shape)
+            .opacity(configuration.isPressed ? 0.78 : 1)
             .fixedSize()
     }
 }
@@ -252,7 +258,7 @@ struct Bullets: View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Circle().fill(.secondary).frame(width: 5, height: 5).alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
+                    Circle().fill(.tertiary).frame(width: 4, height: 4).frame(width: 14).alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                     Text(item).fixedSize(horizontal: false, vertical: true)
                 }
             }

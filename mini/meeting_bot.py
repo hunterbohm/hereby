@@ -18,8 +18,8 @@ account. This module is the mini's side. State lives in $MEETING_BOT_ROOT (defau
   follow.log     what the last follower printed, which is only ever a failure
 
 Every file about one call carries its bot id, and forget_call removes them all. A finished call goes after the
-recorder's retention_days (recorder.toml, 14 by default), and at once when its notes are forgotten
-(live-meeting-forget): the tick reads the recorder's forgotten sessions and forgets the call filed into each.
+recorder's retention_days (settings.toml, 14 by default), and at once when its notes are forgotten
+(live-meeting-forget): the tick reads Hereby's forgotten sessions and forgets the call filed into each.
 
 Hermes runs `meeting-bot tick` once a minute; it returns at once, handing on the outbox and starting the follower,
 `meeting-bot follow`, which does the checking and keeps watching while a call is joining, under way or about to start.
@@ -28,7 +28,7 @@ During a call the whiteboard is driven by a process of its own, `meeting-bot bra
 the follower starts once the bot is in the call; it takes board commands from the call's board room the moment they are
 heard or typed.
 
-The notes are not written here. A call is transcribed with Hereby's importer (`lml-import file`) and handed to the
+The notes are not written here. A call is transcribed with Hereby's importer (`hereby-import file`) and handed to the
 recorder's own filing path with live-meeting-receive and live-meeting-done, carrying the calendar event key.
 """
 import argparse
@@ -340,7 +340,7 @@ def find_tool(name, env):
 
 
 def convert_audio(source, destination):
-    """The bot's Ogg Opus as a 16 kHz mono WAV, which AVFoundation (so lml-import) can open."""
+    """The bot's Ogg Opus as a 16 kHz mono WAV, which AVFoundation (so hereby-import) can open."""
     ffmpeg = find_tool('ffmpeg', 'MEETING_BOT_FFMPEG')
     if not ffmpeg:
         raise Failure('ffmpeg is not installed on the mini, so the call audio cannot be converted.')
@@ -351,11 +351,13 @@ def convert_audio(source, destination):
 
 
 def lml_import_binary():
-    default = Path.home() / 'Library/Application Support/LiveMeetingListener/bin/lml-import'
-    for candidate in (os.environ.get('LML_IMPORT_BIN'), default, shutil.which('lml-import')):
+    support = Path.home() / 'Library/Application Support'
+    # The second path is where installs from before the rename keep it until import/scripts/install.sh runs again.
+    for candidate in (os.environ.get('LML_IMPORT_BIN'), support / 'Hereby/bin/hereby-import',
+                      support / 'LiveMeetingListener/bin/lml-import', shutil.which('hereby-import')):
         if candidate and os.access(candidate, os.X_OK):
             return str(candidate)
-    raise Failure('lml-import is not installed on the mini (build it with import/scripts/install.sh).')
+    raise Failure('hereby-import is not installed on the mini (build it with import/scripts/install.sh).')
 
 
 def utc(moment):
@@ -363,9 +365,9 @@ def utc(moment):
 
 
 def transcribe(audio, started, workdir):
-    """Turn an audio file into a recorder session with `lml-import file`: (sid, session folder), or None when nobody spoke.
+    """Turn an audio file into a recorder session with `hereby-import file`: (sid, session folder), or None when nobody spoke.
 
-    lml-import writes sessions/<sid>/{transcript.jsonl,meta.json} under --root, keeps a ledger there so a rerun on the
+    hereby-import writes sessions/<sid>/{transcript.jsonl,meta.json} under --root, keeps a ledger there so a rerun on the
     same audio finds the same session, and prints one JSON line per file. Without --push it sends nothing anywhere.
     """
     root = private_dir(Path(workdir) / 'import')
@@ -381,13 +383,13 @@ def transcribe(audio, started, workdir):
             outcomes.append(item)
     failed = next((o for o in outcomes if o.get('outcome') == 'failed'), None)
     if failed or result.returncode and not outcomes:
-        raise Failure('lml-import failed: ' + str((failed or {}).get('reason') or result.stderr.strip()[-200:] or result.returncode))
+        raise Failure('hereby-import failed: ' + str((failed or {}).get('reason') or result.stderr.strip()[-200:] or result.returncode))
     outcome = outcomes[-1] if outcomes else {}
     if outcome.get('outcome') == 'skipped' and outcome.get('reason') == 'no speech':
         return None
     sid = outcome.get('sid')
     if outcome.get('outcome') not in ('imported', 'skipped') or not sid:
-        raise Failure('lml-import did not produce a session (' + str(outcome.get('outcome') or 'no output') + ').')
+        raise Failure('hereby-import did not produce a session (' + str(outcome.get('outcome') or 'no output') + ').')
     return sid, root / 'sessions' / sid
 
 
@@ -432,7 +434,7 @@ class App:
     receive: tuple = (str(HERE / 'live-meeting-receive'),)
     done: tuple = (str(HERE / 'live-meeting-done'),)
     now: object = now_local
-    # The owner's display name in the meeting chat; None reads it from recorder.toml (user_name).
+    # The owner's display name in the meeting chat; None reads it from settings.toml (user_name).
     owner: object = None
     sleep: object = time.sleep
     clock: object = time.monotonic
@@ -550,7 +552,7 @@ def new_record(app, *, url, chat, trigger, event, bot_id):
 
 
 def notice_text():
-    """What the notetaker posts in the call's chat as it gets in (recorder.toml's notetaker_notice), or None for the bot
+    """What the notetaker posts in the call's chat as it gets in (settings.toml's notetaker_notice), or None for the bot
     service's own neutral notice."""
     import lml_settings
     return lml_settings.load().notetaker_notice
@@ -791,7 +793,7 @@ NEAR_CHARS = 200
 def keep_near_misses(record, near):
     """What the bot heard that sounded like a board command with no name it knew, and the unnamed requests to start a
     board it took (`started`), kept in the call's record so the name rules can be tuned from real calls. The record is
-    the only copy: it goes when the call is forgotten, after the recorder's retention_days or with its notes."""
+    the only copy: it goes when the call is forgotten, after Hereby's retention_days or with its notes."""
     kept = record.setdefault('near_misses', [])
     seen = {item.get('id') for item in kept}
     for item in near:
@@ -833,7 +835,7 @@ def log_voice(app, record):
 
 
 def owner_name(app):
-    """The owner's name as the recorder knows it, or '' when recorder.toml does not set one."""
+    """The owner's name as Hereby knows it, or '' when settings.toml does not set one."""
     if app.owner is not None:
         return str(app.owner).strip()
     import lml_settings
@@ -1295,7 +1297,7 @@ def recheck(app, state, optins, pending, messages, problems):
 
 
 def retention(app):
-    """How long a finished call is kept: the recorder's retention_days, the same as its notes' session files. A settings
+    """How long a finished call is kept: Hereby's retention_days, the same as its notes' session files. A settings
     file that cannot be read keeps the default rather than stopping the tick."""
     import lml_settings
     try:
@@ -1348,8 +1350,8 @@ def keep_voice_usage(app, keep):
 
 
 def forget_forgotten(app):
-    """Calls whose notes were forgotten (live-meeting-forget, or the recorder's own retention) are forgotten here too.
-    The recorder keeps each forgotten session's id for its retention_days, so a call still filing then goes once filed.
+    """Calls whose notes were forgotten (live-meeting-forget, or Hereby's own retention) are forgotten here too.
+    Hereby keeps each forgotten session's id for its retention_days, so a call still filing then goes once filed.
     A call that Hereby's own recording covered is named by that recording's session."""
     gone = {item['sid'] for item in read_jsonl(root_path() / 'forgotten.jsonl') if item.get('sid')}
     for record in app.store.bots():

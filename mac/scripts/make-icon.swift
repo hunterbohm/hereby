@@ -1,4 +1,4 @@
-// Draws the recorder's app icon, Hereby's white "H" on its blue, into mac/AppIcon.icns.
+// Draws Hereby's app icon, its white "H" on blue, into mac/AppIcon.icns.
 // usage: swift mac/scripts/make-icon.swift   (from the repo root; uses iconutil, which ships with macOS)
 // The blue is the one in Hereby's web icon (cloud/web/icon.png): #2456C4.
 import AppKit

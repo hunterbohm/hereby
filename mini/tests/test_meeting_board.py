@@ -617,7 +617,7 @@ def test_a_spoken_command_that_starts_with_the_kind_of_item_adds_one(app, servic
     brain.receive(heard(service, clock, bot_id, 'Hermes, High risk. We only have one designer. And she is booked through January.'))
     brain.receive(heard(service, clock, bot_id, 'Hermes, action item: Lee will hire a contract designer.'))
     brain.receive(heard(service, clock, bot_id, 'Hermes, risks? Which risks do we have?'))
-    assert [a[1:] for a in scribe.asked][:2] == [
+    assert [a[1:] for a in scribe.asked] == [
         ('add a high risk. We only have one designer. And she is booked through January.', 'edit'),
         ('add an action item: Lee will hire a contract designer.', 'edit')]
     assert meeting_board.spoken('Hermes, risks are fine for now.') == 'Hermes, risks are fine for now.'
@@ -1521,7 +1521,7 @@ def test_a_custom_picture_shows_as_it_comes_then_whole_and_is_kept_for_the_notes
     assert len(ops) >= 3 and not any(op.get('done') for op in ops[:-1]), 'parts first, as they come'
     assert all(op['svg'].startswith('<svg') for op in ops)
     assert ops[-1] == {'op': 'sketch', 'id': 'arch', 'drawing': 'd1', 'svg': SVG, 'done': True}
-    assert room.msgs[-1] == {'t': 'caption', 'state': 'done', 'detail': 'Drew How we pay', 'cmd': 'c1'}
+    assert room.msgs[-1] == {'t': 'caption', 'state': 'done', 'detail': 'Drew How we pay', 'cmd': 'c1', 'sketch': True}
     assert kept == [1]
 
 
@@ -1920,3 +1920,30 @@ def test_the_first_part_of_a_picture_shows_as_soon_as_there_is_something_to_see(
     assert board_brain.draw_sketch(room, Painter(SVG), job, clock=lambda: 0.0) == 'drawn'
     ops = [m['op'] for m in room.msgs if m['t'] == 'op']
     assert len(ops) == 2 and not ops[0].get('done') and ops[0]['svg'].startswith('<svg') and ops[1]['done']
+    done_captions = [m for m in room.msgs if m['t'] == 'caption' and m.get('state') == 'done']
+    assert len(done_captions) == 1 and done_captions[0].get('sketch') is True
+
+
+def test_a_restarted_brain_still_handles_a_spoken_continuation_phrase(app, service, clock, scribe):
+    bot_id = start_call(app, service, clock)
+    first_brain = brain_of(app, bot_id)
+    first_brain.receive(heard(service, clock, bot_id, 'Hermes, start a meeting board for the launch.'))
+    first_event = heard(service, clock, bot_id, 'Hermes, add an action item: Lee will hire a designer.')
+    first_brain.receive(first_event)
+    # A new Brain process starts between the command and its "due Friday" continuation.
+    restarted_brain = brain_of(app, bot_id)
+    assert restarted_brain.changed == {}
+    continuation = heard(service, clock, bot_id, 'Hermes, due Friday.')
+    continuation['continues'] = first_event['id']
+    restarted_brain.receive(continuation)
+    assert len(scribe.asked) == 2
+    assert 'due Friday.' in scribe.asked[1][1]
+    assert 'add an action item: Lee will hire a designer.' in scribe.asked[1][1]
+
+
+def test_putting_both_boards_side_by_side_without_naming_them_splits_the_two_recent_boards():
+    boards = [{'v': 2, 'title': 'Goals', 'blocks': []}, {'v': 2, 'title': 'Pricing', 'blocks': []}]
+    for phrase in ('Hermes, put both boards side by side.', 'Hermes, show them side by side.',
+                   'Hermes, put these two boards side by side.'):
+        got = meeting_board.navigate(phrase, boards, current=2, recent=[2, 1])
+        assert got is not None and got.get('split') == [2, 1] and got.get('n') == 2, (phrase, got)

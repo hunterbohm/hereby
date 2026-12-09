@@ -104,7 +104,7 @@ def test_a_meeting_notes_folder_replaces_the_vaults_meetings_folder(tmp_path, va
     notes = tmp_path / 'Meetings'
     (vault / MEETINGS).rename(notes)
     (tmp_path / 'xdg' / 'hereby').mkdir(parents=True)
-    (tmp_path / 'xdg' / 'hereby' / 'recorder.toml').write_text(f'meeting_notes = "{notes}"\n')
+    (tmp_path / 'xdg' / 'hereby' / 'settings.toml').write_text(f'meeting_notes = "{notes}"\n')
     hermes = HermesStub('Waiting on the visa (Weekly Sync, Oct 6).')
     assert ask('What did Dana and I decide about Poland?', tmp_path / 'root', vault, hermes) == 'Waiting on the visa (Weekly Sync, Oct 6).'
     assert 'Dana waits on the Poland visa' in hermes.prompts[0] and '(2026-10-06)' in hermes.prompts[0]

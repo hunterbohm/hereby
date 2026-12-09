@@ -33,6 +33,23 @@ public enum UpdateNotice: Equatable, Sendable {
     }
 }
 
+/// Where the panel reads the connected mics and saves `mic_order` (STATES.md, Mic for calls).
+public struct MicSettings: Sendable {
+    public var connected: @Sendable () -> [Mic]
+    public var settings: @Sendable () -> URL
+    public init(connected: @escaping @Sendable () -> [Mic], settings: @escaping @Sendable () -> URL) {
+        self.connected = connected; self.settings = settings
+    }
+}
+
+/// Why the panel can't show or change the mic order.
+public enum MicProblem: Equatable, Sendable {
+    /// The settings file doesn't parse. hereby-mic keeps the last order it read, which the panel can't know.
+    case unreadable(URL)
+    /// The file is fine, but the new order could not be written.
+    case unsaved
+}
+
 public enum ActionPhase: Equatable, Sendable {
     case idle
     case confirming(PanelAction)
@@ -61,6 +78,13 @@ public final class PanelStore {
     public private(set) var overlayHidden = false
     /// The top pill is opened into its full card.
     public var pillOpen = false
+    /// The quick questions are open above the ask field, in the panel and the overlay. A new call closes them.
+    public var quickOpen = false
+    /// Home's lists the user opened or closed by hand. Nil until then: the way the list was opened decides.
+    public var homeOpened: Set<HomeGroup>?
+    /// The row keyboard or hover currently points to on Home, keyed by identity so closing a group or popover can
+    /// never shift selection onto another row.
+    public var homeSelection: HomeSelection?
     public var timeZone: TimeZone = .autoupdatingCurrent
     public var locale: Locale = .autoupdatingCurrent
     /// What the user just asked of Hermes, per event key, until a newer feed from the mini says the same.
@@ -74,6 +98,12 @@ public final class PanelStore {
     /// Permissions whose macOS prompt is up, from Allow until the prompt is answered.
     public private(set) var asking: Set<Permission> = []
     public private(set) var restarting = false
+    /// The mic order as the panel lists it: connected mics most wanted first, and the ones `mic_order` names that
+    /// are not connected, each in its place.
+    public private(set) var micEntries: [MicOrder.Entry] = []
+    /// `mic_order` as last read.
+    public private(set) var micOrder: [String] = []
+    public private(set) var micProblem: MicProblem?
 
     @ObservationIgnored private var graceStart: Date
     @ObservationIgnored public let hasMini: Bool
@@ -90,6 +120,7 @@ public final class PanelStore {
     @ObservationIgnored private var failedReleases: Set<ReleaseVersion> = []
     /// A permission went missing during a call: the setup waits for the call to end.
     @ObservationIgnored private var setupPending = false
+    @ObservationIgnored private let micSettings: MicSettings?
 
     public init(snapshot: RecorderSnapshot, actions: any RecorderActions,
                 clock: @escaping @MainActor () -> Date = { Date() },
@@ -98,6 +129,7 @@ public final class PanelStore {
                 updates: (any UpdateActions)? = nil,
                 updatePoll: Duration = .seconds(5),
                 autoUpdate: Bool = false,
+                mics: MicSettings? = nil,
                 openURL: @escaping @MainActor (URL) -> Void) {
         self.snapshot = snapshot
         self.hasMini = hasMini
@@ -108,11 +140,68 @@ public final class PanelStore {
         self.updates = updates
         self.updatePoll = updatePoll
         self.autoUpdate = autoUpdate
+        micSettings = mics
         let start = clock()
         now = start
         graceStart = start
         remember(previous: snapshot, next: snapshot)
         if !snapshot.access.ready { wantSetup() }
+        refreshMics()
+    }
+
+    /// Rereads the connected mics and `mic_order`. The panel calls it each time it opens.
+    public func refreshMics() {
+        guard let micSettings else { return }
+        let url = micSettings.settings()
+        var order: [String] = []
+        do {
+            order = try Settings.load(url)?.micOrder ?? []
+            micProblem = nil
+        } catch {
+            micProblem = .unreadable(url)
+        }
+        micOrder = order
+        micEntries = MicOrder.entries(micSettings.connected(), order: order)
+    }
+
+    /// The panel has mics to show; false in a panel made without `MicSettings`.
+    public var listsMics: Bool { micSettings != nil }
+
+    /// The connected mics, most wanted first: hereby-mic moves to the first when a call starts.
+    public var mics: [Mic] { micEntries.compactMap(\.mic) }
+
+    /// There is an order to open: more than one line, read from a file that parses.
+    public var canOrderMics: Bool {
+        if case .unreadable = micProblem { return false }
+        return micEntries.count > 1
+    }
+
+    /// `mic` heads the list because `mic_order` names it, not only by kind: a mic plugged in later can't take its place.
+    public func micSaved(_ mic: Mic) -> Bool {
+        micEntries.first == .mic(mic) && micOrder.contains { MicOrder.names($0, mic) }
+    }
+
+    /// Puts `mic` first in `mic_order` and saves it to the settings file.
+    public func preferMic(_ mic: Mic) {
+        guard !micSaved(mic) else { return }
+        saveMicOrder { MicOrder.preferring(mic.name, in: $0) }
+    }
+
+    /// Drops `fragment`, a name `mic_order` holds for a mic that is not connected, from the settings file.
+    public func forgetMic(_ fragment: String) {
+        saveMicOrder { $0.filter { $0 != fragment } }
+    }
+
+    private func saveMicOrder(_ change: ([String]) -> [String]) {
+        guard let micSettings else { return }
+        let url = micSettings.settings()
+        do {
+            try Settings.save(micOrder: change(try Settings.load(url)?.micOrder ?? []), to: url)
+            refreshMics()
+        } catch {
+            refreshMics()
+            if micProblem == nil { micProblem = .unsaved }
+        }
     }
 
     public var health: Health { Health.resolve(snapshot, now: now, graceStart: graceStart, hasMini: hasMini) }
@@ -213,6 +302,7 @@ public final class PanelStore {
 
     /// One of the overlay's buttons: the mini supplies the question, the label is what the user sees.
     public func quickAsk(_ kind: QuickAsk) async {
+        quickOpen = false
         await submitAsk(PanelCopy.quickQuestion(kind), kind: kind)
     }
 
@@ -403,7 +493,7 @@ public final class PanelStore {
 
     private var isUpdating: Bool { if case .updating = update { true } else { false } }
 
-    /// Updating restarts the recorder, so it waits for any call: one detected, recording, paused, or held after its
+    /// Updating restarts Hereby, so it waits for any call: one detected, recording, paused, or held after its
     /// signal went away.
     private var inCall: Bool {
         switch snapshot.phase {
@@ -433,7 +523,7 @@ public final class PanelStore {
         if inCall { setupPending = true } else { showSetup() }
     }
 
-    /// The recorder rereads permissions every second while the window is up, so it hears of every open and close.
+    /// Hereby rereads permissions every second while the window is up, so it hears of every open and close.
     private func setSetup(shown: Bool) {
         guard setupShown != shown else { return }
         setupShown = shown
@@ -460,10 +550,12 @@ public final class PanelStore {
         }
     }
 
-    /// Restarting stops the recorder, so it waits for any call, as an update does.
+    /// Restarting stops Hereby, so it waits for any call, as an update does.
     public var canRestart: Bool { !inCall }
 
     public func navigate(_ next: PanelFocus) {
+        if next == .list { homeOpened = nil }
+        homeSelection = nil
         focus = next
         cancel()
     }
@@ -472,6 +564,8 @@ public final class PanelStore {
 
     public func panelClosed() {
         focus = .auto
+        homeOpened = nil
+        homeSelection = nil
         cancel()
         if isFailed { action = .idle }
         if !isAskingAny { anyAsk = nil }
@@ -509,7 +603,7 @@ public final class PanelStore {
         return .failed
     }
 
-    /// Keeps the session's asks and warnings across snapshots, and keeps a paused session on screen: the recorder ends
+    /// Keeps the session's asks and warnings across snapshots, and keeps a paused session on screen: Hereby ends
     /// the capture on pause, so the paused snapshot has no session of its own.
     private func remember(previous: RecorderSnapshot, next: RecorderSnapshot) {
         switch next.phase {
@@ -528,7 +622,7 @@ public final class PanelStore {
                 memory?.pausedAt = now
             }
         case .ended where next.heldUntil != nil && next.sid == memory?.sid:
-            break   // A call the recorder holds after its signal went away keeps its questions in case it comes back.
+            break   // A call Hereby holds after its signal went away keeps its questions in case it comes back.
         case .idle, .armed, .ended:
             if memory != nil { begin(nil) }
         }
@@ -541,6 +635,7 @@ public final class PanelStore {
         memory = sid.map { SessionMemory(sid: $0) }
         overlayHidden = false
         pillOpen = false
+        quickOpen = false
         if !askDraft.isEmpty { askDraft = "" }
     }
 
@@ -609,6 +704,9 @@ public final class PanelStore {
         }
     }
 }
+
+/// Home's two lists, each closed behind one row until asked for.
+public enum HomeGroup: Hashable, Sendable { case later, recent, mic }
 
 /// An optimistic Hermes state. `confirmedAt` is when the mini accepted the command; before that it is only a request.
 public struct HermesOverride: Equatable, Sendable {

@@ -2,22 +2,26 @@
 set -euo pipefail
 umask 077
 package_dir="$(cd "$(dirname "$0")/.." && pwd)"
-support="$HOME/Library/Application Support/LiveMeetingListener"
-inbox="${LML_IMPORT_INBOX:-$HOME/Library/Mobile Documents/com~apple~CloudDocs/Meeting Inbox}"
-since="${LML_IMPORT_SINCE:-$(date +%F)}"
+support="$HOME/Library/Application Support/Hereby"
 export TMPDIR="$package_dir/.tmp" CLANG_MODULE_CACHE_PATH="$package_dir/.cache/clang" SWIFTPM_MODULECACHE_OVERRIDE="$package_dir/.cache/swift"
 mkdir -p "$TMPDIR"
+# An install from before the rename moves to Hereby's names first, so the importer's files are not split across two folders.
+bash "$package_dir/../mac/scripts/migrate-names.sh"
+# A reinstall keeps the installed cutoff and inbox, so calls recorded before today that are still pending import.
+{ read -r installed_since; read -r installed_inbox; } < <(python3 "$package_dir/scripts/installed-args.py" "$HOME")
+inbox="${LML_IMPORT_INBOX:-${installed_inbox:-$HOME/Library/Mobile Documents/com~apple~CloudDocs/Meeting Inbox}}"
+since="${LML_IMPORT_SINCE:-${installed_since:-$(date +%F)}}"
 swift build -c release --disable-sandbox --package-path "$package_dir" --cache-path "$package_dir/.cache" --config-path "$package_dir/.config" --security-path "$package_dir/.security"
-mkdir -p "$support/bin" "$support/imports" "$HOME/Library/Logs/LiveMeetingListener" "$HOME/Library/LaunchAgents" "$inbox"
-chmod 700 "$support" "$support/bin" "$support/imports" "$HOME/Library/Logs/LiveMeetingListener"
-# Signed with the recorder's certificate so the Full Disk Access grant survives a rebuild, and
+mkdir -p "$support/bin" "$support/imports" "$HOME/Library/Logs/Hereby" "$HOME/Library/LaunchAgents" "$inbox"
+chmod 700 "$support" "$support/bin" "$support/imports" "$HOME/Library/Logs/Hereby"
+# Signed with Hereby's certificate so the Full Disk Access grant survives a rebuild, and
 # renamed into place so a running import keeps its own binary.
-staged="$(mktemp "$support/bin/.lml-import.XXXXXX")"
+staged="$(mktemp "$support/bin/.hereby-import.XXXXXX")"
 trap 'rm -f "$staged"' EXIT
-cp "$package_dir/.build/release/lml-import" "$staged"
+cp "$package_dir/.build/release/hereby-import" "$staged"
 chmod 700 "$staged"
 "$package_dir/../mac/scripts/sign.sh" "$staged" sh.hereby.recorder.import
-mv "$staged" "$support/bin/lml-import"
+mv "$staged" "$support/bin/hereby-import"
 for label in sh.hereby.recorder.import.phone sh.hereby.recorder.import.inbox; do
     python3 - "$package_dir/LaunchAgent/$label.plist" "$HOME/Library/LaunchAgents/$label.plist" "$HOME" "$since" "$inbox" <<'PY'
 import os, plistlib, sys

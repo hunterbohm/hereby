@@ -41,9 +41,9 @@ struct HermesCard: View {
                 }
             }
             if state.isOn && state.phase != .failed {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack {
-                        Text(PanelCopy.hermesChatLabel)
+                        Text(PanelCopy.hermesChatLabel).font(Fonts.sub.weight(.medium))
                         Spacer(minLength: 8)
                         Toggle(PanelCopy.hermesChatLabel, isOn: Binding(
                             get: { state.chat },
@@ -63,8 +63,7 @@ struct HermesCard: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
+        .card()
         .accessibilityElement(children: .contain)
     }
 
@@ -90,7 +89,6 @@ struct HermesCard: View {
 /// the row, and it stays out of the keyboard focus so the arrow keys and Return keep working from the ask field.
 struct HermesRowSwitch: View {
     let target: HermesTarget
-    let selected: Bool
     let store: PanelStore
 
     var body: some View {
@@ -99,7 +97,7 @@ struct HermesRowSwitch: View {
         HStack(spacing: 5) {
             Text(PanelCopy.hermesShort(state))
                 .font(Fonts.stamp)
-                .foregroundStyle(selected ? Color.white.opacity(0.8) : (state.phase == .failed ? Palette.record : Color.secondary))
+                .foregroundStyle(state.phase == .failed ? Palette.record : Color.secondary)
                 .fixedSize()
             Toggle("Hermes joins \(target.title)", isOn: Binding(
                 get: { state.isOn },
@@ -107,7 +105,6 @@ struct HermesRowSwitch: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
-                .tint(selected ? Color.white.opacity(0.5) : nil)
                 .focusable(false)
                 .disabled(waiting)
         }

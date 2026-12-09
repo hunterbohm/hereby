@@ -3,7 +3,7 @@ import Testing
 @testable import LMLCore
 
 private func folder() throws -> URL {
-    let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lml-release-\(UUID().uuidString)")
+    let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hereby-release-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     return directory
 }
@@ -15,7 +15,7 @@ private let bundleID = "sh.hereby.recorder"
 private let key = UpdateSigning.newPrivateKey()
 private let publicKey = try! UpdateSigning.publicKey(ofPrivate: key)
 private let feedURL = URL(string: "https://github.com/example/recorder/releases/latest/download/appcast.json")!
-private let zipURL = URL(string: "https://github.com/example/recorder/releases/download/v2.14.0/LiveMeetingListener-v2.14.0.zip")!
+private let zipURL = URL(string: "https://github.com/example/recorder/releases/download/v2.14.0/Hereby-v2.14.0.zip")!
 
 private func feed(_ archive: Data, version: ReleaseVersion = ReleaseVersion(2, 14, 0), signedWith signer: String = key,
                   length: Int? = nil, minimum: String = "26.0") throws -> ReleaseFeed {
@@ -59,7 +59,7 @@ private actor HybridRunner: ProcessRunner {
 
 /// A zipped stand-in for a release: an app folder with an Info.plist and the installer, zipped by real ditto.
 private func releaseZip(in root: URL, id: String = bundleID, version: String = "v2.14.0", installer: Bool = true) async throws -> Data {
-    let app = root.appendingPathComponent("source-\(UUID().uuidString)/LiveMeetingListener.app")
+    let app = root.appendingPathComponent("source-\(UUID().uuidString)/Hereby.app")
     try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/Resources/scripts"), withIntermediateDirectories: true)
     let info: [String: Any] = ["CFBundleIdentifier": id, "CFBundleShortVersionString": version]
     try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: app.appendingPathComponent("Contents/Info.plist"))
@@ -70,7 +70,7 @@ private func releaseZip(in root: URL, id: String = bundleID, version: String = "
     return try Data(contentsOf: zip)
 }
 
-private let installed = URL(fileURLWithPath: "/Users/a/Applications/LiveMeetingListener.app")
+private let installed = URL(fileURLWithPath: "/Users/a/Applications/Hereby.app")
 private func channel(current: ReleaseVersion = ReleaseVersion(2, 13, 0)) -> ReleaseChannel {
     ReleaseChannel(feed: feedURL, publicKey: publicKey, teamID: team, bundleID: bundleID, current: current, app: installed)
 }
@@ -227,7 +227,7 @@ struct ReleaseUpdaterTests {
         try await updates.startUpdate(to: ReleaseVersion(2, 14, 0), inCall: false)
 
         let state = root.appendingPathComponent("state/update")
-        let app = state.appendingPathComponent("download/unpacked/LiveMeetingListener.app")
+        let app = state.appendingPathComponent("download/unpacked/Hereby.app")
         let words = await runner.words()
         #expect(words.contains { $0.contains("/usr/bin/codesign --verify --deep --strict -R =\(channel().requirement) \(app.path)") })
         #expect(words.contains { $0.contains("/usr/sbin/spctl --assess --type execute \(app.path)") })
@@ -239,7 +239,7 @@ struct ReleaseUpdaterTests {
                                                          state.appendingPathComponent("status").path, installer.path])
         #expect(job["Label"] as? String == "sh.hereby.recorder.update" && job["KeepAlive"] == nil)
         #expect(try String(contentsOf: installer, encoding: .utf8).contains("echo installed"))
-        #expect(!FileManager.default.fileExists(atPath: state.appendingPathComponent("download/LiveMeetingListener.zip").path))
+        #expect(!FileManager.default.fileExists(atPath: state.appendingPathComponent("download/Hereby.zip").path))
         #expect(await downloads.archiveRequests == 1)
     }
 
@@ -249,7 +249,7 @@ struct ReleaseUpdaterTests {
         let archive = try await releaseZip(in: root)
         let downloads = FakeDownloads(feed: try feed(archive).encoded(), archive: archive)
         let version = ReleaseVersion(2, 14, 0)
-        // A check that fails before launchd leaves the recorder running, so the next launch may try again.
+        // A check that fails before launchd leaves Hereby running, so the next launch may try again.
         let refused = updater(HybridRunner(["print": output("", status: 113), "spctl": output("rejected", status: 3)]), downloads, root: root)
         await #expect(throws: ReleaseCheckFailure.self) { try await refused.startUpdate(to: version, inCall: false) }
         #expect(await refused.mayInstallUnattended(version))
@@ -327,12 +327,12 @@ struct ReleaseUpdaterTests {
         func run(exit code: Int) async throws -> String {
             try Data("printf '%s %s\\n' \"$LML_APP_DESTINATION\" \"$1\" > \"\(root.path)/ran\"\nexit \(code)\n".utf8).write(to: installer)
             let result = try await LocalProcessRunner().run(ProcessCommand("/bin/bash", ["-c", ReleaseCommands.script, "hereby-update", "/tmp/new.app",
-                                                                                         "/Apps/LiveMeetingListener.app", status.path, installer.path], timeout: 30))
+                                                                                         "/Apps/Hereby.app", status.path, installer.path], timeout: 30))
             #expect((result.status == 0) == (code == 0))
             return try String(contentsOf: status, encoding: .utf8)
         }
         #expect(try await run(exit: 0) == "0\n")
-        #expect(try String(contentsOf: root.appendingPathComponent("ran"), encoding: .utf8) == "/Apps/LiveMeetingListener.app /tmp/new.app\n")
+        #expect(try String(contentsOf: root.appendingPathComponent("ran"), encoding: .utf8) == "/Apps/Hereby.app /tmp/new.app\n")
         #expect(try await run(exit: 3) == "3\n")
     }
 }

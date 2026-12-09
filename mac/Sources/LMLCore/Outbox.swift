@@ -23,7 +23,7 @@ public struct SyncState: Codable, Sendable, Equatable {
     public var pushed_at: Date?
     public var failures = 0
     public var retry_at: Date?
-    /// What the done command printed, kept until the recorder has printed it, so a crash cannot lose the line.
+    /// What the done command printed, kept until Hereby has printed it, so a crash cannot lose the line.
     public var pending_handoff: String?
     public var close_acked: Bool { stage == .closeAcked || stage == .doneSignaled }
     public var done_signaled: Bool { stage == .doneSignaled }
@@ -105,7 +105,7 @@ public struct FeedReceipt: Sendable, Equatable {
     public init(at: Date, feed: PanelFeed?) { self.at = at; self.feed = feed }
 }
 
-/// A finished session the done command took, with what it printed. The recorder prints it at least once.
+/// A finished session the done command took, with what it printed. Hereby prints it at least once.
 public struct Handoff: Sendable, Equatable {
     public var sid: String
     public var output: String
@@ -141,11 +141,12 @@ public actor Outbox {
     /// `sync.json` stamps of sessions whose handoff is done and reported; `tick` skips them until that file changes.
     private var finished: [String: [Int]] = [:]
     /// Identifies one version of a file without reading it: inode, size and modification time.
-    static func stamp(_ url: URL) -> [Int]? {
+    public static func fileStamp(_ url: URL) -> [Int]? {
         var info = stat()
         guard stat(url.path, &info) == 0 else { return nil }
         return [Int(info.st_ino), Int(info.st_size), Int(info.st_mtimespec.tv_sec), Int(info.st_mtimespec.tv_nsec)]
     }
+    static func stamp(_ url: URL) -> [Int]? { fileStamp(url) }
     private func markIfFinished(_ sid: String, _ state: SyncState, _ directory: URL) {
         guard state.stage == .doneSignaled, state.pending_handoff == nil,
               let stamp = Self.stamp(directory.appendingPathComponent("sync.json")) else { return }
@@ -284,6 +285,49 @@ public actor Outbox {
             }
         }
         return report
+    }
+
+    /// Seconds until `tick` next has work (heartbeat, tombstone retry, or a non-finished session).
+    /// Lets the sync loop sleep cleanly when idle instead of polling every second.
+    public func nextDelay(at now: Date, hasHeartbeat: Bool) -> TimeInterval {
+        guard mini != nil || done != nil else { return 300 }
+        var earliest: Date?
+        let consider: (Date) -> Void = { candidate in
+            if let current = earliest { earliest = min(current, candidate) } else { earliest = candidate }
+        }
+        if mini != nil {
+            if hasHeartbeat { consider(heartbeatDue ?? now) }
+            if let entries = try? tombstones() {
+                for tombstone in entries.values where !tombstone.acked { consider(tombstone.retry_at ?? now) }
+            }
+        }
+        if FileManager.default.fileExists(atPath: paths.sessions.path),
+           let directories = try? FileManager.default.contentsOfDirectory(at: paths.sessions, includingPropertiesForKeys: nil) {
+            let forgotten = (try? tombstones()) ?? [:]
+            for directory in directories {
+                let sid = directory.lastPathComponent
+                if let stamp = finished[sid], stamp == Self.stamp(directory.appendingPathComponent("sync.json")) { continue }
+                guard SessionPaths.validID(sid), !blocked.contains(sid), forgotten[sid] == nil else { continue }
+                let state = (try? syncState(directory)) ?? SyncState()
+                if state.stage == .doneSignaled && state.pending_handoff == nil {
+                    markIfFinished(sid, state, directory); continue
+                }
+                guard let meta = try? JSON.read(SessionMeta.self, from: directory.appendingPathComponent(SyncFile.meta.rawValue)) else { continue }
+                if mini == nil {
+                    if meta.state == .active { continue }
+                    consider(state.retry_at ?? now)
+                } else {
+                    if let retry = state.retry_at, retry > now { consider(retry) }
+                    else if state.stage == .streaming, meta.state == .active, meta.state == state.meta_state {
+                        consider(state.pushed_at?.addingTimeInterval(interval) ?? now)
+                    } else {
+                        consider(now)
+                    }
+                }
+            }
+        }
+        guard let earliest else { return Self.heartbeatInterval }
+        return max(1, min(Self.heartbeatInterval, earliest.timeIntervalSince(now)))
     }
 
     /// Pushes every due session now, ignoring backoff; waits up to `seconds` for a tick already running.

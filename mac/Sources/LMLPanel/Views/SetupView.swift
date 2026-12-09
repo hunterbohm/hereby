@@ -17,8 +17,9 @@ public struct SetupView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(PanelCopy.setupTitle)
                 .font(.system(size: 22, design: .serif))
+                .tracking(-0.2)
                 .accessibilityAddTraits(.isHeader)
-            Text(PanelCopy.setupSubtitle)
+            Text(PanelCopy.setupSubtitle(for: content))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
@@ -54,7 +55,7 @@ private struct SetupLine: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 Text(row.name)
                     .font(.system(size: 13, weight: .medium))
                     .fixedSize()
@@ -84,7 +85,7 @@ private struct SetupLine: View {
                 .buttonStyle(InkButtonStyle(filled: filled))
                 .accessibilityLabel("\(title) \(row.name)")
         } else if let status = row.status {
-            Text(status).font(.system(size: 12)).foregroundStyle(.tertiary)
+            Text(status).font(.system(size: 12)).foregroundStyle(.secondary)
         }
     }
 }
@@ -143,7 +144,7 @@ private struct InkButtonStyle: ButtonStyle {
         @State private var hovering = false
 
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             configuration.label
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
@@ -153,7 +154,7 @@ private struct InkButtonStyle: ButtonStyle {
                 .background(filled ? Palette.primaryFill : Color.primary.opacity(hovering ? 0.06 : 0), in: shape)
                 .overlay(shape.strokeBorder(filled ? Color.clear : Color.primary.opacity(0.18)))
                 .contentShape(shape)
-                .opacity(configuration.isPressed ? 0.8 : 1)
+                .opacity(configuration.isPressed ? 0.78 : (filled && hovering ? 0.88 : 1))
                 .onHover { hovering = $0 }
                 .fixedSize()
         }

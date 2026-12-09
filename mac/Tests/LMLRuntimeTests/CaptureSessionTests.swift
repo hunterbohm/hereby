@@ -1,8 +1,9 @@
 import CoreAudio
 import Foundation
 import LMLCore
+import Synchronization
 import Testing
-@testable import lml
+@testable import hereby
 
 @MainActor private final class ReconfiguringMic: MicrophoneSource {
     var isOpen = false
@@ -16,7 +17,7 @@ import Testing
         attempts += 1; isOpen = true
         if failures > 0 {
             failures -= 1
-            throw NSError(domain: "lml.test.configuration-pending", code: 254)
+            throw NSError(domain: "hereby.test.configuration-pending", code: 254)
         }
     }
     func stop() { stops += 1; isOpen = false }
@@ -35,7 +36,7 @@ import Testing
     func start(on device: AudioDeviceID, restart: Bool) throws {
         if self.device == device && isOpen && !restart { return }
         attempts.append(device)
-        if broken.contains(device) { isOpen = false; self.device = nil; throw NSError(domain: "lml.mic.format_pending", code: 2) }
+        if broken.contains(device) { isOpen = false; self.device = nil; throw NSError(domain: "hereby.mic.format_pending", code: 2) }
         isOpen = true; self.device = device
     }
     func stop() { isOpen = false; device = nil }
@@ -46,7 +47,103 @@ private struct QuietTranscriber: Transcriber {
     func run(_ chunks: AsyncStream<CaptureEvent>) async throws { for await _ in chunks {} }
 }
 private struct BrokenTranscriber: Transcriber {
-    func run(_ chunks: AsyncStream<CaptureEvent>) async throws { throw NSError(domain: "lml.test.asr", code: 1) }
+    func run(_ chunks: AsyncStream<CaptureEvent>) async throws { throw NSError(domain: "hereby.test.asr", code: 1) }
+}
+/// Finishes a run where the speech analyzer does (at a run end, at audio from a new run, or when its input ends),
+/// and fails doing so, `after` a while: a held call's analyzer that broke during the hold.
+private struct FailsFinishingARunTranscriber: Transcriber {
+    var after: Duration = .zero
+    func run(_ events: AsyncStream<CaptureEvent>) async throws {
+        var run: UUID?
+        func finish() async throws {
+            guard run != nil else { return }
+            try await Task.sleep(for: after)
+            throw NSError(domain: "hereby.test.asr", code: 2)
+        }
+        for await event in events {
+            switch event {
+            case .chunk(let chunk): if run != nil && run != chunk.runID { try await finish() }; run = chunk.runID
+            case .endRun: try await finish()
+            case .context: break
+            }
+        }
+        try await finish()
+    }
+}
+/// The audio runs each analyzer heard, one list per analyzer, in the order the analyzers started.
+private final class Hearing: Sendable {
+    let runs = Mutex<[[UUID]]>([])
+}
+private struct HearingTranscriber: Transcriber {
+    let hearing: Hearing
+    func run(_ events: AsyncStream<CaptureEvent>) async throws {
+        let index = hearing.runs.withLock { $0.append([]); return $0.count - 1 }
+        for await event in events {
+            if case .chunk(let chunk) = event, let id = chunk.runID { hearing.runs.withLock { if !$0[index].contains(id) { $0[index].append(id) } } }
+        }
+    }
+}
+/// Holds back whatever waits on it until the test opens it. A wait that is cancelled throws, as an analyzer does.
+private final class Gate: Sendable {
+    private let opened = Mutex(false)
+    func open() { opened.withLock { $0 = true } }
+    func wait() async throws { while !opened.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(2)) } }
+}
+/// Hears the call and, once its input ends, finishes only when `release` opens: a held part still finishing.
+private struct SlowToFinishTranscriber: Transcriber {
+    let release: Gate
+    var fails = false
+    func run(_ events: AsyncStream<CaptureEvent>) async throws {
+        for await _ in events {}
+        try await release.wait()
+        if fails { throw NSError(domain: "hereby.test.asr", code: 2) }
+    }
+}
+/// The call's first analyzers hear it through; any started after them fail at once.
+private final class BreaksAfterTheHoldTranscriber: Transcriber {
+    private let started = Mutex(0)
+    func run(_ events: AsyncStream<CaptureEvent>) async throws {
+        if started.withLock({ $0 += 1; return $0 }) > Channel.channels(for: .call).count { throw NSError(domain: "hereby.test.asr", code: 3) }
+        for await _ in events {}
+    }
+}
+/// System audio that sends one chunk of a new run each time it starts, as the tap and ScreenCaptureKit do.
+@MainActor private final class FakeSystemAudio: SystemAudioSource {
+    var sink: (@Sendable (AudioChunk) -> Void)?
+    var runs: [UUID] = []
+    /// Started and not stopped since.
+    private(set) var running = false
+    private(set) var startAttempts = 0
+    private(set) var stops = 0
+    /// While set and shut, a start or stop waits for it: one that takes a while, as ScreenCaptureKit's do.
+    var starting: Gate?, stopping: Gate?
+    var failsToStart = false
+    func start() async throws {
+        startAttempts += 1
+        try await starting?.wait()
+        if failsToStart { throw NSError(domain: "hereby.test.system-audio", code: 1) }
+        let run = UUID(); runs.append(run); running = true
+        sink?(AudioChunk(samples: [Float](repeating: 0.1, count: 1600), sampleRate: 16_000, at: Date(), runID: run))
+    }
+    func stop() async {
+        stops += 1
+        try? await stopping?.wait()
+        running = false
+    }
+}
+/// The Mac's audio as these calls read it: the default mic is device 7, which `forceMic` opens.
+private struct FakeMonitor: AudioStateReader {
+    func read() async -> AudioState { AudioState(snapshot: ProcessSnapshot(procs: [], ts: Date()), defaultInput: 7) }
+}
+@MainActor private func call(_ audio: FakeSystemAudio, mic: ReconfiguringMic = ReconfiguringMic(failures: 0), transcriber: any Transcriber,
+                             writer: SessionWriter = SessionWriter(sid: "20261013-190012-a3f1", startedAt: .distantPast, directory: nil, test: true, kind: .call),
+                             recording: URL? = nil) -> CaptureSession {
+    CaptureSession(writer: writer, startedAt: .distantPast, options: RunOptions(forceMic: true), monitor: FakeMonitor(), clients: MeetingClients(),
+                   backend: .tap, audio: recording, microphone: mic, transcriber: transcriber, systemAudio: { sink in audio.sink = sink; return audio })
+}
+/// Waits up to a second for `condition`.
+@MainActor private func until(_ condition: () -> Bool) async {
+    for _ in 0..<100 where !condition() { try? await Task.sleep(for: .milliseconds(10)) }
 }
 
 private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
@@ -63,6 +160,11 @@ private func state(_ seconds: TimeInterval, builtIn: AudioDeviceID) -> AudioStat
         let writer = SessionWriter(sid: "20261013-190012-a3f1", startedAt: .distantPast, directory: nil, test: true, kind: kind)
         return CaptureSession(writer: writer, startedAt: .distantPast, options: RunOptions(), monitor: ProcessMonitor(),
                               clients: MeetingClients(), backend: .tap, audio: nil, microphone: mic, transcriber: transcriber)
+    }
+    /// Whether the capture reports a failed analyzer within a second.
+    private func fails(_ capture: CaptureSession) async -> Bool {
+        for _ in 0..<100 where !capture.failure { try? await Task.sleep(for: .milliseconds(10)) }
+        return capture.failure
     }
     @Test func micReconfigurationFailureBacksOffThenRestartsInTheSameSession() async throws {
         let mic = ReconfiguringMic(failures: 2)
@@ -201,6 +303,174 @@ private func state(_ seconds: TimeInterval, builtIn: AudioDeviceID) -> AudioStat
         await capture.stopSources()
         await #expect(throws: (any Error).self) { try await capture.finishAnalyzers(discard: false) }
         #expect(capture.failure)
+    }
+    @Test func anAnalyzerThatFailsWhileTheCallIsHeldStillLetsItFileClosed() async throws {
+        let capture = session(mic: ReconfiguringMic(failures: 0), transcriber: BrokenTranscriber())
+        await capture.suspend()
+        try await capture.stop()
+        #expect(capture.failure, "the main loop sees the failure and files the held call through end()")
+    }
+    /// The call's analyzer breaks during the hold. The main loop files a held call that failed, closed, so the failure
+    /// must show while the call is held, not once it comes back and is listening again.
+    @Test func aHeldCallsAnalyzerThatBrokeFailsWhileHeldAndTheCallDoesNotResumeIntoIt() async throws {
+        let audio = FakeSystemAudio()
+        let capture = call(audio, transcriber: FailsFinishingARunTranscriber())
+        try await capture.start()
+        await capture.suspend()
+        #expect(await fails(capture), "known while held")
+        await #expect(throws: (any Error).self, "the held call files closed instead") { try await capture.resume() }
+        #expect(capture.suspended); #expect(audio.runs.count == 1, "system audio did not restart into the failed call")
+        try await capture.stop()
+    }
+    /// The held part's analyzer is still finishing, and then fails, when the call comes back.
+    @Test func aCallThatComesBackWhileTheHeldPartIsStillFinishingStaysHeldIfThatFails() async throws {
+        let audio = FakeSystemAudio()
+        let capture = call(audio, transcriber: FailsFinishingARunTranscriber(after: .milliseconds(500)))
+        try await capture.start()
+        await capture.suspend()
+        #expect(!capture.failure, "not known yet when the call comes back")
+        await #expect(throws: (any Error).self) { try await capture.resume() }
+        #expect(capture.suspended); #expect(capture.failure); #expect(audio.runs.count == 1)
+        try await capture.stop()
+    }
+    /// Stop, Pause, sleep and quit end a call that came back, and is still arming, through `stop()`.
+    @Test func endingACallThatCameBackNeverFailsItForTheHeldPartsAnalyzer() async throws {
+        let capture = call(FakeSystemAudio(), transcriber: FailsFinishingARunTranscriber())
+        try await capture.start()
+        await capture.suspend()
+        try? await capture.resume()
+        try await capture.stop()
+    }
+    @Test func aHeldCallThatComesBackResumesIntoNewAnalyzers() async throws {
+        let audio = FakeSystemAudio(), hearing = Hearing()
+        let capture = call(audio, transcriber: HearingTranscriber(hearing: hearing))
+        try await capture.start()
+        await capture.suspend()
+        try await capture.resume()
+        #expect(!capture.suspended); #expect(!capture.failure); #expect(audio.runs.count == 2)
+        try await capture.stop()
+        #expect(hearing.runs.withLock { $0.filter { !$0.isEmpty } } == audio.runs.map { [$0] }, "the held part and the call that came back each had their own")
+    }
+    /// A sleep stops the held call while it comes back and its held part is still finishing. Nothing may listen
+    /// after that stop: a mic reopened then stays open, orange dot and all, until the app quits.
+    @Test func aStopThatLandsWhileAHeldCallComesBackLeavesNothingListening() async throws {
+        let audio = FakeSystemAudio(), mic = ReconfiguringMic(failures: 0), release = Gate()
+        let capture = call(audio, mic: mic, transcriber: SlowToFinishTranscriber(release: release))
+        try await capture.start()
+        await capture.suspend()
+        let resuming = Task { try await capture.resume() }
+        try await Task.sleep(for: .milliseconds(20))
+        audio.stopping = Gate()
+        let stopping = Task { try await capture.stop() }
+        await until { audio.stops == 2 }
+        release.open()
+        await #expect(throws: Never.self, "the stop files the call, not the resume") { try await resuming.value }
+        audio.stopping?.open()
+        try await stopping.value
+        #expect(!mic.isOpen); #expect(mic.attempts == 1, "the mic did not reopen")
+        #expect(audio.runs.count == 1, "system audio did not restart")
+    }
+    @Test func aStopThatLandsWhileSystemAudioRestartsStopsItOnceItHasStarted() async throws {
+        let audio = FakeSystemAudio(), mic = ReconfiguringMic(failures: 0)
+        let capture = call(audio, mic: mic, transcriber: QuietTranscriber())
+        try await capture.start()
+        await capture.suspend()
+        audio.starting = Gate()
+        let resuming = Task { try await capture.resume() }
+        await until { audio.startAttempts == 2 }
+        try await capture.stop()
+        audio.starting?.open()
+        await #expect(throws: Never.self) { try await resuming.value }
+        #expect(!audio.running); #expect(!mic.isOpen)
+    }
+    /// A forget stops the sources and cancels the analyzers. The held part's, cancelled while the call comes back,
+    /// did not fail: the forgotten call must not then file as closed.
+    @Test func aForgetWhileAHeldCallComesBackNeitherFailsNorResumesIt() async throws {
+        let audio = FakeSystemAudio(), mic = ReconfiguringMic(failures: 0)
+        let capture = call(audio, mic: mic, transcriber: SlowToFinishTranscriber(release: Gate()))
+        try await capture.start()
+        await capture.suspend()
+        let resuming = Task { try await capture.resume() }
+        try await Task.sleep(for: .milliseconds(20))
+        await capture.stopSources()
+        try await capture.finishAnalyzers(discard: true)
+        await #expect(throws: Never.self, "nothing files the forgotten call") { try await resuming.value }
+        #expect(!capture.failure)
+        #expect(!mic.isOpen); #expect(mic.attempts == 1); #expect(audio.runs.count == 1)
+    }
+    /// System audio will not restart, and a new analyzer fails meanwhile. The call stays held with nothing listening,
+    /// so it files closed with the held part's transcript and speaker audio.
+    @Test func aHeldCallWhoseSystemAudioWillNotRestartStaysHeldWithNothingListening() async throws {
+        let audio = FakeSystemAudio(), mic = ReconfiguringMic(failures: 0)
+        let capture = call(audio, mic: mic, transcriber: BreaksAfterTheHoldTranscriber())
+        try await capture.start()
+        await capture.suspend()
+        audio.failsToStart = true
+        await #expect(throws: (any Error).self) { try await capture.resume() }
+        #expect(capture.suspended); #expect(!mic.isOpen); #expect(mic.attempts == 1, "the mic never opened")
+        try await capture.stop()
+    }
+}
+
+@MainActor struct HeldCallFilingTests {
+    /// The Mac sleeps while a held call comes back, and the held part's analyzer then fails. The sleep files the call;
+    /// the failed resume must not file it a second time, with a second speaker labeling of the same audio.
+    @Test func aSleepThatFilesAHeldCallAsItComesBackFilesItOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lml-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = SessionPaths(root: root, test: true)
+        let labels = Mutex(0)
+        let listener = Listener(paths: paths, options: RunOptions(test: true, noSync: true, noControl: true),
+                                configURL: root.appendingPathComponent("config.json"), settings: Settings(),
+                                labelSpeakers: { _, _, expected in labels.withLock { $0 += 1 }; return SpeakerTurns(expected: expected, turns: []) })
+        let sid = "20261013-190012-a3f1", release = Gate()
+        let writer = SessionWriter(sid: sid, startedAt: epoch, directory: paths.session(sid), test: true, kind: .call)
+        try await writer.activate(at: epoch)
+        let capture = call(FakeSystemAudio(), transcriber: SlowToFinishTranscriber(release: release, fails: true), writer: writer,
+                           recording: paths.audio.appendingPathComponent(sid + ".caf"))
+        listener.capture = capture
+        try await capture.start()
+        try await listener.holdCall(at: epoch.addingTimeInterval(60))
+        let resuming = Task { try await listener.resumeHeld(capture, at: epoch.addingTimeInterval(90)) }
+        try await Task.sleep(for: .milliseconds(20))
+        let sleeping = Task { try await listener.end(at: epoch.addingTimeInterval(91), discard: false) }
+        try await Task.sleep(for: .milliseconds(20))
+        release.open()
+        _ = await resuming.result; _ = await sleeping.result
+        try await Task.sleep(for: .milliseconds(100))
+        await listener.finishLabeling()
+        #expect(labels.withLock { $0 } == 1)
+        #expect(listener.capture == nil)
+        #expect(await writer.metadata().state == .closed)
+    }
+
+    /// Sleep claims the capture first and pauses inside capture.stop(); a Forget landing meanwhile deletes the
+    /// session and must stop the sleep path from launching speaker labeling or closing the forgotten session.
+    @Test func aForgetDuringASleepStopPreventsSpeakerLabelingAndClosesNothing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lml-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = SessionPaths(root: root, test: true)
+        let labels = Mutex(0)
+        let listener = Listener(paths: paths, options: RunOptions(test: true, noSync: true, noControl: true),
+                                configURL: root.appendingPathComponent("config.json"), settings: Settings(),
+                                labelSpeakers: { _, _, expected in labels.withLock { $0 += 1 }; return SpeakerTurns(expected: expected, turns: []) })
+        let sid = "20261013-190012-b4c2", audio = FakeSystemAudio()
+        let writer = SessionWriter(sid: sid, startedAt: epoch, directory: paths.session(sid), test: true, kind: .call)
+        try await writer.activate(at: epoch)
+        let capture = call(audio, transcriber: QuietTranscriber(), writer: writer,
+                           recording: paths.audio.appendingPathComponent(sid + ".caf"))
+        listener.capture = capture
+        try await capture.start()
+        audio.stopping = Gate()
+        let sleeping = Task { try await listener.end(at: epoch.addingTimeInterval(60), discard: false) }
+        await until { audio.stops == 1 }
+        try await listener.forgetSession(sid, reply: {})
+        audio.stopping?.open()
+        _ = await sleeping.result
+        await listener.finishLabeling()
+        #expect(labels.withLock { $0 } == 0)
+        #expect(await writer.metadata().state != .closed)
+        #expect(!FileManager.default.fileExists(atPath: paths.session(sid).path))
     }
 }
 

@@ -22,7 +22,7 @@ public struct SetupRow: Equatable, Sendable, Identifiable {
     public var done: Bool { grant == .granted }
 }
 
-/// What the setup window shows (STATES.md, Setup), from the recorder's permissions.
+/// What the setup window shows (STATES.md, Setup), from Hereby's permissions.
 public struct SetupContent: Equatable, Sendable {
     public var rows: [SetupRow]
     /// The row whose button is filled: the first one with something to press. Nil once only Done is left.
@@ -81,6 +81,14 @@ extension PanelCopy {
 
     public static let setupTitle = "Let Hereby hear your calls"
     public static let setupSubtitle = "Each Allow opens a prompt from macOS"
+
+    public static func setupSubtitle(for content: SetupContent) -> String {
+        if content.complete { return "Everything is on — ready for your next call" }
+        if content.rows.contains(where: { $0.action == .allow }) { return setupSubtitle }
+        if content.rows.contains(where: { $0.action == .openSettings }) { return "Turn on Hereby in System Settings" }
+        if content.rows.contains(where: { $0.grant == .restart }) { return "Restart Hereby to finish setup" }
+        return setupSubtitle
+    }
 
     /// The permission as System Settings and the macOS prompt name it.
     public static func setupName(_ permission: Permission) -> String {

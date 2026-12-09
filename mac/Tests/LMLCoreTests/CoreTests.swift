@@ -232,7 +232,7 @@ struct RetentionTests {
         let sid = SessionPaths.id(at: epoch, suffix: 0xa3f1)
         #expect(SessionPaths.validID(sid)); #expect(sid.hasSuffix("-a3f1"))
         #expect(!(SessionPaths.validID("../unsafe")))
-        #expect(SessionPaths(home: URL(fileURLWithPath: "/tmp/home"), test: true).sessions.path.hasSuffix("LiveMeetingListener-test/sessions"))
+        #expect(SessionPaths(home: URL(fileURLWithPath: "/tmp/home"), test: true).sessions.path.hasSuffix("Hereby-test/sessions"))
     }
 }
 
@@ -316,11 +316,29 @@ struct CallHoldTests {
         #expect(scheduled.continues(apps: [meet], calKeys: []), "a call that runs past its calendar end still continues")
         #expect(!scheduled.continues(apps: [meet], calKeys: ["sync", "next"]))
     }
-    @Test func callAppsAreTheMeetingAppsUsingAudioExceptOurOwn() {
+    @Test func callAppsAreTheMeetingAppsOnTheMicExceptOurOwn() {
         let clients = MeetingClients()
         let own = ProcessRow(bundle: meet, input: true, pid: 100, inputDevices: [10])
         let idleApp = ProcessRow(bundle: zoom, pid: 7)
         let music = ProcessRow(bundle: "com.spotify.client", output: true, pid: 8)
-        #expect(clients.callApps(snapshot(0, [browser, own, idleApp, music]), ownPID: 100) == [meet])
+        let tab = ProcessRow(bundle: "com.google.Chrome.helper", output: true, pid: 9)
+        let rows = [browser, own, idleApp, music, tab]
+        #expect(clients.callApps(snapshot(0, rows), ownPID: 100, scheduled: false) == [meet])
+        #expect(clients.callApps(snapshot(0, rows), ownPID: 100, scheduled: true) == [meet], "a tab playing sound beside the call is not on it")
+        #expect(clients.callApps(snapshot(0, [tab, music]), ownPID: 100, scheduled: true) == ["com.google.Chrome.helper"],
+                "a listen-only calendar call is on the meeting app playing it")
+        #expect(clients.callApps(snapshot(0, [tab, music]), ownPID: 100, scheduled: false).isEmpty)
+        let micOnlyApp = ProcessRow(bundle: "ai.notetaker.helper", output: true, pid: 11)
+        let withMicOnly = MeetingClients(micPrefixes: ["ai.notetaker."])
+        #expect(withMicOnly.callApps(snapshot(0, [micOnlyApp]), ownPID: 100, scheduled: true).isEmpty,
+                "a mic_apps app playing audio without holding the mic is not a call app")
+    }
+    @Test func aCallInABrowserThatOnlyPlayedSoundDuringTheHeldCallIsANewCall() {
+        let clients = MeetingClients()
+        let zoomCall = ProcessRow(bundle: zoom, input: true, output: true, pid: 7)
+        let tab = ProcessRow(bundle: meet, output: true, pid: 4)
+        let hold = CallHold(endedAt: at(0), apps: clients.callApps(snapshot(0, [zoomCall, tab]), ownPID: 100, scheduled: false), calKeys: [])
+        #expect(!hold.continues(apps: clients.callApps(snapshot(60, [browser]), ownPID: 100, scheduled: false), calKeys: []))
+        #expect(hold.continues(apps: clients.callApps(snapshot(60, [zoomCall]), ownPID: 100, scheduled: false), calKeys: []))
     }
 }

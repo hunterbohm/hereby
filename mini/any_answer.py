@@ -53,6 +53,7 @@ class Meeting:
     people: str
     notes: str
     transcript: str
+    path: Path | None = None
 
 
 def _bare(word):
@@ -107,7 +108,7 @@ def meetings(folder, today):
             continue
         roster = meta.get('people')
         names = re.findall(r'\[\[([^\]|#]+)', ' '.join(roster) if isinstance(roster, list) else str(roster or ''))
-        yield Meeting(day, note_title(path.stem), ', '.join(name.split('/')[-1] for name in names), notes, transcript)
+        yield Meeting(day, note_title(path.stem), ', '.join(name.split('/')[-1] for name in names), notes, transcript, path)
 
 
 def ranked(found, wanted, named=()):

@@ -1,0 +1,235 @@
+# Deploy the meeting bot Worker and Container on green CI pushes to main (or manually).
+# Flow: fetch secrets from Infisical -> deploy test -> smoke check (rollback test on failure) ->
+# verify no bot is in a call -> deploy production -> smoke check (rollback production on failure).
+#
+# Required repository/environment configuration:
+#   Secrets:   CLOUDFLARE_API_TOKEN, MEETING_BOT_TEST_API_TOKEN, MEETING_BOT_API_TOKEN
+#              (or INFISICAL_TOKEN / INFISICAL_CLIENT_ID + INFISICAL_CLIENT_SECRET to pull them from Infisical)
+#   Variables: CLOUDFLARE_ACCOUNT_ID, MEETBOT_URL, MEETBOT_TEST_URL
+#              (plus INFISICAL_PROJECT_ID, INFISICAL_PATH when pulling from Infisical)
+name: Deploy Bot
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Which environment(s) to deploy
+        required: true
+        default: test-and-production
+        type: choice
+        options:
+          - test-and-production
+          - test-only
+          - production-only
+      commit:
+        description: Optional 40-char commit SHA on main (defaults to HEAD; useful for manual rollback)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')) && 'deploy-bot-main' || format('no-deploy-bot-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    # Pin to local CI VMs (never rented overflow) with a job-owned runner label.
+    runs-on: ${{ fromJSON(format('["self-hosted","{1}{2}-ci-{0}-deploy-bot","local-only"]', github.run_id, 'hun', 'ter')) }}
+    timeout-minutes: 90
+    env:
+      NPM_CONFIG_IGNORE_SCRIPTS: "true"
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      MEETBOT_URL: ${{ vars.MEETBOT_URL }}
+      MEETBOT_TEST_URL: ${{ vars.MEETBOT_TEST_URL }}
+      INFISICAL_PROJECT_ID: ${{ vars.INFISICAL_PROJECT_ID }}
+      INFISICAL_PATH: ${{ vars.INFISICAL_PATH }}
+      TARGET: ${{ inputs.target || 'test-and-production' }}
+      COMMIT: ${{ inputs.commit || github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Validate target commit
+        run: |
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "refusing non-SHA commit: $COMMIT" >&2
+            exit 2
+          fi
+          echo "target=$TARGET commit=$COMMIT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify commit is on main and check it out
+        run: |
+          git merge-base --is-ancestor "$COMMIT" HEAD || {
+            echo "refusing $COMMIT: not an ancestor of main" >&2
+            exit 2
+          }
+          git checkout --detach "$COMMIT"
+          git log -1 --format='deploying %h %s'
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 22
+
+      # Install packages with install scripts disabled BEFORE deploy secrets enter the environment.
+      - name: Install bot packages (wrangler)
+        working-directory: bot
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Load deploy secrets
+        env:
+          INFISICAL_TOKEN: ${{ secrets.INFISICAL_TOKEN }}
+          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          DIRECT_CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DIRECT_MEETING_BOT_TEST_API_TOKEN: ${{ secrets.MEETING_BOT_TEST_API_TOKEN }}
+          DIRECT_MEETING_BOT_API_TOKEN: ${{ secrets.MEETING_BOT_API_TOKEN }}
+        run: |
+          if [ -n "$INFISICAL_TOKEN" ] || { [ -n "$INFISICAL_CLIENT_ID" ] && [ -n "$INFISICAL_CLIENT_SECRET" ]; }; then
+            node bot/scripts/infisical-secrets.mjs --github-env \
+              --require CLOUDFLARE_API_TOKEN,MEETING_BOT_TEST_API_TOKEN,MEETING_BOT_API_TOKEN
+            exit 0
+          fi
+          for name in DIRECT_CLOUDFLARE_API_TOKEN DIRECT_MEETING_BOT_TEST_API_TOKEN DIRECT_MEETING_BOT_API_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "missing required secret: ${name#DIRECT_} (set GitHub Secrets or INFISICAL_TOKEN)" >&2
+              exit 1
+            fi
+          done
+          eof="DEPLOY_EOF_$(openssl rand -hex 12)"
+          {
+            printf 'CLOUDFLARE_API_TOKEN<<%s\n%s\n%s\n' "$eof" "$DIRECT_CLOUDFLARE_API_TOKEN" "$eof"
+            printf 'MEETING_BOT_TEST_API_TOKEN<<%s\n%s\n%s\n' "$eof" "$DIRECT_MEETING_BOT_TEST_API_TOKEN" "$eof"
+            printf 'MEETING_BOT_API_TOKEN<<%s\n%s\n%s\n' "$eof" "$DIRECT_MEETING_BOT_API_TOKEN" "$eof"
+          } >> "$GITHUB_ENV"
+          echo "loaded 3 deploy secrets from GitHub Secrets"
+
+      - name: Check whether bot/ changed since live production
+        id: plan
+        run: |
+          live_out=$(node bot/scripts/cf-container.mjs identify hermes-meet-bot hermes-meet-bot-meetbot || true)
+          live_commit=$(printf '%s\n' "$live_out" | sed -n 's/^commit=//p' | head -1)
+          live_build=$(printf '%s\n' "$live_out" | sed -n 's/^build=//p' | head -1)
+          test_out=$(node bot/scripts/cf-container.mjs identify hermes-meet-bot-test hermes-meet-bot-test-meetbot || true)
+          test_commit=$(printf '%s\n' "$test_out" | sed -n 's/^commit=//p' | head -1)
+          test_build=$(printf '%s\n' "$test_out" | sed -n 's/^build=//p' | head -1)
+          {
+            echo "live_commit=$live_commit"
+            echo "live_build=$live_build"
+            echo "test_commit=$test_commit"
+            echo "test_build=$test_build"
+          } >> "$GITHUB_OUTPUT"
+          echo "live: commit=${live_commit:-unknown} build=${live_build:-unknown}"
+          echo "test: commit=${test_commit:-unknown} build=${test_build:-unknown}"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$live_commit" ] && git cat-file -e "${live_commit}^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "$live_commit".."$COMMIT" -- bot/ ':!bot/**/*.md' ':!bot/.gitignore')
+          else
+            changed=$(git diff-tree --no-commit-id --name-only -r "$COMMIT" -- bot/ ':!bot/**/*.md' ':!bot/.gitignore')
+          fi
+
+          if [ -z "$changed" ]; then
+            echo "No shipped bot/ files changed; skipping deploy."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Changed bot/ files:"
+            printf '%s\n' "$changed"
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy and smoke-test test environment (with automatic rollback)
+        if: steps.plan.outputs.should_deploy == 'true' && env.TARGET != 'production-only'
+        run: |
+          set +e
+          bot/scripts/deploy.sh test "$COMMIT"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            MEETBOT_URL="$MEETBOT_TEST_URL" \
+            MEETBOT_API_TOKEN="$MEETING_BOT_TEST_API_TOKEN" \
+            PREVIOUS_BUILD="${{ steps.plan.outputs.test_build }}" \
+              node bot/scripts/smoke-check.mjs --env test --wait-seconds 600
+            rc=$?
+          fi
+          set -e
+
+          if [ "$rc" -ne 0 ]; then
+            before="${{ steps.plan.outputs.test_commit }}"
+            echo "::error::Test deploy or smoke check failed (exit $rc)."
+            if [ -n "$before" ] && [ "$before" != "$COMMIT" ] && git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              echo "Rolling test environment back to $before..."
+              rb=$(mktemp -d)
+              git worktree add --detach "$rb" "$before"
+              trap 'git worktree remove --force "$rb" 2>/dev/null || rm -rf "$rb"' EXIT
+              "$GITHUB_WORKSPACE/bot/scripts/deploy.sh" test "$before" --source-dir "$rb"
+              MEETBOT_URL="$MEETBOT_TEST_URL" \
+              MEETBOT_API_TOKEN="$MEETING_BOT_TEST_API_TOKEN" \
+                node bot/scripts/smoke-check.mjs --env test --wait-seconds 600
+            fi
+            exit "$rc"
+          fi
+
+      - name: Wait for active calls to finish before production deploy
+        if: steps.plan.outputs.should_deploy == 'true' && env.TARGET != 'test-only'
+        run: |
+          for i in $(seq 1 15); do
+            set +e
+            node bot/scripts/cf-container.mjs active hermes-meet-bot-meetbot
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            elif [ "$rc" -eq 75 ]; then
+              echo "Attempt $i/15: a bot is in a call; waiting 60s..."
+              [ "$i" -lt 15 ] && sleep 60
+            else
+              exit "$rc"
+            fi
+          done
+          echo "::warning::Production deploy deferred: a bot remained in a call for 15 minutes. Re-run once the call ends."
+          exit 75
+
+      - name: Deploy and smoke-test production (with automatic rollback)
+        if: steps.plan.outputs.should_deploy == 'true' && env.TARGET != 'test-only'
+        run: |
+          set +e
+          bot/scripts/deploy.sh production "$COMMIT"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            MEETBOT_URL="$MEETBOT_URL" \
+            MEETBOT_API_TOKEN="$MEETING_BOT_API_TOKEN" \
+            PREVIOUS_BUILD="${{ steps.plan.outputs.live_build }}" \
+              node bot/scripts/smoke-check.mjs --env production --wait-seconds 600
+            rc=$?
+          fi
+          set -e
+
+          if [ "$rc" -ne 0 ]; then
+            before="${{ steps.plan.outputs.live_commit }}"
+            echo "::error::Production deploy or smoke check failed (exit $rc)."
+            if [ -n "$before" ] && [ "$before" != "$COMMIT" ] && git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              echo "Rolling production back to $before..."
+              rb=$(mktemp -d)
+              git worktree add --detach "$rb" "$before"
+              trap 'git worktree remove --force "$rb" 2>/dev/null || rm -rf "$rb"' EXIT
+              "$GITHUB_WORKSPACE/bot/scripts/deploy.sh" production "$before" --source-dir "$rb" --skip-active-check
+              MEETBOT_URL="$MEETBOT_URL" \
+              MEETBOT_API_TOKEN="$MEETING_BOT_API_TOKEN" \
+                node bot/scripts/smoke-check.mjs --env production --wait-seconds 600
+            fi
+            exit "$rc"
+          fi

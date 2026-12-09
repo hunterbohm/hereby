@@ -1,0 +1,87 @@
+name: Bug report
+description: Hereby did something wrong, crashed, or missed part of a meeting.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues here are public. **Do not paste transcript text, recordings, screenshots of a call, or anyone's name, email or company.** Replace them with placeholders like `Person A`.
+        A security problem goes to SECURITY.md, not here.
+  - type: input
+    id: hereby-version
+    attributes:
+      label: Hereby version
+      description: "Run `plutil -extract CFBundleShortVersionString raw ~/Applications/Hereby.app/Contents/Info.plist`, or open the app's Get Info in Finder."
+      placeholder: v2.16.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you installed it
+      options:
+        - Downloaded release
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      description: Apple menu > About This Mac, or run `sw_vers -productVersion`.
+      placeholder: "26.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - Recording or transcription
+        - Speaker labels
+        - Menu bar panel or call overlay
+        - Ask, Read screen, or the live buttons
+        - Sync to a second machine (ssh_host)
+        - Updates
+        - iPhone call importer (import/)
+        - Done command or handoff/
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start a Zoom call with one other person.
+        2. Press Pause in the panel.
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of hereby doctor
+      description: "Run `~/Applications/Hereby.app/Contents/MacOS/hereby doctor`. Replace your user name in folder paths with `USER`."
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        The last lines of `~/Library/Logs/Hereby/stderr.log` (and `mic.log` for a microphone problem, or `~/Library/Application Support/Hereby/update/update.log` for an update).
+        **Read them before you paste.** Delete any transcript text, names, emails, meeting titles, calendar links and ssh host names. Keep only the lines about the problem.
+      render: text
+  - type: checkboxes
+    id: scrubbed
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed transcript text, names, emails, meeting titles and links from everything above.
+          required: true

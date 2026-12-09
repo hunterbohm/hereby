@@ -146,16 +146,30 @@ export function tileScript({ fonts = [] } = {}) {
       if ((out.length <= lines && out.every((l) => width(l, f) <= max)) || size <= 30) return [size, out];
     }
   };
-  // The end of what was heard, as much as fits in two lines, cut at the front.
+  // The end of what was heard, as much as fits in two lines, cut at the front (a single long word too).
   const tail = (text, px, max) => {
     const f = font(px, 400);
+    const fitWord = (word, suffix = '') => {
+      if (width(`“${word}${suffix}`, f) <= max) return word;
+      let cut = word;
+      while (cut.length > 1 && width(`“…${cut}${suffix}`, f) > max) cut = cut.slice(1);
+      return `…${cut}`;
+    };
     const words = text.replace(/^…/, '').split(' ');
     const out = [''];
     for (let i = words.length - 1; i >= 0; i -= 1) {
+      const suffix = out.length === 1 ? '”' : '';
       const joined = out[0] ? `${words[i]} ${out[0]}` : words[i];
-      if (width(`“${joined}”`, f) <= max) out[0] = joined;
-      else if (out.length < 2) out.unshift(words[i]);
-      else { out[0] = `…${out[0]}`; break; }
+      if (width(`“${joined}${suffix}`, f) <= max) out[0] = joined;
+      else if (!out[0]) { out[0] = fitWord(words[i], suffix); break; }
+      else if (out.length < 2) {
+        const fitted = fitWord(words[i]);
+        out.unshift(fitted);
+        if (fitted.startsWith('…')) break;
+      } else {
+        out[0] = width(`“…${out[0]}${suffix}`, f) <= max ? `…${out[0]}` : fitWord(out[0], suffix);
+        break;
+      }
     }
     out[0] = `“${out[0]}`;
     out[out.length - 1] = `${out.at(-1)}”`;
@@ -237,10 +251,14 @@ export function tileScript({ fonts = [] } = {}) {
       top += h + after;
     }
   };
+  const touch = () => {
+    g.fillStyle = color.field;
+    g.fillRect(0, 0, 1, 1);
+  };
   draw();
-  // The picture is redrawn as it is (8 a second, the camera's rate), so Meet always has a frame to send to someone who
-  // joins later.
-  setInterval(draw, 125);
+  // Touching one background pixel twice a second keeps captureStream(8) emitting frames for late joiners
+  // without re-measuring fonts and repainting all 960x960 pixels on the bot's single CPU.
+  setInterval(touch, 500);
   window.hermesTile = (next) => { view = next; draw(); };
 
   const devices = navigator.mediaDevices;

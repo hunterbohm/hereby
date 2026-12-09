@@ -121,7 +121,7 @@ struct AskTests {
     }
 
     @Test func withLocalHelpersAskAndTheLiveButtonsRunPythonOnThisMacAgainstItsOwnRoot() async throws {
-        let scripts = URL(fileURLWithPath: "/Applications/LiveMeetingListener.app/Contents/Resources/mini"), root = URL(fileURLWithPath: "/tmp/lml-ask")
+        let scripts = URL(fileURLWithPath: "/Applications/Hereby.app/Contents/Resources/mini"), root = URL(fileURLWithPath: "/tmp/lml-ask")
         let runner = StubRunner([0, 0, 0], stdout: Data(#"{"d": "ok"}\#n{"done": true}\#n"#.utf8))
         let actions = ControlActions(paths: SessionPaths(root: root), helpers: .local(scripts: scripts, root: root), runner: runner)
         _ = try await actions.ask("When is the deadline?")
@@ -151,12 +151,12 @@ struct AskTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         }
         let paths = SessionPaths(root: base.appendingPathComponent("root"), test: true)
-        let built = checkout.appendingPathComponent("mac/.build/debug/lml"), bundled = app.appendingPathComponent("MacOS/lml")
+        let built = checkout.appendingPathComponent("mac/.build/debug/hereby"), bundled = app.appendingPathComponent("MacOS/hereby")
         let mini = try Settings(toml: "ssh_host = \"studio\"\n"), agent = try Settings(toml: "agent_command = \"claude -p --no-session-persistence\"\n")
         #expect(MeetingHelpers.resolve(mini, paths: paths, executable: bundled) == .remote(Mini(host: "studio")))
         #expect(MeetingHelpers.resolve(agent, paths: paths, executable: built) == .local(scripts: checkout.appendingPathComponent("mini").resolvingSymlinksInPath(), root: paths.root))
         #expect(MeetingHelpers.resolve(agent, paths: paths, executable: bundled) == .local(scripts: app.appendingPathComponent("Resources/mini").resolvingSymlinksInPath(), root: paths.root))
-        #expect(MeetingHelpers.resolve(agent, paths: paths, executable: base.appendingPathComponent("elsewhere/lml")) == nil)
+        #expect(MeetingHelpers.resolve(agent, paths: paths, executable: base.appendingPathComponent("elsewhere/hereby")) == nil)
         // Without agent_command, local Ask would leave Hermes chats that Forget cannot reach on this Mac.
         #expect(MeetingHelpers.resolve(Settings(), paths: paths, executable: bundled) == nil)
     }

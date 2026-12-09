@@ -1,7 +1,7 @@
 import Foundation
 
-/// The recorder's settings from `recorder.toml`: where meetings sync and who the user is. The Mac and the mini read
-/// the same file, the mini through `mini/lml_settings.py`, and both accept the same keys. `lml-import` compiles this
+/// Hereby's settings from `settings.toml`: where meetings sync and who the user is. The Mac and the mini read
+/// the same file, the mini through `mini/lml_settings.py`, and both accept the same keys. `hereby-import` compiles this
 /// file too, so it uses Foundation only.
 public struct Settings: Sendable, Equatable {
     public static let defaultMeetingApps = ["us.zoom", "com.google.Chrome", "net.imput.helium", "company.thebrowser", "app.zen-browser",
@@ -22,7 +22,7 @@ public struct Settings: Sendable, Equatable {
     /// What runs when a meeting has ended, as a command line. Nil means the handoff script.
     public var doneCommand: String?
     /// The agent Ask and the live buttons ask on this Mac when there is no mini. Nil keeps them off here. It must keep no
-    /// history of its own: Forget deletes only the recorder's files.
+    /// history of its own: Forget deletes only Hereby's files.
     public var agentCommand: String?
     /// The overlay's global shortcuts; nil turns one off.
     public var overlayToggleKey: Shortcut? = Shortcut(keyCode: 42, modifiers: Shortcut.option)
@@ -40,11 +40,14 @@ public struct Settings: Sendable, Equatable {
 
     public var mini: Mini? { sshHost.map { Mini(host: $0, root: storageRoot) } }
 
-    /// `$XDG_CONFIG_HOME/hereby/recorder.toml`, or `~/.config/hereby/recorder.toml` without it.
+    /// `$XDG_CONFIG_HOME/hereby/settings.toml`, or `~/.config/hereby/settings.toml` without it. Until that file exists,
+    /// an install from before the rename keeps reading its `recorder.toml` there.
     public static func url(environment: [String: String] = ProcessInfo.processInfo.environment,
                            home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         let base = environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".config")
-        return base.appendingPathComponent("hereby/recorder.toml")
+        let file = base.appendingPathComponent("hereby/settings.toml"), legacy = base.appendingPathComponent("hereby/recorder.toml")
+        let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+        return !exists(file) && exists(legacy) ? legacy : file
     }
 
     /// The settings in `url`, or nil when there is no file there.
@@ -52,6 +55,33 @@ public struct Settings: Sendable, Equatable {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do { return try Settings(toml: String(contentsOf: url, encoding: .utf8)) }
         catch var error as SettingsError { error.file = url.path; throw error }
+    }
+
+    /// Sets `mic_order` in the settings file at `url` to `order`. Only that setting's text changes, comments inside its
+    /// old list included, since they describe entries it no longer holds: every other line and comment stays, and a file with none gets it appended. A file that doesn't parse is left alone and the error thrown.
+    public static func save(micOrder order: [String], to url: URL) throws {
+        let file = url.resolvingSymlinksInPath()
+        let manager = FileManager.default
+        let exists = manager.fileExists(atPath: file.path)
+        let text = exists ? try String(contentsOf: file, encoding: .utf8) : ""
+        let entries: [String: (value: TOML.Value, span: Range<Int>)]
+        do { entries = try TOML.entries(text); _ = try Settings(toml: text) }
+        catch var error as SettingsError { error.file = file.path; throw error }
+        let line = "mic_order = [" + order.map(TOML.quote).joined(separator: ", ") + "]"
+        var scalars = Array(text.unicodeScalars)
+        if let span = entries["mic_order"]?.span {
+            scalars.replaceSubrange(span, with: line.unicodeScalars)
+        } else {
+            if let last = scalars.last, last != "\n" { scalars.append("\n") }
+            scalars += line.unicodeScalars
+            scalars.append("\n")
+        }
+        var next = ""
+        next.unicodeScalars.append(contentsOf: scalars)
+        let permissions = exists ? (try manager.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber) : nil
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try next.write(to: file, atomically: true, encoding: .utf8)
+        if let permissions { try manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path) }
     }
 
     enum Kind {
@@ -146,22 +176,41 @@ enum TOML {
         var string: String? { if case .string(let text) = self { text } else { nil } }
     }
 
-    static func parse(_ text: String) throws -> [String: Value] {
+    static func parse(_ text: String) throws -> [String: Value] { try entries(text).mapValues(\.value) }
+
+    /// Each setting's value, and the unicode scalars from its key to the end of its value.
+    static func entries(_ text: String) throws -> [String: (value: Value, span: Range<Int>)] {
         var reader = Reader(Array(text.unicodeScalars))
-        var values: [String: Value] = [:]
+        var entries: [String: (value: Value, span: Range<Int>)] = [:]
         while true {
             reader.skipBlank()
-            guard !reader.atEnd else { return values }
+            guard !reader.atEnd else { return entries }
+            let start = reader.index
             let key = try reader.key()
             reader.skipSpaces()
             guard reader.take("=") else { throw reader.error("expected = after \(key)") }
             reader.skipSpaces()
             let value = try reader.value()
+            let end = reader.index
             reader.skipSpaces(); reader.skipComment()
             guard reader.atEnd || reader.take("\n") || reader.take("\r\n") else { throw reader.error("unexpected text after \(key)") }
-            guard values[key] == nil else { throw SettingsError(field: key, problem: "is set twice") }
-            values[key] = value
+            guard entries[key] == nil else { throw SettingsError(field: key, problem: "is set twice") }
+            entries[key] = (value, start..<end)
         }
+    }
+
+    /// `text` as a TOML basic string.
+    static func quote(_ text: String) -> String {
+        var out = "\""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case _ where scalar.isControl: out += String(format: "\\u%04X", scalar.value)
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out + "\""
     }
 
     struct Reader {

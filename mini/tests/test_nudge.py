@@ -436,14 +436,14 @@ def stale_before_a_call():
 
 def test_main_texts_a_recorder_alert_once_before_a_call(stale_before_a_call, monkeypatch, capsys):
     first = run_main(monkeypatch, capsys)
-    assert first.out.startswith('Recorder problem before Budget sync at ') and first.out.count('\n') == 1
-    assert 'the recorder on the MacBook last checked in 7 minutes ago.' in first.out and first.err == ''
+    assert first.out.startswith('Hereby problem before Budget sync at ') and first.out.count('\n') == 1
+    assert 'Hereby on the MacBook last checked in 7 minutes ago.' in first.out and first.err == ''
     assert run_main(monkeypatch, capsys).out == ''
 
 
 def test_main_print_only_previews_the_alert_on_stderr(stale_before_a_call, monkeypatch, capsys):
     preview = run_main(monkeypatch, capsys, '--print')
-    assert preview.out == '' and preview.err.startswith('[ALERT WOULD SEND] Recorder problem before Budget sync at ')
+    assert preview.out == '' and preview.err.startswith('[ALERT WOULD SEND] Hereby problem before Budget sync at ')
     assert not (stale_before_a_call / 'health.json').exists()
     assert run_main(monkeypatch, capsys).out == preview.err.removeprefix('[ALERT WOULD SEND] ')
 
@@ -453,10 +453,10 @@ def test_main_alert_and_tick_fail_independently(stale_before_a_call, monkeypatch
         raise RuntimeError('PRIVATE TRANSCRIPT')
     monkeypatch.setattr('live_meeting_nudge.tick', failing_tick)
     alert = run_main(monkeypatch, capsys)
-    assert alert.out.startswith('Recorder problem before ') and alert.err == 'Meeting nudge tick failed.\n'
+    assert alert.out.startswith('Hereby problem before ') and alert.err == 'Meeting nudge tick failed.\n'
     def failing_check(*args, **kwargs):
         raise OSError('PRIVATE')
     monkeypatch.setattr('live_meeting_nudge.health_check', failing_check)
     monkeypatch.setattr('live_meeting_nudge.tick', lambda deliver, **kwargs: deliver('Heads up: nudge.'))
     nudge = run_main(monkeypatch, capsys)
-    assert (nudge.out, nudge.err) == ('Heads up: nudge.\n', 'Recorder health check failed.\n')
+    assert (nudge.out, nudge.err) == ('Heads up: nudge.\n', 'Hereby health check failed.\n')

@@ -23,11 +23,11 @@ def _when(value):
 def problem(heartbeat, now):
     received = _when(heartbeat.get('received_at')) if isinstance(heartbeat, dict) else None
     if received is None:
-        return 'the recorder on the MacBook has not checked in'
+        return 'Hereby on the MacBook has not checked in'
     if now - received > STALE:
-        return f'the recorder on the MacBook last checked in {int((now - received).total_seconds() // 60)} minutes ago'
+        return f'Hereby on the MacBook last checked in {int((now - received).total_seconds() // 60)} minutes ago'
     missing = [name for key, name in ACCESS if heartbeat.get(key) is not True]
-    return f"the recorder has no {' or '.join(missing)} access" if missing else ''
+    return f"Hereby has no {' or '.join(missing)} access" if missing else ''
 
 
 def due(schedule, now):
@@ -62,7 +62,7 @@ def recording(root, now):
 
 
 def capture_issue(heartbeat, now):
-    """The alert key and text when the recorder is recording but reports no mic or system audio, else None.
+    """The alert key and text when Hereby is recording but reports no mic or system audio, else None.
     The Mac reports a mic that will not start or hears only zeros as mic_ok false."""
     if not isinstance(heartbeat, dict) or heartbeat.get('state') != 'recording' or not heartbeat.get('sid'):
         return None
@@ -73,8 +73,8 @@ def capture_issue(heartbeat, now):
     if not missing:
         return None
     return ('capture:' + str(heartbeat['sid']),
-            f"The recorder is recording but is getting no {' or '.join(missing)} audio. "
-            "Check the input device in Sound settings, or press Stop and then Start in the recorder's menu bar.")
+            f"Hereby is recording but is getting no {' or '.join(missing)} audio. "
+            "Check the input device in Sound settings, or press Stop and then Start in Hereby's menu bar.")
 
 
 def alerted(root, now):
@@ -86,20 +86,20 @@ def alerted(root, now):
 
 
 def alerts(soon, issue, sent, now):
-    return [(key, f"Recorder problem before {event.get('title') or 'your meeting'} at "
+    return [(key, f"Hereby problem before {event.get('title') or 'your meeting'} at "
                   f"{start.astimezone(now.tzinfo).strftime('%I:%M %p').lstrip('0')}: {issue}.")
             for start, key, event in soon if key not in sent]
 
 
 def live_alerts(calls, issue, sent, now):
-    return [(key, f"The recorder is not recording {event.get('title') or 'your call'} "
+    return [(key, f"Hereby is not recording {event.get('title') or 'your call'} "
                   f"(started {start.astimezone(now.tzinfo).strftime('%I:%M %p').lstrip('0')}): {issue}. "
-                  "If you are on the call, press Start in the recorder's menu bar.")
+                  "If you are on the call, press Start in Hereby's menu bar.")
             for start, key, event in calls if key not in sent]
 
 
 def check(root, now, *, dry_run=False):
-    """The text to send, else ''. Once per meeting each: a call starts within 10 minutes and the recorder is not
+    """The text to send, else ''. Once per meeting each: a call starts within 10 minutes and Hereby is not
     ready, a call has been underway 3 minutes with no live recording, or a recording gets no mic or system audio."""
     root = Path(root)
     schedule = read_json(root / 'schedule.json', {})
@@ -133,7 +133,7 @@ def main():
     try:
         text = check(root_path(), now_local(), dry_run=args.print_only)
     except Exception:
-        print('Recorder health check failed.', file=sys.stderr)
+        print('Hereby health check failed.', file=sys.stderr)
         return 0
     if text:
         print(text, flush=True)
