@@ -130,30 +130,59 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
 }
 
 @MainActor protocol SystemAudioSource: AnyObject {
+    /// Called when capture must stop and start again to keep hearing the call: the route it was built for changed,
+    /// or its IO stopped on its own.
+    var onRebuild: ((SystemAudioRebuild) -> Void)? { get set }
     func start() async throws
     func stop() async
 }
 
+/// Hears the call's other side through one global process tap, a private aggregate device and an IOProc, all built
+/// for the output route at start. A real change to that route, or IO that CoreAudio stopped, goes to `onRebuild`, and
+/// a stop and start builds all three again for the new route.
 @MainActor final class TapSource: SystemAudioSource {
+    /// Adds a property listener on the main queue and returns what removes it, or nil when CoreAudio refused it.
+    typealias Listen = @MainActor (AudioObjectID, AudioObjectPropertyAddress, @escaping AudioObjectPropertyListenerBlock) -> (@MainActor () -> Void)?
     private var tap = AudioObjectID(kAudioObjectUnknown)
     private var aggregate = AudioObjectID(kAudioObjectUnknown)
     private var io: AudioDeviceIOProcID?
+    private var listeners: [@MainActor () -> Void] = []
+    /// The route the running tap was built for, and the last route a change was reported for.
+    private var route: SystemAudioRoute?
+    private var reported: SystemAudioRoute?
+    private var checking = false
     private let sink: @Sendable (AudioChunk) -> Void
     private let clock: CaptureClock
-    init(clock: CaptureClock, sink: @escaping @Sendable (AudioChunk) -> Void) { self.clock = clock; self.sink = sink }
-    func start() async throws {
+    /// How the route is read again and watched: CoreAudio, or fakes in tests.
+    private let readRoute: @MainActor (AudioObjectID) -> SystemAudioRoute
+    private let listen: Listen
+    var onRebuild: ((SystemAudioRebuild) -> Void)?
+    init(clock: CaptureClock, sink: @escaping @Sendable (AudioChunk) -> Void,
+         readRoute: @escaping @MainActor (AudioObjectID) -> SystemAudioRoute = { TapSource.route(tap: TapSource.tapFormat($0)) },
+         listen: @escaping Listen = TapSource.listen) {
+        self.clock = clock; self.sink = sink; self.readRoute = readRoute; self.listen = listen
+    }
+    func start() async throws { try open() }
+    func stop() async { close() }
+    /// Builds the tap, aggregate and IOProc, closing any already open, without a suspension point: nothing else on
+    /// the main actor sees a half-built tap.
+    private func open() throws {
+        close()
         var own = AudioObjectID(kAudioObjectUnknown); var pid = getpid()
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &own)
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: own == kAudioObjectUnknown ? [] : [own])
         description.uuid = UUID(); description.isPrivate = true; description.muteBehavior = .unmuted
+        // The output the tap is built for, read before the tap exists: one that switches while it is built differs.
+        var built = Self.route(tap: AudioStreamBasicDescription())
         do {
             try checkAudio(AudioHardwareCreateProcessTap(description, &tap))
-            guard let format = MicDevices.property(tap, kAudioTapPropertyFormat, initial: AudioStreamBasicDescription()), format.mFormatID == kAudioFormatLinearPCM,
+            guard let format = Self.tapFormat(tap), format.mFormatID == kAudioFormatLinearPCM,
                   format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32 else {
                 throw NSError(domain: "hereby.tap.format", code: 1)
             }
+            built.tap = SystemAudioRoute.Format(format)
             let config: [String: Any] = [kAudioAggregateDeviceNameKey: "Hereby", kAudioAggregateDeviceUIDKey: "hereby-\(UUID().uuidString)",
                 kAudioAggregateDeviceIsPrivateKey: true, kAudioAggregateDeviceTapAutoStartKey: true,
                 kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]]]
@@ -179,13 +208,80 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
                 sink(AudioChunk(samples: mono, sampleRate: sampleRate, at: start, runID: runID))
             })
             try checkAudio(AudioDeviceStart(aggregate, io))
-        } catch { await stop(); throw error }
+            track(built: built)
+        } catch { close(); throw error }
     }
-    func stop() async {
+    private func close() {
+        for remove in listeners { remove() }
+        listeners = []; route = nil; reported = nil
         if let io { AudioDeviceStop(aggregate, io); AudioDeviceDestroyIOProcID(aggregate, io) }
         io = nil
         if aggregate != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggregate); aggregate = AudioObjectID(kAudioObjectUnknown) }
         if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap); tap = AudioObjectID(kAudioObjectUnknown) }
+    }
+    /// Watches what the running tap was built for. A switch before the listeners were in sends them nothing, so the
+    /// route is checked once now, as if one had.
+    func track(built: SystemAudioRoute) {
+        route = built
+        watch(MicDevices.system, kAudioHardwarePropertyDefaultOutputDevice)
+        watch(built.output, kAudioDevicePropertyNominalSampleRate)
+        watch(built.output, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput)
+        watch(tap, kAudioTapPropertyFormat)
+        watch(aggregate, kAudioDevicePropertyIOStoppedAbnormally, stopped: true)
+        changed(stopped: false)
+    }
+    private func watch(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, stopped: Bool = false) {
+        let address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in Task { @MainActor in self?.changed(stopped: stopped) } }
+        if let remove = listen(object, address, block) { listeners.append(remove) }
+    }
+    private static func listen(_ object: AudioObjectID, _ address: AudioObjectPropertyAddress, _ block: @escaping AudioObjectPropertyListenerBlock) -> (@MainActor () -> Void)? {
+        var added = address
+        guard AudioObjectAddPropertyListenerBlock(object, &added, DispatchQueue.main, block) == noErr else { return nil }
+        return { var address = address; AudioObjectRemovePropertyListenerBlock(object, &address, DispatchQueue.main, block) }
+    }
+    /// A notification alone is not a change: a burst settles for half a second, then the route is read again and
+    /// compared with the one the tap was built for. IO that stopped needs no comparison.
+    private func changed(stopped: Bool) {
+        guard route != nil else { return }
+        if stopped {
+            FileHandle.standardError.write(Data("system_audio_io_stopped\n".utf8))
+            onRebuild?(.ioStopped); return
+        }
+        guard !checking else { return }
+        checking = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            self?.checkRoute()
+        }
+    }
+    private func checkRoute() {
+        checking = false
+        guard let route else { return }
+        let current = readRoute(tap)
+        guard current != reported, let reason = current.change(from: route) else { return }
+        reported = current
+        FileHandle.standardError.write(Data("system_audio_route_changed reason=\(reason.rawValue) from=\(route) to=\(current)\n".utf8))
+        onRebuild?(reason)
+    }
+    private static func tapFormat(_ tap: AudioObjectID) -> AudioStreamBasicDescription? {
+        MicDevices.property(tap, kAudioTapPropertyFormat, initial: AudioStreamBasicDescription())
+    }
+    /// The default output device as it plays now, with the tap's `format`.
+    private static func route(tap format: AudioStreamBasicDescription?) -> SystemAudioRoute {
+        let output = MicDevices.property(MicDevices.system, kAudioHardwarePropertyDefaultOutputDevice, initial: AudioDeviceID(0)) ?? 0
+        return SystemAudioRoute(output: output, outputRate: MicDevices.property(output, kAudioDevicePropertyNominalSampleRate, initial: Float64(0)) ?? 0,
+                                outputStreams: outputStreams(output), tap: format ?? AudioStreamBasicDescription())
+    }
+    /// The channels in each of `device`'s output streams, in order.
+    private static func outputStreams(_ device: AudioDeviceID) -> [UInt32] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, raw) == noErr else { return [] }
+        return UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self)).map(\.mNumberChannels)
     }
 }
 
@@ -286,29 +382,69 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
     func dispose() { stop() }
 }
 
-@MainActor final class SCKSource: NSObject, SystemAudioSource, SCStreamOutput {
-    private var stream: SCStream?
+/// The part of a ScreenCaptureKit stream `SCKSource` starts and stops: an `SCStream`, or a fake in tests.
+protocol CaptureStream: AnyObject, Sendable {
+    func startCapture() async throws
+    func stopCapture() async throws
+}
+extension SCStream: CaptureStream {}
+
+/// Hears the call's other side through ScreenCaptureKit, which follows output device changes itself. A stream it
+/// stops on its own goes to `onRebuild`.
+@MainActor final class SCKSource: NSObject, SystemAudioSource, SCStreamOutput, SCStreamDelegate {
+    private var stream: (any CaptureStream)?
+    /// Moves on with every start and stop. A start that finds it moved on after an await was overtaken by a newer start
+    /// or stop, which owns the source now.
+    private var generation = 0
+    var onRebuild: ((SystemAudioRebuild) -> Void)?
     nonisolated private let clock: CaptureClock
     nonisolated private let sink: @Sendable (AudioChunk) -> Void
     nonisolated private let runState = Mutex(UUID())
-    init(clock: CaptureClock, sink: @escaping @Sendable (AudioChunk) -> Void) { self.clock = clock; self.sink = sink }
+    private let makeStream: @MainActor (SCKSource) async throws -> any CaptureStream
+    init(clock: CaptureClock, sink: @escaping @Sendable (AudioChunk) -> Void,
+         makeStream: @escaping @MainActor (SCKSource) async throws -> any CaptureStream = SCKSource.screenStream) {
+        self.clock = clock; self.sink = sink; self.makeStream = makeStream
+    }
+    /// Starts a new stream, stopping any still running first, as the tap does.
     func start() async throws {
+        generation += 1; let mine = generation
+        if let old = stream { stream = nil; try? await old.stopCapture() }
+        guard generation == mine else { return }
         runState.withLock { $0 = UUID() }
+        let made = try await makeStream(self)
+        guard generation == mine else { return }
+        stream = made
+        do { try await made.startCapture() } catch {
+            guard generation == mine else { return }   // what overtook it stopped this stream
+            await stop(); throw error
+        }
+    }
+    /// Lets go of the stream before waiting on ScreenCaptureKit, so a stop still waiting when a hold and resume start
+    /// a new stream never clears that one.
+    func stop() async {
+        generation += 1
+        guard let stream else { return }
+        self.stream = nil
+        try? await stream.stopCapture()
+    }
+    /// A stream of the main display's audio, its samples sent to `source`.
+    private static func screenStream(for source: SCKSource) async throws -> any CaptureStream {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else { throw NSError(domain: "hereby.sck.display", code: 1) }
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
         let config = SCStreamConfiguration()
         config.width = 2; config.height = 2; config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
         config.capturesAudio = true; config.excludesCurrentProcessAudio = true; config.sampleRate = 48000; config.channelCount = 2
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-        self.stream = stream
-        do {
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .utility))
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
-            try await stream.startCapture()
-        } catch { await stop(); throw error }
+        let stream = SCStream(filter: filter, configuration: config, delegate: source)
+        try stream.addStreamOutput(source, type: .screen, sampleHandlerQueue: .global(qos: .utility))
+        try stream.addStreamOutput(source, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
+        return stream
     }
-    func stop() async { try? await stream?.stopCapture(); stream = nil }
+    nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        FileHandle.standardError.write(Data("system_audio_io_stopped error=\(error)\n".utf8))
+        let stopped = ObjectIdentifier(stream)
+        Task { @MainActor in if let current = self.stream, ObjectIdentifier(current) == stopped { self.onRebuild?(.ioStopped) } }
+    }
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, buffer.isValid, let description = CMSampleBufferGetFormatDescription(buffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,

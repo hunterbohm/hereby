@@ -40,6 +40,10 @@ struct RunOptions {
     private var active: Bool { !suspended && !stopped }
     private var silence = SilenceGuard()
     private var micSilence = SilenceGuard()
+    private var systemAudioWatch = SystemAudioWatchdog()
+    private var rebuildLimit = RebuildLimiter()
+    /// A rebuild system audio or its watchdog asked for, waiting for `rebuildLimit`.
+    private var pendingRebuild: SystemAudioRebuild?
     private var meter: PeakMeter?
     private var vocabulary: [String] = []
     private let recording: ThemRecording?
@@ -63,7 +67,8 @@ struct RunOptions {
     static let micDownAfter: TimeInterval = 30
     var systemAudioSilent: Bool { silence.warning }
     var micSilent: Bool { micSilence.warning }
-    init(writer: SessionWriter, startedAt: Date, options: RunOptions, monitor: any AudioStateReader, clients: MeetingClients, backend: Config.Backend, audio: URL?, microphone: (any MicrophoneSource)? = nil, transcriber: (any Transcriber)? = nil,
+    init(writer: SessionWriter, startedAt: Date, options: RunOptions, monitor: any AudioStateReader, clients: MeetingClients, backend: Config.Backend, audio: URL?,
+         microphone: ((@escaping @Sendable (AudioChunk) -> Void) -> any MicrophoneSource)? = nil, transcriber: (any Transcriber)? = nil,
          systemAudio: ((@escaping @Sendable (AudioChunk) -> Void) -> any SystemAudioSource)? = nil) {
         self.writer = writer; kind = writer.kind; self.startedAt = startedAt; self.options = options; self.monitor = monitor; self.clients = clients
         let recording = writer.kind == .call ? audio.map(ThemRecording.init) : nil
@@ -88,6 +93,7 @@ struct RunOptions {
             let themSink: @Sendable (AudioChunk) -> Void = { chunk in meter.add(chunk.samples); energyContinuation.yield((.them, .chunk(chunk))) }
             if options.themFile == nil {
                 source = systemAudio?(themSink) ?? (backend == .tap ? TapSource(clock: clock, sink: themSink) : SCKSource(clock: clock, sink: themSink))
+                source?.onRebuild = { [weak self] reason in self?.requestRebuild(reason) }
             }
             if let path = options.themFile {
                 let clock = clock
@@ -99,9 +105,10 @@ struct RunOptions {
         }
         let micMeter = micMeter
         if options.meFile == nil {
-            if let microphone { mic = microphone }
+            let voiceSink: @Sendable (AudioChunk) -> Void = { chunk in micMeter.add(chunk.samples); energyContinuation.yield((voice, .chunk(chunk))) }
+            if let microphone { mic = microphone(voiceSink) }
             else {
-                let source = MicSource(clock: clock) { chunk in micMeter.add(chunk.samples); energyContinuation.yield((voice, .chunk(chunk))) }
+                let source = MicSource(clock: clock, sink: voiceSink)
                 source.onRunEnd = { energyContinuation.yield((voice, .endRun)) }
                 source.onConfigurationChange = { [weak self] in Task { await self?.refreshMic(restart: true) } }
                 mic = source
@@ -190,11 +197,14 @@ struct RunOptions {
         checkMicFlow(state)
         let snapshot = state.snapshot
         let (peak, count) = meter?.take() ?? (0, 0)
+        let (micPeak, micCount) = micMeter.take()
         let external = snapshot.procs.filter { $0.pid != getpid() }
         let output = external.contains { clients.allowed($0.bundle) && $0.output }
-        silence.update(peak: peak, sampleCount: count, outputRunning: output, at: snapshot.ts)
-        let (micPeak, micCount) = micMeter.take()
+        let wasSilent = silence.warning
+        silence.update(peak: peak, sampleCount: count, outputRunning: output, speaking: micPeak >= SystemAudioWatchdog.voice, at: snapshot.ts)
+        if silence.warning != wasSilent { FileHandle.standardError.write(Data("system_audio_silent \(silence.warning ? "on" : "off")\n".utf8)) }
         micSilence.update(peak: micPeak, sampleCount: micCount, outputRunning: mic?.isOpen == true || options.meFile != nil, at: snapshot.ts)
+        await recoverSystemAudio(peak: peak, micPeak: micPeak, outputRunning: output, at: snapshot.ts)
         let terms = schedule?.vocabulary(at: snapshot.ts) ?? []
         if terms != vocabulary {
             vocabulary = terms
@@ -205,6 +215,29 @@ struct RunOptions {
         await writer.setContext(apps: clients.callApps(snapshot, ownPID: getpid(), scheduled: !calKeys.isEmpty),
             calKeys: calKeys, micOpen: mic?.isOpen == true || options.meFile != nil, silent: silence.warning)
         try await writer.publish(at: snapshot.ts)
+    }
+    private func requestRebuild(_ reason: SystemAudioRebuild) {
+        guard active else { return }
+        // What changed says more in the log than the silence it caused.
+        if pendingRebuild == nil || pendingRebuild == .stalled { pendingRebuild = reason }
+    }
+    /// Rebuilds system audio that asked for it, or that went silent under a live call, as often as `rebuildLimit`
+    /// allows. A rebuild that fails is retried the same way, and the call goes on hearing the user meanwhile.
+    private func recoverSystemAudio(peak: Float, micPeak: Float, outputRunning: Bool, at now: Date) async {
+        guard let source else { return }
+        if systemAudioWatch.update(peak: peak, micPeak: micPeak, outputRunning: outputRunning, at: now) { requestRebuild(.stalled) }
+        guard active, let reason = pendingRebuild, rebuildLimit.allows(at: now) else { return }
+        pendingRebuild = nil; rebuildLimit.record(at: now)
+        FileHandle.standardError.write(Data("system_audio_rebuild reason=\(reason.rawValue) recent=\(rebuildLimit.recent.count)\n".utf8))
+        await source.stop()
+        guard active else { return }
+        do { try await source.start() } catch {
+            requestRebuild(reason)
+            FileHandle.standardError.write(Data("system_audio_rebuild_failed reason=\(reason.rawValue) error=\(error)\n".utf8))
+            return
+        }
+        // A hold or stop that landed while it started stopped nothing: stop what this started.
+        if !active { await source.stop() }
     }
     /// True while the call is held: the mic and system audio are stopped, the analyzers finish what was heard, and
     /// the call's audio file stays open in case the same call comes back.
@@ -221,6 +254,7 @@ struct RunOptions {
         guard !suspended, !stopped else { return }
         suspended = true
         mic?.stop(); openMic = nil; micQuietSince = nil; micDownSince = nil; micDown = false; micSilence = SilenceGuard(); silence = SilenceGuard()
+        systemAudioWatch = SystemAudioWatchdog(); pendingRebuild = nil
         await source?.stop()
         // Finished now, an analyzer that fails on the held part does so while the call is held, and the call files
         // closed. Left open, it failed once the call came back, which filed the whole call as failed.

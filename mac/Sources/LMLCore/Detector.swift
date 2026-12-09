@@ -77,17 +77,22 @@ public struct Detector: Sendable {
     public mutating func reset() { state = .idle; lostAt = nil }
 }
 
+/// Warns after a minute with no audio while it should be arriving. A blocked tap delivers only zeros, and so does a
+/// call nobody speaks in (a waiting room). Before the first sound, zeros warn. After it, access is proven, and only
+/// silence the user speaks into warns: the call's other side stopped arriving mid-call, which a quiet room never does.
 public struct SilenceGuard: Sendable {
+    public static let after: TimeInterval = 60
     private var zeroSince: Date?
-    // A blocked tap delivers only zeros, and so does a call nobody speaks in (a waiting room). One
-    // non-zero sample proves access for the rest of the capture.
     private var heard = false
+    private var spoke = false
     public private(set) var warning = false
     public init() {}
-    public mutating func update(peak: Float, sampleCount: Int, outputRunning: Bool, at now: Date) {
+    /// `speaking`: the user spoke since the last update. Once heard, no samples at all count as silence too.
+    public mutating func update(peak: Float, sampleCount: Int, outputRunning: Bool, speaking: Bool = false, at now: Date) {
         if peak > 0 { heard = true }
-        guard !heard && outputRunning && sampleCount > 0 && peak == 0 else { zeroSince = nil; warning = false; return }
-        if zeroSince == nil { zeroSince = now }
-        warning = now.timeIntervalSince(zeroSince!) >= 60
+        guard outputRunning && peak == 0 && (heard || sampleCount > 0) else { zeroSince = nil; spoke = false; warning = false; return }
+        let since = zeroSince ?? now; zeroSince = since
+        spoke = spoke || speaking
+        warning = now.timeIntervalSince(since) >= Self.after && (!heard || spoke)
     }
 }

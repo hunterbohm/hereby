@@ -110,6 +110,9 @@ private final class BreaksAfterTheHoldTranscriber: Transcriber {
 /// System audio that sends one chunk of a new run each time it starts, as the tap and ScreenCaptureKit do.
 @MainActor private final class FakeSystemAudio: SystemAudioSource {
     var sink: (@Sendable (AudioChunk) -> Void)?
+    var onRebuild: ((SystemAudioRebuild) -> Void)?
+    /// The level of the chunk each start sends: 0 for a tap that comes back as broken as it went.
+    var level: Float = 0.1
     var runs: [UUID] = []
     /// Started and not stopped since.
     private(set) var running = false
@@ -123,7 +126,7 @@ private final class BreaksAfterTheHoldTranscriber: Transcriber {
         try await starting?.wait()
         if failsToStart { throw NSError(domain: "hereby.test.system-audio", code: 1) }
         let run = UUID(); runs.append(run); running = true
-        sink?(AudioChunk(samples: [Float](repeating: 0.1, count: 1600), sampleRate: 16_000, at: Date(), runID: run))
+        sink?(AudioChunk(samples: [Float](repeating: level, count: 1600), sampleRate: 16_000, at: Date(), runID: run))
     }
     func stop() async {
         stops += 1
@@ -139,7 +142,7 @@ private struct FakeMonitor: AudioStateReader {
                              writer: SessionWriter = SessionWriter(sid: "20261013-190012-a3f1", startedAt: .distantPast, directory: nil, test: true, kind: .call),
                              recording: URL? = nil) -> CaptureSession {
     CaptureSession(writer: writer, startedAt: .distantPast, options: RunOptions(forceMic: true), monitor: FakeMonitor(), clients: MeetingClients(),
-                   backend: .tap, audio: recording, microphone: mic, transcriber: transcriber, systemAudio: { sink in audio.sink = sink; return audio })
+                   backend: .tap, audio: recording, microphone: { _ in mic }, transcriber: transcriber, systemAudio: { sink in audio.sink = sink; return audio })
 }
 /// Waits up to a second for `condition`.
 @MainActor private func until(_ condition: () -> Bool) async {
@@ -159,7 +162,7 @@ private func state(_ seconds: TimeInterval, builtIn: AudioDeviceID) -> AudioStat
     private func session(mic: any MicrophoneSource, transcriber: any Transcriber, kind: CaptureKind = .inPerson) -> CaptureSession {
         let writer = SessionWriter(sid: "20261013-190012-a3f1", startedAt: .distantPast, directory: nil, test: true, kind: kind)
         return CaptureSession(writer: writer, startedAt: .distantPast, options: RunOptions(), monitor: ProcessMonitor(),
-                              clients: MeetingClients(), backend: .tap, audio: nil, microphone: mic, transcriber: transcriber)
+                              clients: MeetingClients(), backend: .tap, audio: nil, microphone: { _ in mic }, transcriber: transcriber)
     }
     /// Whether the capture reports a failed analyzer within a second.
     private func fails(_ capture: CaptureSession) async -> Bool {
@@ -408,6 +411,106 @@ private func state(_ seconds: TimeInterval, builtIn: AudioDeviceID) -> AudioStat
         audio.failsToStart = true
         await #expect(throws: (any Error).self) { try await capture.resume() }
         #expect(capture.suspended); #expect(!mic.isOpen); #expect(mic.attempts == 1, "the mic never opened")
+        try await capture.stop()
+    }
+}
+
+/// A call in a browser that plays the other side, with the user's mic open on device 7.
+private func onCall(_ seconds: TimeInterval) -> AudioState {
+    AudioState(snapshot: ProcessSnapshot(procs: [ProcessRow(bundle: "com.google.Chrome", input: true, output: true, pid: 4242, inputDevices: [7])],
+                                         ts: epoch.addingTimeInterval(seconds)), defaultInput: 7)
+}
+private func chunk(_ level: Float) -> AudioChunk { AudioChunk(samples: [Float](repeating: level, count: 1600), sampleRate: 16_000, at: Date()) }
+
+/// The other side of the call keeps reaching the transcript after the audio route changes or system audio goes silent.
+@MainActor struct SystemAudioRecoveryTests {
+    private final class Voice: @unchecked Sendable { var sink: (@Sendable (AudioChunk) -> Void)? }
+    private func call(_ audio: FakeSystemAudio, voice: Voice = Voice()) -> CaptureSession {
+        let writer = SessionWriter(sid: "20261013-190012-a3f1", startedAt: .distantPast, directory: nil, test: true, kind: .call)
+        return CaptureSession(writer: writer, startedAt: .distantPast, options: RunOptions(forceMic: true), monitor: FakeMonitor(), clients: MeetingClients(),
+                              backend: .tap, audio: nil, microphone: { sink in voice.sink = sink; return ReconfiguringMic(failures: 0) },
+                              transcriber: QuietTranscriber(), systemAudio: { sink in audio.sink = sink; return audio })
+    }
+    @Test func aRouteChangeRebuildsSystemAudioAndOneSoonAfterWaitsItsTurn() async throws {
+        let audio = FakeSystemAudio()
+        let capture = call(audio)
+        try await capture.start()
+        audio.onRebuild?(.sampleRate)
+        try await capture.tick(onCall(0), schedule: nil)
+        #expect(audio.runs.count == 2); #expect(audio.running)
+        audio.onRebuild?(.outputDevice)
+        try await capture.tick(onCall(1), schedule: nil)
+        try await capture.tick(onCall(2), schedule: nil)
+        #expect(audio.runs.count == 2, "three seconds apart at most")
+        try await capture.tick(onCall(3), schedule: nil)
+        #expect(audio.runs.count == 3, "held back, not dropped")
+        for second in stride(from: 4.0, through: 30, by: 1) { try await capture.tick(onCall(second), schedule: nil) }
+        #expect(audio.runs.count == 3, "nothing else changed")
+        try await capture.stop()
+    }
+    @Test func systemAudioThatGoesSilentUnderTheUsersVoiceIsRebuiltOnceAndWarnsIfThatFails() async throws {
+        let audio = FakeSystemAudio(), voice = Voice()
+        let capture = call(audio, voice: voice)
+        try await capture.start()
+        try await capture.tick(onCall(0), schedule: nil)
+        audio.level = 0
+        for second in stride(from: 1.0, through: 3, by: 1) {
+            audio.sink?(chunk(0)); voice.sink?(chunk(0.2))
+            try await capture.tick(onCall(second), schedule: nil)
+        }
+        #expect(audio.runs.count == 1)
+        audio.sink?(chunk(0)); voice.sink?(chunk(0.2))
+        try await capture.tick(onCall(4), schedule: nil)
+        #expect(audio.runs.count == 2, "three seconds of zeros while the user spoke")
+        for second in stride(from: 5.0, through: 60, by: 1) {
+            audio.sink?(chunk(0)); voice.sink?(chunk(0.2))
+            try await capture.tick(onCall(second), schedule: nil)
+            #expect(!capture.systemAudioSilent)
+        }
+        #expect(audio.runs.count == 2, "once: a rebuild that brought nothing back waits for the call to be heard")
+        audio.sink?(chunk(0)); voice.sink?(chunk(0.2))
+        try await capture.tick(onCall(61), schedule: nil)
+        #expect(capture.systemAudioSilent, "a minute of silence the user talked into")
+        audio.sink?(chunk(0.1))
+        try await capture.tick(onCall(62), schedule: nil)
+        #expect(!capture.systemAudioSilent)
+        try await capture.stop()
+    }
+    @Test func aQuietWaitingRoomIsNeitherRebuiltNorWarnedAbout() async throws {
+        let audio = FakeSystemAudio(), voice = Voice()
+        let capture = call(audio, voice: voice)
+        try await capture.start()
+        for second in stride(from: 0.0, through: 300, by: 1) {
+            audio.sink?(chunk(0)); voice.sink?(chunk(0.004))
+            try await capture.tick(onCall(second), schedule: nil)
+        }
+        #expect(audio.runs.count == 1); #expect(!capture.systemAudioSilent)
+        try await capture.stop()
+    }
+    @Test func aRebuildThatFailsKeepsTheCallAndTriesAgain() async throws {
+        let audio = FakeSystemAudio()
+        let capture = call(audio)
+        try await capture.start()
+        audio.failsToStart = true
+        audio.onRebuild?(.ioStopped)
+        try await capture.tick(onCall(0), schedule: nil)
+        #expect(audio.startAttempts == 2); #expect(!audio.running); #expect(!capture.failure)
+        audio.failsToStart = false
+        try await capture.tick(onCall(1), schedule: nil)
+        #expect(audio.startAttempts == 2)
+        try await capture.tick(onCall(3), schedule: nil)
+        #expect(audio.runs.count == 2); #expect(audio.running)
+        try await capture.stop()
+    }
+    @Test func aHeldCallIgnoresRouteChangesAndResumesOnAFreshTap() async throws {
+        let audio = FakeSystemAudio()
+        let capture = call(audio)
+        try await capture.start()
+        await capture.suspend()
+        audio.onRebuild?(.outputDevice)
+        try await capture.resume()
+        try await capture.tick(onCall(0), schedule: nil)
+        #expect(audio.runs.count == 2, "the resume built it; no second rebuild")
         try await capture.stop()
     }
 }
