@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the release binaries and assembles an unsigned app bundle at APP. Usage: assemble-app.sh APP VERSION
-# build-app.sh (source builds, local signing) and release.sh (Developer ID signing) both start from this bundle.
+# build-app.sh (source builds, local signing) and release.sh (Developer ID signing) both start from this bundle, and both
+# sign its Contents/Helpers/hereby-mic before the bundle.
 set -euo pipefail
 umask 077
 if [[ $# -ne 2 ]]; then printf 'usage: assemble-app.sh APP VERSION\n' >&2; exit 2; fi
@@ -24,4 +25,10 @@ mkdir -p "$app/Contents/Resources/mini"
 cp -p "$package_dir"/../mini/*.py "$package_dir/../mini/live-meeting-ask" "$package_dir/../mini/live-meeting-quick" "$app/Contents/Resources/mini/"
 cp "$package_dir/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"   # drawn by scripts/make-icon.swift
 cp -R "$package_dir/en.lproj" "$app/Contents/Resources/en.lproj"   # the name Finder and System Settings show
+# The mic helper rides in the app, so every update replaces the installed one. A downloaded app has no clone, so it also
+# carries what install.sh and the updater need.
+mkdir -p "$app/Contents/Helpers" "$app/Contents/Resources/scripts" "$app/Contents/Resources/LaunchAgent"
+cp "$binary_dir/hereby-mic" "$app/Contents/Helpers/hereby-mic"
+cp "$package_dir/scripts/install.sh" "$package_dir/scripts/install-app.sh" "$package_dir/scripts/migrate-names.sh" "$app/Contents/Resources/scripts/"
+cp "$package_dir"/LaunchAgent/*.plist "$app/Contents/Resources/LaunchAgent/"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"

@@ -152,4 +152,7 @@ public struct MicKeeper: Sendable {
         moved = (target.id, now)
         return .move(to: target)
     }
+
+    /// The last `.move` did not take, so the default leaving its target is not macOS taking the default back.
+    public mutating func moveFailed() { moved = nil }
 }

@@ -11,7 +11,9 @@
 # microphone and system audio permissions to the bundle id, so Hereby would run without them.
 # It installs Hereby.app. An install from before the rename (LiveMeetingListener.app, whose updater passes that path as
 # LML_APP_DESTINATION) is replaced by Hereby.app, and migrate-names.sh, beside this script or in the new app, moves its
-# files and agents to the new names while Hereby is stopped.
+# files and agents to the new names while Hereby is stopped. It then installs the app's mic helper and restarts it.
+# If the new app does not start, or any step after the old bundle moves aside fails, the previous app, agent and mic
+# helper are put back and Hereby restarted.
 set -euo pipefail
 umask 077
 force=0
@@ -100,19 +102,60 @@ refuse_if_busy
 bash "$migrate" --check
 [[ $check_only == 1 ]] && exit 0
 
-# The new bundle waits beside the old one and is renamed into place. Copying over the binary of a running recorder
+# The new bundle waits beside the old one and is renamed into place. Copying over the binary of a running Hereby
 # rewrites pages it has mapped, and the kernel kills it for an invalid signature.
 mkdir -p "$(dirname "$app_dir")"
 staging="$(mktemp -d "$(dirname "$app_dir")/.hereby-build.XXXXXX")"
+mic_label="$label.mic"
+mic="$support/Hereby/bin/hereby-mic"
 stopped=0
+# What has changed so far, so a failure undoes exactly that: the old bundles moved aside, the new one moved in, the
+# agent's program rewritten, the mic helper replaced. ok marks the install done.
+moved_old=0 moved_legacy=0 swapped=0 plist_changed=0 mic_replaced=0 started_new=0 ok=0
 restart() {
     [[ $stopped == 1 ]] || return 0
     stopped=0
     "$launchctl_bin" bootstrap "$domain" "$plist"
     "$launchctl_bin" kickstart "$domain/$label" 2>/dev/null || true
 }
-# A failure between stop and restart must not leave Hereby down.
-finish() { rm -rf "$staging"; restart || printf 'Hereby not restarted. Run: launchctl bootstrap %s "%s"\n' "$domain" "$plist" >&2; }
+restart_mic() {
+    "$launchctl_bin" print "$domain/$mic_label" >/dev/null 2>&1 || return 0
+    "$launchctl_bin" kickstart -k "$domain/$mic_label"
+}
+# Runs with errexit off (it is called as a condition), so every step checks itself.
+roll_back() {
+    [[ $moved_old == 1 || $moved_legacy == 1 || $swapped == 1 || $plist_changed == 1 || $mic_replaced == 1 ]] || return 0
+    printf 'Putting the previous Hereby back.\n' >&2
+    # A new app that loaded but never ran is unloaded, so restart can load the previous one.
+    if [[ $started_new == 1 && $stopped == 0 ]]; then
+        "$launchctl_bin" print "$domain/$label" >/dev/null 2>&1 && { "$launchctl_bin" bootout "$domain/$label" 2>/dev/null || true; }
+        stopped=1
+    fi
+    if [[ $swapped == 1 ]]; then mv "$app_dir" "$staging/failed.app" || return 1; fi
+    if [[ $moved_old == 1 ]]; then mv "$staging/old.app" "$app_dir" || return 1; fi
+    if [[ $moved_legacy == 1 ]]; then mv "$staging/legacy.app" "$legacy_app" || return 1; fi
+    # Only the program goes back: migrate-names.sh may have moved the log folders the old plist names.
+    if [[ $plist_changed == 1 ]]; then
+        cp "$plist" "$staging/restore.plist" &&
+            plutil -remove ProgramArguments.0 "$staging/restore.plist" &&
+            plutil -insert ProgramArguments.0 -string "$program" "$staging/restore.plist" &&
+            mv "$staging/restore.plist" "$plist" || return 1
+    fi
+    if [[ $mic_replaced == 1 ]]; then
+        install -m 700 "$staging/old-mic" "$mic" || return 1
+        restart_mic 2>/dev/null || true
+    fi
+}
+# A failure between stop and restart must not leave Hereby down, nor a new app that does not start in place of one that did.
+finish() {
+    local kept=0
+    if [[ $ok == 0 ]] && ! roll_back; then
+        kept=1
+        printf 'Could not put the previous Hereby back; its bundle and agent are in %s.\n' "$staging" >&2
+    fi
+    restart || printf 'Hereby not restarted. Run: launchctl bootstrap %s "%s"\n' "$domain" "$plist" >&2
+    [[ $kept == 1 ]] || rm -rf "$staging"
+}
 trap finish EXIT
 mv "$new_app" "$staging/new.app"
 [[ "$migrate" == "$new_app/"* ]] && migrate="$staging/new.app/${migrate#"$new_app/"}"
@@ -130,9 +173,10 @@ if [[ $managed == 1 ]]; then
         printf 'Hereby exited after %ss\n' "$((SECONDS - started))"
     fi
 fi
-[[ -e "$app_dir" ]] && mv "$app_dir" "$staging/old.app"
-[[ -d "$legacy_app" && ! -L "$legacy_app" ]] && mv "$legacy_app" "$staging/legacy.app"
+if [[ -e "$app_dir" ]]; then mv "$app_dir" "$staging/old.app"; moved_old=1; fi
+if [[ -d "$legacy_app" && ! -L "$legacy_app" ]]; then mv "$legacy_app" "$staging/legacy.app"; moved_legacy=1; fi
 mv "$staging/new.app" "$app_dir"
+swapped=1
 [[ "$migrate" == "$staging/new.app/"* ]] && migrate="$app_dir/${migrate#"$staging/new.app/"}"
 # The agent runs the app's executable by path, which the rename changes, so it is pointed at the new one before
 # anything can restart it.
@@ -145,14 +189,33 @@ case "$program" in
         plutil -remove ProgramArguments.0 "$staging/agent.plist"
         plutil -insert ProgramArguments.0 -string "$app_dir/Contents/MacOS/$executable" "$staging/agent.plist"
         mv "$staging/agent.plist" "$plist"
+        plist_changed=1
         ;;
 esac
-# A Hereby still running here runs from somewhere else, so its files stay where they are.
-if [[ -z "$(job_field pid)" ]]; then bash "$migrate"; else printf 'Hereby runs from elsewhere, so its files were not moved.\n'; fi
-if [[ $managed == 1 ]]; then
-    restart
-    for _ in $(seq 1 100); do [[ -n "$(job_field pid)" ]] && break; sleep 0.1; done
-    [[ -n "$(job_field pid)" ]] || { printf 'Hereby did not start.\n' >&2; exit 1; }
-    printf 'Hereby running as pid %s\n' "$(job_field pid)"
+# A Hereby still running here runs from somewhere else, so its files, and the mic helper, stay where they are.
+if [[ -z "$(job_field pid)" ]]; then
+    bash "$migrate"
+    # The mic helper runs on its own, so an update replaces it here; the copy makes a new file, leaving the running one's
+    # pages alone until the restart.
+    if [[ -x "$app_dir/Contents/Helpers/hereby-mic" ]]; then
+        mkdir -p "$support/Hereby/bin"
+        if [[ -f "$mic" ]]; then cp -p "$mic" "$staging/old-mic"; mic_replaced=1; fi
+        install -m 700 "$app_dir/Contents/Helpers/hereby-mic" "$mic"
+        restart_mic
+    fi
+else
+    printf 'Hereby runs from elsewhere, so its files and mic helper were not changed.\n'
 fi
+if [[ $managed == 1 ]]; then
+    started_new=$stopped
+    restart
+    new_pid=""
+    for _ in $(seq 1 100); do new_pid="$(job_field pid)"; [[ -n "$new_pid" ]] && break; sleep 0.1; done
+    [[ -n "$new_pid" ]] || { printf 'Hereby did not start.\n' >&2; exit 1; }
+    # Confirm the new process stays up past immediate launch crashes (dyld, bad signature, init failure).
+    [[ -n "${LML_LAUNCHCTL:-}" ]] || sleep 1
+    [[ "$(job_field pid)" == "$new_pid" ]] || { printf 'Hereby exited immediately after starting.\n' >&2; exit 1; }
+    printf 'Hereby running as pid %s\n' "$new_pid"
+fi
+ok=1
 printf '%s\n' "$app_dir"

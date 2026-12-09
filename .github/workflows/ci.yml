@@ -81,7 +81,7 @@ jobs:
       - name: iPhone importer tests
         run: nice -n 10 import/scripts/test.sh
       - name: Build script tests
-        run: nice -n 10 sh mini/run_tests.sh mini/tests/test_build_app.py
+        run: nice -n 10 sh mini/run_tests.sh mini/tests/test_build_app.py mini/tests/test_release.py mini/tests/test_migrate_names.py
 
   ci-ok:
     if: always()

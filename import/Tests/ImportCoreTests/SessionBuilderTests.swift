@@ -7,7 +7,7 @@ private let recorderMetaKeys: Set<String> = ["apps", "asr", "cal_keys", "ended_a
 
 private func words(_ items: [(Double, Double, String)]) -> [Word] { items.map { Word(start: $0.0, end: $0.1, text: $0.2) } }
 private func phone(_ id: String = "notes:A", duration: Double = 60) -> Recording {
-    Recording(id: id, source: .phone, title: "Call with Someone", startedAt: epoch, duration: duration)
+    Recording(id: id, source: .phone, title: "Call with Someone", startedAt: epoch, duration: duration, content: .notDownloaded)
 }
 private func object(_ data: Data) throws -> [String: Any] { try #require(JSONSerialization.jsonObject(with: data) as? [String: Any]) }
 
@@ -42,7 +42,7 @@ struct SessionBuilderTests {
         #expect(first == SessionBuilder.sid(for: phone("notes:A"), timeZone: utc))
         #expect(first != SessionBuilder.sid(for: phone("notes:B"), timeZone: utc))
         #expect(first.hasPrefix("20260921-141320-"))
-        #expect(SessionBuilder.validID(first))
+        #expect(SessionID.isValid(first))
     }
 
     @Test func rowsAreChronologicalWithOverlapAgainstTheOtherSpeaker() throws {
@@ -88,8 +88,8 @@ struct SessionBuilderTests {
     }
 
     @Test func appleWordsSplitIntoUtterancesAtSpeakerChangesPausesAndLongSentences() {
-        let me = Speaker.me, them = Speaker.them
-        var stream: [(speaker: Speaker, word: Word)] = [
+        let me = Channel.me, them = Channel.them
+        var stream: [(speaker: Channel, word: Word)] = [
             (me, Word(start: 0, end: 0.5, text: " A")), (me, Word(start: 0.6, end: 1, text: " b.")),
             (them, Word(start: 0.2, end: 0.8, text: " C")),
             (them, Word(start: 2.4, end: 2.6, text: " d"))

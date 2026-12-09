@@ -14,12 +14,14 @@ struct Options {
     var positional: [String] = []
     var values: [String: String] = [:]
     var push = false
+    /// Leaves out recordings that were already handled.
+    var quiet = false
 
     init(_ arguments: ArraySlice<String>, valued: Set<String>) throws {
         var iterator = arguments.makeIterator()
         while let argument = iterator.next() {
             if argument == "--push" { push = true }
-            else if argument == "--quiet" { continue }
+            else if argument == "--quiet" { quiet = true }
             else if argument.hasPrefix("--") {
                 let name = String(argument.dropFirst(2))
                 guard valued.contains(name), let value = iterator.next(), !value.hasPrefix("--") else {
@@ -36,7 +38,7 @@ struct Options {
 }
 
 @main
-struct LMLImport {
+struct HerebyImport {
     static func main() async {
         signal(SIGPIPE, SIG_IGN)
         do {
@@ -48,10 +50,7 @@ struct LMLImport {
         }
     }
 
-    nonisolated(unsafe) static var quiet = false
-
     static func run(_ arguments: ArraySlice<String>) async throws -> Int32 {
-        quiet = arguments.contains("--quiet")
         guard let command = arguments.first else { throw UsageError(message: "missing command") }
         let rest = arguments.dropFirst()
         switch command {
@@ -81,10 +80,10 @@ struct LMLImport {
             }
             if let only, selected.isEmpty, unreadable.isEmpty { throw UsageError(message: "no call recording \(only)") }
             var outcomes: [Outcome] = []
-            for item in unreadable { outcomes.append(emit(Outcome(id: item.id, outcome: .failed, reason: item.reason))) }
-            for recording in selected { outcomes.append(emit(await importer.run(recording))) }
+            for item in unreadable { outcomes.append(emit(Outcome(id: item.id, outcome: .failed, reason: item.reason), quiet: options.quiet)) }
+            for recording in selected { outcomes.append(emit(await importer.run(recording), quiet: options.quiet)) }
             if only == nil {
-                for outcome in await importer.pushBacklog(excluding: Set(selected.map(\.id))) { outcomes.append(emit(outcome)) }
+                for outcome in await importer.pushBacklog(excluding: Set(selected.map(\.id))) { outcomes.append(emit(outcome, quiet: options.quiet)) }
             }
             return status(outcomes)
         case "file":
@@ -100,7 +99,7 @@ struct LMLImport {
             var outcomes: [Outcome] = []
             for path in options.positional {
                 let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                outcomes.append(emit(await importFile(url, started: started, importer: importer)))
+                outcomes.append(emit(await importFile(url, started: started, importer: importer), quiet: options.quiet))
             }
             return status(outcomes)
         case "inbox":
@@ -112,15 +111,15 @@ struct LMLImport {
             var seen: Set<String> = []
             for file in try AudioFiles.inboxFiles(inbox) {
                 guard try await AudioFiles.waitUntilSettled(file) else {
-                    outcomes.append(emit(Outcome(id: "file:" + file.lastPathComponent, outcome: .pending, reason: "file still changing")))
+                    outcomes.append(emit(Outcome(id: "file:" + file.lastPathComponent, outcome: .pending, reason: "file still changing"), quiet: options.quiet))
                     continue
                 }
                 let outcome = await importFile(file, started: nil, importer: importer)
                 seen.insert(outcome.id)
                 if outcome.isImported { try AudioFiles.archive(file, inbox: inbox) }
-                outcomes.append(emit(outcome))
+                outcomes.append(emit(outcome, quiet: options.quiet))
             }
-            for outcome in await importer.pushBacklog(excluding: seen) { outcomes.append(emit(outcome)) }
+            for outcome in await importer.pushBacklog(excluding: seen) { outcomes.append(emit(outcome, quiet: options.quiet)) }
             return status(outcomes)
         default:
             throw UsageError(message: "unknown command \(command)")
@@ -155,7 +154,7 @@ struct LMLImport {
         }
     }
 
-    @discardableResult static func emit(_ outcome: Outcome) -> Outcome {
+    @discardableResult static func emit(_ outcome: Outcome, quiet: Bool) -> Outcome {
         if quiet && outcome.outcome == .skipped { return outcome }
         if let line = try? JSON.encoder().encode(outcome) { FileHandle.standardOutput.write(line + Data("\n".utf8)) }
         return outcome

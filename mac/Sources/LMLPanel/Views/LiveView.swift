@@ -17,7 +17,7 @@ struct LiveView: View {
             ProblemBanner(store: store)
                 .padding(.horizontal, 16)
                 .padding(.top, store.health.isOK ? 0 : 12)
-            if let target = store.liveHermes, store.hermes(target).isOn {
+            if let target = store.hermesTarget(for: content), store.hermes(target).isOn {
                 HermesCard(target: target, store: store)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)

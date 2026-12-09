@@ -131,7 +131,7 @@ struct RecorderSheet: View {
     /// Live help as its card shows it. Once the recording has stopped, an answer still on its way is not coming.
     private var help: (label: String, phase: AnswerCard.Phase, onDevice: Bool)? {
         let state = session.liveHelpState
-        guard let kind = state.kind, !(session.phase == .stopped && state.isBusy) else { return nil }
+        guard let kind = state.subject, !(session.phase == .stopped && state.isBusy) else { return nil }
         let label = kind == .ask && !asked.isEmpty ? asked : kind.liveHelpName
         switch state {
         case .idle: return nil
@@ -276,7 +276,7 @@ private struct LiveHelpBar: View {
         }
         .frame(height: 48)
         .background(Palette.paper)
-        .sensoryFeedback(.selection, trigger: session.liveHelpState.kind) { _, kind in kind != nil }
+        .sensoryFeedback(.selection, trigger: session.liveHelpState.subject) { _, kind in kind != nil }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Live help")
     }

@@ -75,6 +75,7 @@ var watched = Set<AudioObjectID>()
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
                                                  mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         let status = AudioObjectSetPropertyData(system, &address, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id)
+        if status != noErr { keeper.moveFailed() }
         log(status == noErr ? "default input -> \(target.name)" : "could not select \(target.name): \(status)")
     }
 }

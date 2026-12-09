@@ -85,11 +85,13 @@ public struct Settings: Sendable, Equatable {
     }
 
     enum Kind {
-        case text, list, days, host, root, shortcut, flag
+        case text, list, addresses, notice, days, host, root, shortcut, flag
         var problem: String {
             switch self {
             case .text: "must be a string"
             case .list: "must be a list of strings"
+            case .addresses: "must be a list of email addresses"
+            case .notice: "must be a string of at most 500 characters"
             case .days: "must be a whole number of days, 1 or more"
             case .host: "must be an ssh host with no spaces"
             case .root: "must be a path that starts with ~/ or /, with no quotes, $, or backslashes"
@@ -101,6 +103,9 @@ public struct Settings: Sendable, Equatable {
             switch (self, value) {
             case (.text, .string(let text)): !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             case (.list, .array(let items)): items.allSatisfy { Kind.text.accepts($0) }
+            case (.addresses, .array(let items)): items.allSatisfy { Kind.text.accepts($0) && $0.string?.contains("@") == true }
+            // Counted in code points, as Python's len() counts them.
+            case (.notice, .string(let text)): Kind.text.accepts(value) && text.unicodeScalars.count <= 500
             case (.days, .integer(let days)): days >= 1
             case (.host, .string(let host)): !host.isEmpty && !host.hasPrefix("-") && !host.contains { $0.isWhitespace }
             case (.root, .string(let root)): (root.hasPrefix("~/") || root.hasPrefix("/")) && !root.contains { "\"$`\\".contains($0) }
@@ -112,13 +117,13 @@ public struct Settings: Sendable, Equatable {
     }
 
     static let fields: [String: Kind] = [
-        "ssh_host": .host, "storage_root": .root, "user_name": .text, "emails": .list, "calendars": .list, "domains": .list, "vault": .text,
+        "ssh_host": .host, "storage_root": .root, "user_name": .text, "emails": .list, "calendars": .addresses, "domains": .list, "vault": .text,
         "meeting_apps": .list, "mic_apps": .list, "mic_order": .list, "retention_days": .days, "done_command": .text,
         "agent_command": .text, "meeting_notes": .text, "calendar_collector": .text, "project_map": .text,
         "overlay_toggle_key": .shortcut, "overlay_say_key": .shortcut, "overlay_command": .text,
         "screen_context": .flag, "auto_update": .flag,
-        // The mini's meeting notetaker reads it; the Mac only checks it is text.
-        "notetaker_notice": .text
+        // The mini's meeting notetaker posts it in the call's chat, which takes 500 characters.
+        "notetaker_notice": .notice
     ]
 
     public init(toml text: String) throws {

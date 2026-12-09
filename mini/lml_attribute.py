@@ -45,7 +45,7 @@ def _spoken(row):
 
 def _is_echo(row, theirs):
     """A mic row whose words each match a call word spoken within a second is the speakers' sound, not the user.
-    `theirs` is the call's (time, token) words sorted by time. Mirrors EchoGate in the Mac recorder, which cannot
+    `theirs` is the call's (time, token) words sorted by time. Mirrors EchoGate in Hereby's Mac app, which cannot
     see a call row that finalizes after the mic row."""
     mine = _spoken(row)
     if not mine:

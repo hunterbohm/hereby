@@ -1,0 +1,28 @@
+#!/bin/sh
+# Runs the Hereby CLI with these arguments: $HEREBY_BIN, else `hereby` on PATH, else hereby-review's built cli.js under
+# node. Every path stays one argument, so a folder with spaces works. `hereby-cli --which` prints the command it would
+# run and exits 1 when there is none.
+set -eu
+PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$HOME/.npm-global/bin:${PATH:-}"
+export PATH
+which=0
+if [ "$#" -eq 1 ] && [ "$1" = --which ]; then
+    which=1
+    shift
+fi
+review_cli="${HEREBY_REVIEW_REPO:-$HOME/code/products/hereby-review}/dist/src/cli.js"
+if [ -n "${HEREBY_BIN:-}" ] && [ -x "$HEREBY_BIN" ]; then
+    set -- "$HEREBY_BIN" "$@"
+elif command -v hereby >/dev/null 2>&1; then
+    set -- "$(command -v hereby)" "$@"
+elif command -v node >/dev/null 2>&1 && [ -f "$review_cli" ]; then
+    set -- "$(command -v node)" "$review_cli" "$@"
+else
+    echo "hereby-cli: hereby CLI not found on PATH or at $review_cli" >&2
+    exit 1
+fi
+if [ "$which" = 1 ]; then
+    printf '%s\n' "$*"
+    exit 0
+fi
+exec "$@"

@@ -16,7 +16,13 @@ import { cleanSvg } from '../public/board/svg.mjs';
 
 export { emptyBoard, guessKind, KINDS, kindOf, LEVELS, LIMITS, TYPES };
 
-class Refused extends Error {}
+// A refused edit. `code` names a refusal Hermes acts on without reading its words.
+class Refused extends Error {
+  constructor(message, code = null) {
+    super(message);
+    this.code = code;
+  }
+}
 
 const quote = (text) => `“${text}”`;
 const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -475,8 +481,8 @@ const EDITS = {
   sketch(board, op) {
     const id = ident(op.id);
     const block = board.blocks.find((b) => b.id === id && b.type === 'sketch');
-    if (!block) throw new Refused(`there is no picture ${id || '(none given)'}`);
-    if (!block.drawing || block.drawing !== ident(op.drawing)) throw new Refused('that picture was asked for again since');
+    if (!block) throw new Refused(`there is no picture ${id || '(none given)'}`, 'stale_drawing');
+    if (!block.drawing || block.drawing !== ident(op.drawing)) throw new Refused('that picture was asked for again since', 'stale_drawing');
     if (given(op.failed) && op.failed !== '') {
       delete block.drawing;
       block.failed = words(op.failed, 80) || 'it could not be drawn';
@@ -520,7 +526,7 @@ export function apply(board, op, { most = LIMITS.blocks } = {}) {
   try {
     return { board: next, ...edit(next, op, { most }) };
   } catch (error) {
-    if (error instanceof Refused) return { error: error.message };
+    if (error instanceof Refused) return { error: error.message, ...(error.code ? { code: error.code } : {}) };
     throw error;
   }
 }

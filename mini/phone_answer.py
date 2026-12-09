@@ -15,7 +15,7 @@ from pathlib import Path
 
 import any_answer
 import live_quick
-from lml_hermes import CallFailed, TimedOut
+from lml_hermes import TimedOut
 
 LIVE = ('say', 'recap', 'asked', 'check', 'ask')
 FORWARDED = ('kind', 'question', 'sid', 'key', 'lines')
@@ -36,7 +36,7 @@ def past(request, out):
     except TimedOut:
         out({'error': 'timeout'})
         return 1
-    except (CallFailed, Exception):
+    except Exception:
         out({'error': 'failed'})
         return 1
     out({'d': reply})

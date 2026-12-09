@@ -5,10 +5,6 @@ public enum SessionBuilder {
     public static let appleASR = "apple-notes/call-transcript"
     public static let speechASR = "speechanalyzer/en_US"
 
-    public static func validID(_ sid: String) -> Bool {
-        sid.range(of: #"^\d{8}-\d{6}-[0-9a-f]{4}$"#, options: .regularExpression) != nil
-    }
-
     public static func sid(for recording: Recording, timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = timeZone; formatter.dateFormat = "yyyyMMdd-HHmmss"
@@ -23,7 +19,7 @@ public enum SessionBuilder {
                 .sorted { $0.start < $1.start }
             return words.isEmpty ? nil : Utterance(speaker: utterance.speaker, words: words)
         }
-        var others: [Speaker: Timeline] = [:]
+        var others: [Channel: Timeline] = [:]
         for speaker in Set(cleaned.map(\.speaker)) {
             others[speaker] = Timeline(cleaned.filter { $0.speaker != speaker }.flatMap(\.words))
         }
@@ -36,11 +32,13 @@ public enum SessionBuilder {
             .enumerated()
             .map { index, entry in var row = entry.element; row.seq = index + 1; return row }
         let ended = max(origin.addingTimeInterval(recording.duration), rows.map(\.ts1).max() ?? origin)
-        let meta = SessionMeta(
-            sid: sid(for: recording, timeZone: timeZone), started_at: origin, ended_at: ended, heartbeat_at: ended,
-            apps: recording.source == .phone ? ["com.apple.mobilephone"] : [], asr: asr, segments: rows.count,
-            me: cleaned.contains { $0.speaker == .call } ? "mixed (one channel)" : "on",
-            warnings: recording.startEstimated ? ["start_estimated"] : [], source: recording.source)
+        var meta = SessionMeta(sid: sid(for: recording, timeZone: timeZone), started_at: origin)
+        meta.source = recording.source; meta.state = .closed; meta.version = 1
+        meta.ended_at = ended; meta.heartbeat_at = ended
+        meta.apps = recording.source == .phone ? ["com.apple.mobilephone"] : []
+        meta.asr = asr; meta.segments = rows.count
+        meta.me = cleaned.contains { $0.speaker == .call } ? "mixed (one channel)" : "on"
+        meta.warnings = recording.startEstimated ? ["start_estimated"] : []
         return Session(meta: meta, rows: rows)
     }
 
@@ -68,7 +66,7 @@ public enum SessionBuilder {
     }
 
     /// Words arrive in transcript order, which groups each speaker's words into runs.
-    public static func utterances(_ words: [(speaker: Speaker, word: Word)]) -> [Utterance] {
+    public static func utterances(_ words: [(speaker: Channel, word: Word)]) -> [Utterance] {
         var result: [Utterance] = []
         for (speaker, word) in words {
             if let current = result.last, current.speaker == speaker, let previous = current.words.last,

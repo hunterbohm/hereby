@@ -8,14 +8,23 @@ import any_answer
 from live_answer import UNAVAILABLE, answer
 from lml_hermes import TimedOut
 
+USAGE = 'usage: live-meeting-ask [--any] ["question"]  (without a question argument, the question is read on stdin)'
 
-def main():
-    question = sys.stdin.buffer.read().decode('utf-8', errors='replace').strip()
+
+def main(argv):
+    """Answers a question about the meeting in progress, or with --any about any past meeting. The question is the
+    arguments (Hermes's live-meeting skill passes it as one), else stdin (the Mac's and the phone's asks)."""
+    any_meeting = argv[:1] == ['--any']
+    words = argv[1:] if any_meeting else argv
+    if words[:1] and words[0].startswith('-'):
+        print(USAGE, file=sys.stderr)
+        return 2
+    question = ' '.join(words).strip() if words else sys.stdin.buffer.read().decode('utf-8', errors='replace').strip()
     if not question:
-        print('Send the question on stdin.', file=sys.stderr)
+        print('Send the question as an argument or on stdin.', file=sys.stderr)
         return 2
     try:
-        if sys.argv[1:] == ['--any']:
+        if any_meeting:
             print(any_answer.answer(question), flush=True)
         else:
             answer(question, deliver=lambda text: print(text, flush=True))
@@ -29,4 +38,4 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

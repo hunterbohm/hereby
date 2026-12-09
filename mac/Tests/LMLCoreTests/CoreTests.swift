@@ -230,8 +230,8 @@ struct RetentionTests {
     }
     @Test func testSessionIDsAndRoots() {
         let sid = SessionPaths.id(at: epoch, suffix: 0xa3f1)
-        #expect(SessionPaths.validID(sid)); #expect(sid.hasSuffix("-a3f1"))
-        #expect(!(SessionPaths.validID("../unsafe")))
+        #expect(SessionID.isValid(sid)); #expect(sid.hasSuffix("-a3f1"))
+        #expect(!(SessionID.isValid("../unsafe")))
         #expect(SessionPaths(home: URL(fileURLWithPath: "/tmp/home"), test: true).sessions.path.hasSuffix("Hereby-test/sessions"))
     }
 }

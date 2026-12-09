@@ -391,6 +391,10 @@ test("a custom picture is Hermes's: drawn in the background into its block, only
   assert.match(apply(board, { op: 'block', id: 'arch', type: 'list' }).error, /drawn new/);
   assert.match(apply(board, { op: 'block', id: 'goals', type: 'sketch' }).error, /drawn new/);
   assert.match(apply(board, { op: 'sketch', id: 'arch', drawing: 'old', svg }).error, /asked for again/);
+  // A drawing asked for again, or for a picture taken away, says so in a code Hermes acts on without reading the words.
+  assert.equal(apply(board, { op: 'sketch', id: 'arch', drawing: 'old', svg }).code, 'stale_drawing');
+  assert.equal(apply(board, { op: 'sketch', id: 'gone', drawing: 'd1', svg }).code, 'stale_drawing');
+  assert.equal(apply(board, { op: 'sketch', id: 'arch', drawing: 'd1', svg: '<p>hi</p>' }).code, undefined);
   assert.match(apply(board, { op: 'sketch', id: 'arch', drawing: 'd1', svg: '<p>hi</p>' }).error, /not one the board can show/);
   // Partly drawn, then done.
   const part = apply(board, { op: 'sketch', id: 'arch', drawing: 'd1', svg: svg.slice(0, 90) });

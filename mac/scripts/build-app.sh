@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds the app at the tagged HEAD from source, signs it with the local certificate, installs it, and restarts the
-# recorder. Usage: build-app.sh [--force] [--new-bundle-id]
+# Builds the app at the tagged HEAD from source, signs it with the local certificate, installs it, and restarts
+# Hereby. Usage: build-app.sh [--force] [--new-bundle-id]
 # install-app.sh does the installing and owns the refusals (a call in progress, a changed bundle id, both launchd
 # labels loaded); they run once before the build, so nothing is built for an install that would refuse, and again after.
 # Signed, notarized releases come from release.sh instead; this path needs no Apple developer account.
@@ -28,5 +28,7 @@ trap 'rm -rf "$staging"' EXIT
 "$package_dir/scripts/assemble-app.sh" "$staging/new.app" "$version"
 # The app checks this clone's remote for newer release tags and updates it from the panel's Update link.
 plutil -replace HerebyCheckout -string "$(cd "$package_dir/.." && pwd)" "$staging/new.app/Contents/Info.plist"
+# Inside out, as release.sh does: the helper first, then the bundle, which seals it.
+"$package_dir/scripts/sign.sh" "$staging/new.app/Contents/Helpers/hereby-mic" sh.hereby.recorder.mic
 "$package_dir/scripts/sign.sh" "$staging/new.app" sh.hereby.recorder
 "$package_dir/scripts/install-app.sh" ${flags[@]+"${flags[@]}"} "$staging/new.app"

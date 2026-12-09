@@ -503,3 +503,39 @@ def test_today_lists_the_rest_of_today_from_every_account_in_order(paths, now):
     assert rows[0]['meeting'] is False and rows[2] == {'title': 'Design review', 'start': at(120), 'end': at(150),
                                                        'meeting_url': 'https://zoom.us/j/1', 'meeting': True,
                                                            'hermes': OFF, 'key': 'later'}
+
+
+@pytest.mark.parametrize('inside', [True, False])
+def test_meeting_notes_setting_is_where_filed_notes_are_read(paths, now, tmp_path, inside):
+    folder = paths.vault / 'Calls' if inside else tmp_path / 'Call notes'
+    atomic_write(tmp_path / 'xdg/hereby/settings.toml', f'meeting_notes = "{folder}"\n')
+    ended(paths, now, minutes_ago=80)
+    atomic_write(folder / '2026-10-13 0900 Budget & Plans.md',
+                 '---\nstart: 2026-10-13T09:00:00-05:00\nend: 2026-10-13T09:30:00-05:00\n---\n## Summary\nMoved notes.')
+    processing(paths, processed=['lm-' + SID], reviews=[review('lm-' + SID)])
+    [recent] = feed(paths, now)['recent']
+    assert (recent['note'], recent['snippet']) == ('2026-10-13 0900 Budget & Plans', 'Moved notes.')
+    # A folder outside the vault has no Obsidian link to give.
+    assert recent['note_url'] == ('obsidian://open?vault=vault&file=Calls%2F2026-10-13%200900%20Budget%20%26%20Plans'
+                                  if inside else None)
+
+
+def test_the_display_zone_is_the_systems_unless_calendar_sync_names_one(paths, now, monkeypatch):
+    from lml_status import load_sources
+    monkeypatch.delenv('CALENDAR_SYNC_TZ', raising=False)
+    assert load_sources(now, vault=paths.vault)[-1] == now.tzinfo
+    monkeypatch.setenv('CALENDAR_SYNC_TZ', 'Asia/Tokyo')
+    assert load_sources(now, vault=paths.vault)[-1] == ZoneInfo('Asia/Tokyo')
+    monkeypatch.setenv('CALENDAR_SYNC_TZ', 'Not/AZone')
+    assert load_sources(now, vault=paths.vault)[-1] == now.tzinfo
+
+
+def test_a_broken_hermes_state_is_logged_not_hidden(monkeypatch, capsys):
+    import meeting_bot
+    import lml_status
+
+    def broken():
+        raise KeyError('bot_id')
+    monkeypatch.setattr(meeting_bot, 'hermes_states', broken)
+    assert lml_status.hermes_states() == {}
+    assert capsys.readouterr().err == "hermes state unreadable: KeyError('bot_id')\n"

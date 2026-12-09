@@ -355,3 +355,20 @@ def test_the_command_runs_from_a_shell_script_entrypoint(env, now):
                                  'XDG_CONFIG_HOME': str(env.root.parent / 'xdg')}, timeout=60)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['ok'] is True and 'feed' in [key for key, _ in sent(env)]
+
+
+def test_meeting_notes_setting_is_where_filed_meetings_are_pushed_from(env, now, tmp_path):
+    folder = tmp_path / 'Call notes'
+    atomic_write(tmp_path / 'xdg/hereby/settings.toml', f'meeting_notes = "{folder}"\n')
+    write_note(env, name='2026-10-12 0900 Old place.md')
+    atomic_write(folder / NOTE, f'---\nstart: 2026-10-13T08:25:00-05:00\nend: 2026-10-13T08:55:00-05:00\n---\n{BODY}')
+    assert run(env, now)['ok']
+    assert [body['title'] for key, body in sent(env) if key.startswith('meeting:')] == ['Kim call']
+
+
+def test_push_argv_keeps_paths_with_spaces_whole(monkeypatch):
+    monkeypatch.delenv('HEREBY_PHONE_PUSH_CMD', raising=False)
+    assert phone_feed.push_argv() == [str(phone_feed.HEREBY_CLI), 'phone', 'push']
+    monkeypatch.setenv('HEREBY_PHONE_PUSH_CMD', "'/opt/Hereby CLI/hereby' phone push")
+    assert phone_feed.push_argv() == ['/opt/Hereby CLI/hereby', 'phone', 'push']
+    assert phone_feed.push_argv('node cli.js phone push') == ['node', 'cli.js', 'phone', 'push']

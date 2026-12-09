@@ -42,6 +42,8 @@ class FakeService:
         self.cut_audio = 0
         # Called as each chat line is posted, to look around while it is in flight.
         self.on_chat = None
+        # Called as each request arrives, with its method and path.
+        self.on_call = None
         # The calls' board rooms, by token (FakeRoom in test_meeting_board.py fills them in).
         self.rooms = {}
         owner = self
@@ -72,6 +74,8 @@ class FakeService:
                     return self.reply(401, {'error': 'unauthorized'})
                 body = json.loads(raw) if raw else None
                 owner.calls.append((self.command, self.path, body))
+                if owner.on_call:
+                    owner.on_call(self.command, self.path)
                 owner.route(self, self.command, self.path, body)
 
             do_GET = do_POST = do_DELETE = handle_any
@@ -1633,7 +1637,7 @@ def test_the_command_is_executable_and_install_links_it_and_schedules_the_tick()
     assert command.stat().st_mode & stat.S_IXUSR
     install = (MINI / 'install.sh').read_text()
     assert re.search(r'for command in [^;]*\bmeeting-bot\b', install)
-    assert 'hermes-meeting-bot-tick.sh' in install and 'meeting-bot-tick' in install and "tick_schedule='* * * * *'" in install
+    assert "install_cron meeting-bot-tick meeting-bot-tick.sh hermes-meeting-bot-tick.sh '* * * * *'" in install
     wrapper = MINI / 'hermes-meeting-bot-tick.sh'
     assert wrapper.stat().st_mode & stat.S_IXUSR and 'meeting-bot" tick' in wrapper.read_text()
 
@@ -1765,3 +1769,49 @@ def test_a_host_who_lets_only_the_host_share_is_told_apart_with_what_fixes_it(ap
                          'sharing options and Who can share? All participants, or in a browser Host tools for share '
                          'and turn on Share screen. The notetaker tries again by itself every 30 seconds for 10 minutes.')
     assert tick(app) == ''
+
+
+# The state lock is never held across the network.
+
+def test_the_service_and_the_calendar_are_never_asked_while_the_state_lock_is_held(app, service, clock, calendar, spawned):
+    held = []
+
+    def free(what):
+        with meeting_bot.try_lock(app.store.root / 'lock') as got:
+            if not got:
+                held.append(what)
+    service.on_call = lambda method, path: free((method, path.split('?')[0]))
+    read = app.events
+    app.events = lambda minutes: free(('calendar', None)) or read(minutes)
+    fake_transcribe(app, [])
+    bot_id = start_call(app, service, clock, chat=True)
+    service.say(bot_id, 'Dana Whitfield', 'Hermes, what did we decide about the budget?')
+    assert 'You asked Hermes' in tick(app)
+    meeting_bot.look(app)
+    ok(app, 'say', 'hello')
+    ok(app, 'optout', KEYED)
+    tick(app)
+    assert service.bots[bot_id]['left']
+    service.move(bot_id, 'ended')
+    tick(app)
+    assert spawned == [bot_id] and app.store.bot(bot_id)['room_closed'] is True
+    ok(app, 'file', bot_id)
+    clock.to(START + timedelta(days=15))
+    tick(app)
+    assert app.store.bot(bot_id) is None and bot_id not in service.bots and calendar.reads
+    # No network or calendar call runs while the global state lock is held.
+    assert held == []
+
+
+def test_apply_status_asks_nothing_of_the_service(app, service, clock):
+    bot_id = start_call(app, service, clock)
+    record = app.store.bot(bot_id)
+    app.service = Service('http://127.0.0.1:9', lambda: KEY)
+    messages, chats = [], []
+    status = {'state': 'ended', 'changes': record['changes'], 'audio_bytes': 9000}
+    assert meeting_bot.apply_status(app, record, status, messages, chats) is False
+    assert record['phase'] == 'ended' and not record.get('room_closed')
+    gone = app.store.bot(bot_id)
+    # A restarted container: what was copied here is filed, and the container is deleted after the lock.
+    assert meeting_bot.apply_status(app, gone, {'state': 'idle'}, messages, chats) is True
+    assert (gone['phase'], gone['call_error']) == ('ended', 'bot_lost')

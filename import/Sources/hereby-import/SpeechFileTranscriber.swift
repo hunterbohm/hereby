@@ -27,7 +27,7 @@ struct SpeechFileTranscriber: AudioTranscriber {
         }
     }
 
-    private static func transcribe(asset: AVURLAsset, speaker: Speaker, output: ([String: Any]) -> AVAssetReaderOutput) async throws -> [Utterance] {
+    private static func transcribe(asset: AVURLAsset, speaker: Channel, output: ([String: Any]) -> AVAssetReaderOutput) async throws -> [Utterance] {
         // AssetInventory.status reports .supported to a client that never reserved the locale, even though the
         // system model is installed and the analyzer runs. Check system-wide installed locales; never download.
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")),

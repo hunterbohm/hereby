@@ -230,7 +230,7 @@ def test_bad_json_and_failures_never_log_transcript(root, now, hermes, capsys, m
         raise RuntimeError('PRIVATE TRANSCRIPT')
     monkeypatch.setattr('live_meeting_nudge.tick', failure)
     monkeypatch.setattr('sys.argv', ['nudge'])
-    assert main() == 0
+    assert main() == 1
     captured = capsys.readouterr()
     assert captured.out == '' and 'PRIVATE' not in captured.err
 
@@ -420,9 +420,9 @@ def test_print_only_confirmed_nudge_goes_to_stderr(root, now, hermes, capsys):
     assert captured.err.startswith('[NUDGE WOULD SEND] Heads up:')
 
 
-def run_main(monkeypatch, capsys, *args):
+def run_main(monkeypatch, capsys, *args, code=0):
     monkeypatch.setattr('sys.argv', ['live_meeting_nudge.py', *args])
-    assert main() == 0
+    assert main() == code
     return capsys.readouterr()
 
 
@@ -452,11 +452,11 @@ def test_main_alert_and_tick_fail_independently(stale_before_a_call, monkeypatch
     def failing_tick(**kwargs):
         raise RuntimeError('PRIVATE TRANSCRIPT')
     monkeypatch.setattr('live_meeting_nudge.tick', failing_tick)
-    alert = run_main(monkeypatch, capsys)
-    assert alert.out.startswith('Hereby problem before ') and alert.err == 'Meeting nudge tick failed.\n'
+    alert = run_main(monkeypatch, capsys, code=1)
+    assert alert.out.startswith('Hereby problem before ') and alert.err == 'Meeting nudge tick failed (RuntimeError).\n'
     def failing_check(*args, **kwargs):
         raise OSError('PRIVATE')
     monkeypatch.setattr('live_meeting_nudge.health_check', failing_check)
     monkeypatch.setattr('live_meeting_nudge.tick', lambda deliver, **kwargs: deliver('Heads up: nudge.'))
-    nudge = run_main(monkeypatch, capsys)
-    assert (nudge.out, nudge.err) == ('Heads up: nudge.\n', 'Hereby health check failed.\n')
+    nudge = run_main(monkeypatch, capsys, code=1)
+    assert (nudge.out, nudge.err) == ('Heads up: nudge.\n', 'Hereby health check failed (OSError).\n')

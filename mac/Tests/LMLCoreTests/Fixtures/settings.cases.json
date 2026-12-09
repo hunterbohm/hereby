@@ -1,0 +1,250 @@
+{
+ "about": "Settings cases both readers must agree on: mac/Sources/LMLCore/Settings.swift and mini/lml_settings.py. `error` is null for a file both accept. `python`, when present, is what the mini says instead: the Mac checks overlay keys as shortcuts, the mini only as text.",
+ "cases": [
+  {
+   "name": "an empty file",
+   "toml": "# nothing set\n",
+   "error": null
+  },
+  {
+   "name": "every shared key",
+   "toml": "ssh_host = \"studio.local\"\nstorage_root = \"~/state\"\nuser_name = \"Sam\"\nemails = [\"sam@example.com\", \"sam\"]\ncalendars = [\"sam@example.com\"]\ndomains = [\"example.com\"]\nvault = \"~/Notes\"\nmeeting_notes = \"~/Notes/Meetings\"\nmeeting_apps = [\"us.zoom\"]\nmic_apps = []\nmic_order = [\"Shure\", \"MacBook Pro Microphone\"]\nretention_days = 1\ndone_command = \"true {session}\"\nagent_command = \"claude -p\"\ncalendar_collector = \"~/bin/collect\"\nproject_map = \"~/projects.json\"\noverlay_command = \"say\"\nscreen_context = false\nauto_update = true\nnotetaker_notice = \"Hereby is taking notes.\"\n",
+   "error": null
+  },
+  {
+   "name": "an empty calendars list",
+   "toml": "calendars = []\n",
+   "error": null
+  },
+  {
+   "name": "a calendar without @",
+   "toml": "calendars = [\"sam@example.com\", \"work\"]\n",
+   "error": {
+    "field": "calendars",
+    "problem": "must be a list of email addresses"
+   }
+  },
+  {
+   "name": "a blank calendar",
+   "toml": "calendars = [\" \"]\n",
+   "error": {
+    "field": "calendars",
+    "problem": "must be a list of email addresses"
+   }
+  },
+  {
+   "name": "calendars as a string",
+   "toml": "calendars = \"sam@example.com\"\n",
+   "error": {
+    "field": "calendars",
+    "problem": "must be a list of email addresses"
+   }
+  },
+  {
+   "name": "a 500-character notetaker notice",
+   "toml": "notetaker_notice = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+   "error": null
+  },
+  {
+   "name": "a 501-character notetaker notice",
+   "toml": "notetaker_notice = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+   "error": {
+    "field": "notetaker_notice",
+    "problem": "must be a string of at most 500 characters"
+   }
+  },
+  {
+   "name": "a notice of 500 code points in 250 letters",
+   "toml": "notetaker_notice = \"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\"\n",
+   "error": null
+  },
+  {
+   "name": "a notice of 502 code points in 251 letters",
+   "toml": "notetaker_notice = \"ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\"\n",
+   "error": {
+    "field": "notetaker_notice",
+    "problem": "must be a string of at most 500 characters"
+   }
+  },
+  {
+   "name": "a blank notetaker notice",
+   "toml": "notetaker_notice = \"  \"\n",
+   "error": {
+    "field": "notetaker_notice",
+    "problem": "must be a string of at most 500 characters"
+   }
+  },
+  {
+   "name": "an ssh host that is an option",
+   "toml": "ssh_host = \"-oProxyCommand=x\"\n",
+   "error": {
+    "field": "ssh_host",
+    "problem": "must be an ssh host with no spaces"
+   }
+  },
+  {
+   "name": "an ssh host with a space",
+   "toml": "ssh_host = \"my mini\"\n",
+   "error": {
+    "field": "ssh_host",
+    "problem": "must be an ssh host with no spaces"
+   }
+  },
+  {
+   "name": "an empty ssh host",
+   "toml": "ssh_host = \"\"\n",
+   "error": {
+    "field": "ssh_host",
+    "problem": "must be an ssh host with no spaces"
+   }
+  },
+  {
+   "name": "an absolute storage root",
+   "toml": "storage_root = \"/srv/meetings\"\n",
+   "error": null
+  },
+  {
+   "name": "a relative storage root",
+   "toml": "storage_root = \"state/lml\"\n",
+   "error": {
+    "field": "storage_root",
+    "problem": "must be a path that starts with ~/ or /, with no quotes, $, or backslashes"
+   }
+  },
+  {
+   "name": "a storage root with $",
+   "toml": "storage_root = \"~/$(id)\"\n",
+   "error": {
+    "field": "storage_root",
+    "problem": "must be a path that starts with ~/ or /, with no quotes, $, or backslashes"
+   }
+  },
+  {
+   "name": "zero retention days",
+   "toml": "retention_days = 0\n",
+   "error": {
+    "field": "retention_days",
+    "problem": "must be a whole number of days, 1 or more"
+   }
+  },
+  {
+   "name": "negative retention days",
+   "toml": "retention_days = -3\n",
+   "error": {
+    "field": "retention_days",
+    "problem": "must be a whole number of days, 1 or more"
+   }
+  },
+  {
+   "name": "retention days as a string",
+   "toml": "retention_days = \"14\"\n",
+   "error": {
+    "field": "retention_days",
+    "problem": "must be a whole number of days, 1 or more"
+   }
+  },
+  {
+   "name": "retention days as a boolean",
+   "toml": "retention_days = true\n",
+   "error": {
+    "field": "retention_days",
+    "problem": "must be a whole number of days, 1 or more"
+   }
+  },
+  {
+   "name": "an empty mic order",
+   "toml": "mic_order = []\n",
+   "error": null
+  },
+  {
+   "name": "a mic order that is a string",
+   "toml": "mic_order = \"Shure\"\n",
+   "error": {
+    "field": "mic_order",
+    "problem": "must be a list of strings"
+   }
+  },
+  {
+   "name": "a mic order with a blank",
+   "toml": "mic_order = [\"Shure\", \"\"]\n",
+   "error": {
+    "field": "mic_order",
+    "problem": "must be a list of strings"
+   }
+  },
+  {
+   "name": "emails with a number",
+   "toml": "emails = [\"a@example.com\", 3]\n",
+   "error": {
+    "field": "emails",
+    "problem": "must be a list of strings"
+   }
+  },
+  {
+   "name": "a blank user name",
+   "toml": "user_name = \"  \"\n",
+   "error": {
+    "field": "user_name",
+    "problem": "must be a string"
+   }
+  },
+  {
+   "name": "an agent command as a list",
+   "toml": "agent_command = [\"claude\"]\n",
+   "error": {
+    "field": "agent_command",
+    "problem": "must be a string"
+   }
+  },
+  {
+   "name": "screen context as a string",
+   "toml": "screen_context = \"no\"\n",
+   "error": {
+    "field": "screen_context",
+    "problem": "must be true or false"
+   }
+  },
+  {
+   "name": "auto update as a string",
+   "toml": "auto_update = \"off\"\n",
+   "error": {
+    "field": "auto_update",
+    "problem": "must be true or false"
+   }
+  },
+  {
+   "name": "an unknown key",
+   "toml": "retention_day = 14\n",
+   "error": {
+    "field": "retention_day",
+    "problem": "is not a setting"
+   }
+  },
+  {
+   "name": "an overlay shortcut",
+   "toml": "overlay_toggle_key = \"option+return\"\noverlay_say_key = \"off\"\n",
+   "error": null
+  },
+  {
+   "name": "a blank overlay shortcut",
+   "toml": "overlay_toggle_key = \"\"\n",
+   "error": {
+    "field": "overlay_toggle_key",
+    "problem": "must be a shortcut like \"option+return\", or \"off\""
+   },
+   "python": {
+    "field": "overlay_toggle_key",
+    "problem": "must be a string"
+   }
+  },
+  {
+   "name": "an overlay key that is not a shortcut",
+   "toml": "overlay_say_key = \"banana\"\n",
+   "error": {
+    "field": "overlay_say_key",
+    "problem": "must be a shortcut like \"option+return\", or \"off\""
+   },
+   "python": null
+  }
+ ]
+}

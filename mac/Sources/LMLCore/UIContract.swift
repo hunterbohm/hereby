@@ -4,11 +4,6 @@ public enum RecorderPhase: String, Codable, Sendable {
     case idle, armed, recording, paused, ended
 }
 
-public enum CaptureKind: String, Codable, Sendable {
-    case call
-    case inPerson = "in_person"
-}
-
 public struct TranscriptLine: Codable, Sendable, Equatable {
     public var speaker: String
     public var text: String

@@ -332,6 +332,26 @@ test("an address past its own allowance spends none of the room's, so everyone e
   assert.equal(made.state.boards[0].title, 'Kim', "another address's edit still goes through");
 });
 
+test("many addresses moving pointers together are held to the room's own allowance", async () => {
+  const { made, page } = await room();
+  const now = Date.now();
+  made.now = () => now;
+  send(made, { t: 'new' });
+  const people = Array.from({ length: 8 }, (_, i) => person(made, { address: `198.51.100.${i}` }));
+  const before = page.length;
+  // Each address keeps to its own burst of 25, but 8 together would be 200 moves, each sent to every other socket.
+  for (const one of people) for (let j = 0; j < 25; j++) one.say({ t: 'pointer', x: j, y: 1 });
+  assert.equal(page.filter((m) => m.t === 'pointer').length, 100, 'the room passed on 100 of the 200 moves');
+  assert.equal(page.length - before, 100);
+  assert.equal(people.at(-1).got.filter((m) => m.t === 'pointer').length, 100, 'the last address got the first 100, sent none');
+  // An address past its own allowance spends none of the room's: with one move left in the room, it goes to another.
+  const later = person(made, { address: '198.51.100.99' });
+  made.roomPointers.left = 1;
+  for (let j = 0; j < 30; j++) people[0].say({ t: 'pointer', x: j, y: 2 });
+  later.say({ t: 'pointer', x: 5, y: 5 });
+  assert.deepEqual(page.at(-1), { t: 'pointer', id: later.who.id, name: 'Guest', x: 5, y: 5 });
+});
+
 test('a room the API did not open answers nothing, keeps nothing and sets no alarm', async () => {
   const storage = new Storage();
   const made = new BoardRoom({ storage, blockConcurrencyWhile: (work) => work() }, {});
@@ -715,7 +735,9 @@ test('a custom picture fills in without an undo step of its own: undo after it k
   // Undoing the ask takes the picture away, and a drawing still on its way is refused.
   send(made, { t: 'undo' });
   assert.equal(made.state.boards[0].blocks.some((b) => b.id === 'arch'), false);
-  assert.match(send(made, { t: 'op', n: 1, op: { op: 'sketch', id: 'arch', drawing: 'd1', svg } })[0].error, /no picture arch/);
+  const [stale] = send(made, { t: 'op', n: 1, op: { op: 'sketch', id: 'arch', drawing: 'd1', svg } });
+  assert.match(stale.error, /no picture arch/);
+  assert.equal(stale.code, 'stale_drawing', 'Hermes is told by code, not only in words');
 });
 
 test('only Hermes draws custom pictures: someone on the link cannot make, fill or mark one', async () => {

@@ -153,10 +153,6 @@ public actor MemoryStore {
 
     // MARK: Reviews approved here
 
-    public func archive(review: PendingReview, answer: ReviewAnswerPayload, at: Date) throws {
-        try archive(ArchivedReview(review: review, answer: answer, at: at))
-    }
-
     public func archive(_ archived: ArchivedReview) throws {
         try write {
             try self.run("INSERT OR REPLACE INTO archived_reviews (id, approved_ts, title, json) VALUES (?, ?, ?, ?)",

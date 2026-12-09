@@ -8,7 +8,9 @@ mkdir -p "$TMPDIR"
 # An install from before the rename moves to Hereby's names first, so the importer's files are not split across two folders.
 bash "$package_dir/../mac/scripts/migrate-names.sh"
 # A reinstall keeps the installed cutoff and inbox, so calls recorded before today that are still pending import.
-{ read -r installed_since; read -r installed_inbox; } < <(python3 "$package_dir/scripts/installed-args.py" "$HOME")
+# Captured first so set -e stops here when an installed agent cannot be read.
+installed="$(python3 "$package_dir/scripts/installed-args.py" "$HOME")"
+{ read -r installed_since || true; read -r installed_inbox || true; } <<< "$installed"
 inbox="${LML_IMPORT_INBOX:-${installed_inbox:-$HOME/Library/Mobile Documents/com~apple~CloudDocs/Meeting Inbox}}"
 since="${LML_IMPORT_SINCE:-${installed_since:-$(date +%F)}}"
 swift build -c release --disable-sandbox --package-path "$package_dir" --cache-path "$package_dir/.cache" --config-path "$package_dir/.config" --security-path "$package_dir/.security"

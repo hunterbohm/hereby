@@ -96,6 +96,19 @@ struct MicPickerTests {
         }
     }
 
+    @MainActor @Test func aLoneUnpluggedMicOpensSoItCanBeSeenAndForgotten() throws {
+        let (store, home, file) = try picker(settings: "mic_order = [\"Yeti\"]\n", connected: [])
+        #expect(store.canOrderMics, "one line, but a mic that is not connected can only be forgotten from the open list")
+        home.activate(.group(.mic, count: 1))
+        #expect(home.rows.contains(.mic(.absent("Yeti"), place: 1)))
+        store.homeSelection = .mic(.absent("Yeti"))
+        store.forgetMic("Yeti")
+        #expect(store.homeSelection == nil, "the forgotten line is not left selected")
+        #expect(store.micEntries.isEmpty)
+        #expect(!store.canOrderMics)
+        #expect(try Settings.load(file)?.micOrder == [])
+    }
+
     @MainActor @Test func aPanelWithNoMicSettingsHasNoMicRow() throws {
         let snapshot = RecorderSnapshot(feed: FeedBuilder.feed(at: at("14:00")))
         let store = PanelStore(snapshot: snapshot, actions: FakeRecorder(snapshot), clock: { at("14:00") }, openURL: { _ in })

@@ -276,13 +276,14 @@ public actor Updater: UpdateActions {
         }
         guard cloneExists else { return nil }
         let output = try? await runner.run(UpdateCommands.listTags(checkout.path))
-        let newest = output.flatMap { $0.status == 0 ? ReleaseTags.versions(lsRemote: String(decoding: $0.stdout, as: UTF8.self)).max() : nil }
+        let newer = output.flatMap { $0.status == 0 ? ReleaseTags.newer(than: checkout.current, lsRemote: String(decoding: $0.stdout, as: UTF8.self)) : nil }
         try? PrivateFiles.directory(folder)
-        try? PrivateFiles.write(Check(checked_at: now, newest: newest), to: checkURL)
-        return newest.flatMap { $0 > checkout.current ? $0 : nil }
+        try? PrivateFiles.write(Check(checked_at: now, newest: newer), to: checkURL)
+        return newer
     }
 
     public func startUpdate(to version: ReleaseVersion, inCall: Bool) async throws {
+        // Refused before the git checks below so a call never spawns a process for an update.
         if inCall { throw UpdateRefusal.inCall }
         guard cloneExists else { throw UpdateRefusal.noCheckout }
         let changes = try await runner.run(UpdateCommands.changes(checkout.path))

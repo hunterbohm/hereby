@@ -27,21 +27,6 @@ struct CaptureClock: Sendable {
 func checkAudio(_ status: OSStatus) throws {
     guard status == noErr else { throw NSError(domain: "hereby.audio", code: Int(status)) }
 }
-func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, initial: T, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> T? {
-    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-    var value = initial; var size = UInt32(MemoryLayout<T>.size)
-    let status = withUnsafeMutablePointer(to: &value) { AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0) }
-    return status == noErr ? value : nil
-}
-func objectList(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
-    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr else { return [] }
-    guard size > 0 else { return [] }
-    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    let status = ids.withUnsafeMutableBytes { AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0.baseAddress!) }
-    return status == noErr ? ids : []
-}
 func processBundle(_ object: AudioObjectID) -> String {
     var address = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyBundleID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     var value: Unmanaged<CFString>?; var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -96,20 +81,17 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
     private func readNow() -> AudioState {
         stale = false   // a change reported while this read runs marks it stale again
         defer { gate.finishedRead(at: Self.uptime()) }
-        let objects = objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+        let objects = MicDevices.objects(MicDevices.system, kAudioHardwarePropertyProcessObjectList)
         if handler != nil, Set(objects) != watched { installListeners(objects) }
         let rows = objects.map { object in
             ProcessRow(bundle: processBundle(object),
-                input: (property(object, kAudioProcessPropertyIsRunningInput, initial: UInt32(0)) ?? 0) != 0,
-                output: (property(object, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)) ?? 0) != 0,
-                pid: property(object, kAudioProcessPropertyPID, initial: pid_t(-1)) ?? -1,
-                inputDevices: objectList(object, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput))
+                input: (MicDevices.property(object, kAudioProcessPropertyIsRunningInput, initial: UInt32(0)) ?? 0) != 0,
+                output: (MicDevices.property(object, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)) ?? 0) != 0,
+                pid: MicDevices.property(object, kAudioProcessPropertyPID, initial: pid_t(-1)) ?? -1,
+                inputDevices: MicDevices.objects(object, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput))
         }
-        let defaultInput = property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, initial: AudioObjectID(0)) ?? 0
-        let builtIn = objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices).first { id in
-            property(id, kAudioDevicePropertyTransportType, initial: UInt32(0)) == kAudioDeviceTransportTypeBuiltIn
-                && !objectList(id, kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput).isEmpty
-        }
+        let defaultInput = MicDevices.defaultInput()
+        let builtIn = MicDevices.connected().first { $0.kind == .builtIn }?.id
         let state = AudioState(snapshot: ProcessSnapshot(procs: rows, ts: Date()), defaultInput: defaultInput, builtInInput: builtIn)
         cached = state; cachedAt = Self.uptime()
         return state
@@ -168,7 +150,7 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
         description.uuid = UUID(); description.isPrivate = true; description.muteBehavior = .unmuted
         do {
             try checkAudio(AudioHardwareCreateProcessTap(description, &tap))
-            guard let format = property(tap, kAudioTapPropertyFormat, initial: AudioStreamBasicDescription()), format.mFormatID == kAudioFormatLinearPCM,
+            guard let format = MicDevices.property(tap, kAudioTapPropertyFormat, initial: AudioStreamBasicDescription()), format.mFormatID == kAudioFormatLinearPCM,
                   format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32 else {
                 throw NSError(domain: "hereby.tap.format", code: 1)
             }
@@ -240,7 +222,7 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
         do { try open(device, run: next) } catch { stop(); throw error }
     }
     private func open(_ device: AudioDeviceID, run next: MicCaptureState) throws {
-        let streams = objectList(device, kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput)
+        let streams = MicDevices.objects(device, kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput)
         guard !streams.isEmpty else { throw NSError(domain: "hereby.mic.format", code: 1) }
         self.device = device
         watch(device, kAudioDevicePropertyNominalSampleRate)
@@ -249,7 +231,7 @@ final class ProcessMonitor: AudioStateReader, @unchecked Sendable {
         watch(device, kAudioDevicePropertyIOStoppedAbnormally)
         for stream in streams { watch(stream, kAudioStreamPropertyVirtualFormat) }
         // Every input buffer is read as Float32 at one rate, so every input stream must deliver that.
-        let formats = streams.map { property($0, kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()) }
+        let formats = streams.map { MicDevices.property($0, kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()) }
         guard let format = formats.first ?? nil else { throw NSError(domain: "hereby.mic.format", code: 1) }
         for candidate in formats {
             guard let candidate, candidate.mFormatID == kAudioFormatLinearPCM, candidate.mFormatFlags & kAudioFormatFlagIsFloat != 0,

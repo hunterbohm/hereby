@@ -166,7 +166,7 @@ struct HomeScreen: View {
 
     private var pastAnswer: (question: String, phase: AnswerCard.Phase, onDevice: Bool)? {
         switch store.pastAskState {
-        case .idle: nil
+        case .idle, .failed: nil
         case .asking(let question): (question, .asking, false)
         case .streaming(let question, let text): (question, .streaming(text), false)
         case .answered(let question, let text, let onDevice): (question, .answered(text), onDevice)

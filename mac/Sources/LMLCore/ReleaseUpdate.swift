@@ -235,6 +235,8 @@ public actor ReleaseUpdater: UpdateActions {
             try PrivateFiles.write(Attempt(version: version), to: attemptURL)
             try await job.launch(try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0))
         } catch let failure as UpdateFailure {
+            // launchd never started the job, so nothing was installed and the version keeps its one unattended try.
+            try? FileManager.default.removeItem(at: attemptURL)
             throw failure
         } catch {
             job.note("Couldn't update to \(version.tag): \(error)")

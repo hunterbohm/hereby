@@ -11,11 +11,10 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createCloudflareClient, settledContainer } from "./cf-container.mjs";
+import { wranglerTargets } from "./wrangler-names.mjs";
 
-export const TARGETS = {
-	test: { app: "hermes-meet-bot-test-meetbot", script: "hermes-meet-bot-test" },
-	production: { app: "hermes-meet-bot-meetbot", script: "hermes-meet-bot" },
-};
+// Each target's Worker and container app, as bot/wrangler.jsonc names them.
+export const TARGETS = wranglerTargets();
 
 // A Zoom link the Worker accepts whose meeting id cannot exist.
 const NO_MEETING = "https://zoom.us/j/000000000";
@@ -30,7 +29,7 @@ export function parseArgs(argv) {
 		else if (argv[i] === "--wait-seconds" && argv[i + 1]) waitSeconds = Number(argv[++i]);
 		else throw new Error(`unknown argument: ${argv[i]}`);
 	}
-	if (!TARGETS[envName]) throw new Error("usage: smoke-check.mjs --env test|production [--wait-seconds N]");
+	if (!Object.hasOwn(TARGETS, envName)) throw new Error("usage: smoke-check.mjs --env test|production [--wait-seconds N]");
 	if (!Number.isFinite(waitSeconds) || waitSeconds < 0) throw new Error("--wait-seconds must be >= 0");
 	return { envName, waitSeconds };
 }

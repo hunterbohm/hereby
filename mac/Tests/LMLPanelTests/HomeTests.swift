@@ -55,10 +55,10 @@ struct HomeTests {
         #expect(h.store.homeOpened == [.later])
         #expect(h.store.homeSelection == .group(.later))
         home.move(1, in: home.rows)                   // First event
-        home.move(1, in: home.rows)                   // Second event (index 2)
-        #expect(h.store.homeSelection == .event(1))
+        home.move(1, in: home.rows)                   // Second event
+        #expect(h.store.homeSelection == .event(start: at("17:00"), title: "Launch prep"))
 
-        h.store.panelClosed()                         // Collapses groups; index 2 is now Record in person
+        h.store.panelClosed()                         // Collapses groups, hiding the selected event
         #expect(h.store.homeOpened == nil)
         #expect(h.store.homeSelection == nil)
 
@@ -71,7 +71,7 @@ struct HomeTests {
     @MainActor @Test func collapsingGroupClearsChildSelectionSoReturnDoesNotStartRecording() async {
         let (h, home, nextURL) = homeHarness()
         h.store.homeOpened = [.later]
-        h.store.homeSelection = .event(1)
+        h.store.homeSelection = .event(start: at("17:00"), title: "Launch prep")
 
         home.activate(.group(.later, count: 2))       // Collapse Later today directly
         #expect(h.store.homeOpened == [])
@@ -81,5 +81,31 @@ struct HomeTests {
         await Task.yield()
         #expect(h.opened == [nextURL])
         #expect(h.recorder.calls.isEmpty)
+    }
+
+    @MainActor @Test func aRowKeepsItsIdentityWhenAGroupAboveItOpens() {
+        let (h, home, _) = homeHarness()
+        let recent = HomeSelection.recent("20261026-110000-1a2b")
+        h.store.homeOpened = [.recent]
+        h.store.homeSelection = recent
+        let before = home.rows.map(\.selection)
+        home.activate(.group(.later, count: 2))
+        let after = home.rows.map(\.selection)
+        #expect(after.firstIndex(of: recent)! > before.firstIndex(of: recent)!, "the Recent row moved down")
+        #expect(h.store.homeSelection == recent, "and is still the selected row")
+        #expect(Set(after).count == after.count, "every row has its own identity")
+    }
+
+    @MainActor @Test func theSameEventFromTwoCalendarsIsOneRowKeepingTheJoinLink() {
+        let plain = FeedBuilder.agenda("Design review", start: at("16:00"), end: at("16:30"), url: nil)
+        let linked = FeedBuilder.agenda("Design review", start: at("16:00"), end: at("16:30"), url: "https://meet.google.com/abc-defg-hij")
+        let snapshot = RecorderSnapshot(feed: FeedBuilder.feed(at: at("14:00"), today: [plain, linked]))
+        let h = Harness(snapshot, now: at("14:00"))
+        guard case .idle(let content) = h.store.screen else { preconditionFailure("expected idle screen") }
+        h.store.homeOpened = [.later]
+        let rows = HomeView(mode: .idle(content), store: h.store).rows
+        let events = rows.compactMap { if case .event(let item) = $0 { item } else { nil } }
+        #expect(events.count == 1)
+        #expect(events.first?.meetingURL == "https://meet.google.com/abc-defg-hij")
     }
 }

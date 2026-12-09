@@ -524,6 +524,37 @@ struct OverlayStateTests {
         #expect(conversation(h.store).isEmpty, "the forgotten call's lines are not kept as the paused frame")
     }
 
+    /// The overlay and `live` read the phase straight from the snapshot so they never build the conversation; they
+    /// must still agree with the screen `PanelScreen.resolve` builds, phase by phase.
+    @Test func theOverlaysQuickReadAgreesWithTheScreenInEveryPhase() {
+        let feed = recording().feed
+        var noSid = recording()
+        noSid.sid = nil
+        let steps: [(String, RecorderSnapshot)] = [
+            ("idle", RecorderSnapshot(feed: feed)),
+            ("armed", RecorderSnapshot(phase: .armed, feed: feed)),
+            ("recording", recording()),
+            ("paused, capture ended", RecorderSnapshot(phase: .paused, feed: feed)),
+            ("paused, own session", RecorderSnapshot(phase: .paused, sid: "20261023-170000-0002", feed: feed)),
+            ("recording again", recording()),
+            ("paused, forgotten", RecorderSnapshot(phase: .paused, feed: feed, forgottenSid: sid)),
+            ("ended", RecorderSnapshot(phase: .ended, sid: sid, feed: feed)),
+            ("recording, no session yet", noSid),
+            ("paused, no session to keep", RecorderSnapshot(phase: .paused, feed: feed)),
+        ]
+        let h = Harness(RecorderSnapshot(feed: feed), now: at("15:12:30"))
+        for (name, snapshot) in steps {
+            h.store.update(snapshot)
+            let shown: String?? = switch h.store.screen {
+            case .recording(let content), .paused(let content): .some(content.sid)
+            case .idle, .before, .after, .access: .none
+            }
+            #expect((h.store.live != nil) == (shown != nil), "\(name)")
+            #expect(h.store.live?.content.sid == shown ?? nil, "\(name)")
+            #expect(h.store.overlayVisible == ((shown ?? nil) != nil), "\(name)")
+        }
+    }
+
     @Test func hidingLastsForTheSessionAndANewCallShowsItAgain() {
         let h = Harness(recording(), now: at("15:12:30"))
         h.store.toggleOverlay()

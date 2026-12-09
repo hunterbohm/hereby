@@ -17,8 +17,8 @@ account. This module is the mini's side. State lives in $MEETING_BOT_ROOT (defau
   outbox.jsonl   what the follower has for the owner until the next tick hands it on
   follow.log     what the last follower printed, which is only ever a failure
 
-Every file about one call carries its bot id, and forget_call removes them all. A finished call goes after the
-recorder's retention_days (settings.toml, 14 by default), and at once when its notes are forgotten
+Every file about one call carries its bot id (CallFiles), and forget_call removes them all. A finished call goes after
+Hereby's retention_days (settings.toml, 14 by default), and at once when its notes are forgotten
 (live-meeting-forget): the tick reads Hereby's forgotten sessions and forgets the call filed into each.
 
 Hermes runs `meeting-bot tick` once a minute; it returns at once, handing on the outbox and starting the follower,
@@ -28,8 +28,8 @@ During a call the whiteboard is driven by a process of its own, `meeting-bot bra
 the follower starts once the bot is in the call; it takes board commands from the call's board room the moment they are
 heard or typed.
 
-The notes are not written here. A call is transcribed with Hereby's importer (`hereby-import file`) and handed to the
-recorder's own filing path with live-meeting-receive and live-meeting-done, carrying the calendar event key.
+The notes are not written here. A call is transcribed with Hereby's importer (`hereby-import file`) and handed to
+Hereby's own filing path with live-meeting-receive and live-meeting-done, carrying the calendar event key.
 """
 import argparse
 import base64
@@ -94,7 +94,6 @@ FILING_RETRY = timedelta(minutes=2)
 FILING_RESPAWNS = 6
 OPTIN_KEEP = timedelta(hours=36)
 ADDRESSED = re.compile(r'\b(hermes|notetaker)\b', re.I)
-MENTION = re.compile(r"(?i)@?\b(?:hermes|(?:\w+'s )?(?:ai )?notetaker)\b[,:]?")
 MAX_REPLIES = 20
 REPLIES_PER_TICK = 2
 REPLY_CHARS = 1500
@@ -225,6 +224,54 @@ def default_root():
     return Path(os.environ.get('MEETING_BOT_ROOT') or '~/.local/state/meeting-bot').expanduser()
 
 
+@dataclass(frozen=True)
+class CallFiles:
+    """Every file kept here about one call, named by its bot id: the one place that says where each is, and the list
+    forget_call removes."""
+    root: Path
+    bot_id: str
+
+    LOCKS = ('chat', 'brain', 'audio', 'filing', 'board')
+    LOGS = ('brain', 'filing')
+
+    @property
+    def key(self):
+        return safe_key(self.bot_id)
+
+    @property
+    def record(self):
+        return self.root / 'bots' / f'{self.key}.json'
+
+    @property
+    def chat_log(self):
+        return self.root / 'chat-logs' / f'{self.key}.jsonl'
+
+    @property
+    def audio(self):
+        """The call's audio (call.ogg, copied here as the call goes) and the work of transcribing it."""
+        return self.root / 'audio' / self.key
+
+    @property
+    def boards(self):
+        """The call's whiteboard pictures and files, and final.json."""
+        return self.root / 'boards' / self.key
+
+    @property
+    def final(self):
+        return self.boards / 'final.json'
+
+    def log(self, kind):
+        return self.root / 'logs' / f'{self.key}-{kind}.log'
+
+    def lock(self, kind):
+        return self.root / 'locks' / f'{kind}-{self.key}.lock'
+
+    def all(self):
+        """Every file and folder of the call, its record last."""
+        return [self.chat_log, *map(self.log, self.LOGS), *map(self.lock, self.LOCKS), self.audio, self.boards,
+                self.record]
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root).expanduser()
@@ -232,11 +279,15 @@ class Store:
     def lock(self):
         return locked(self.root / 'lock')
 
+    def files(self, bot_id):
+        return CallFiles(self.root, bot_id)
+
     def bot(self, bot_id):
-        return read_json(self.root / 'bots' / (safe_key(bot_id) + '.json'))
+        return read_json(self.files(bot_id).record)
 
     def put(self, record):
-        atomic_write(self.root / 'bots' / (safe_key(record['bot_id']) + '.json'), record)
+        atomic_write(self.files(record['bot_id']).record, record)
+
 
     def bots(self):
         records = [read_json(path) for path in (self.root / 'bots').glob('*.json')]
@@ -259,7 +310,7 @@ class Store:
         atomic_write(self.root / 'tick.json', value)
 
     def audio_dir(self, bot_id):
-        return private_dir(self.root / 'audio' / safe_key(bot_id))
+        return private_dir(self.files(bot_id).audio)
 
 
 @contextmanager
@@ -318,7 +369,9 @@ def board_model(root):
 
 def call_log(app, bot_id, kind):
     """One call's log, so forgetting the call removes it too."""
-    return private_dir(app.store.root / 'logs') / f'{safe_key(bot_id)}-{kind}.log'
+    path = app.store.files(bot_id).log(kind)
+    private_dir(path.parent)
+    return path
 
 
 def spawn_brain(app, bot_id):
@@ -365,7 +418,7 @@ def utc(moment):
 
 
 def transcribe(audio, started, workdir):
-    """Turn an audio file into a recorder session with `hereby-import file`: (sid, session folder), or None when nobody spoke.
+    """Turn an audio file into a Hereby session with `hereby-import file`: (sid, session folder), or None when nobody spoke.
 
     hereby-import writes sessions/<sid>/{transcript.jsonl,meta.json} under --root, keeps a ledger there so a rerun on the
     same audio finds the same session, and prints one JSON line per file. Without --push it sends nothing anywhere.
@@ -558,7 +611,7 @@ def notice_text():
     return lml_settings.load().notetaker_notice
 
 
-def start_bot(app, *, url, chat, trigger, event):
+def create_bot(app, *, url, chat, trigger, event):
     # The bot always reads the meeting chat (silently); whether Hermes may post is decided here, so the chat switch
     # works in the middle of a call.
     # It also always listens for spoken commands; the service streams the call to speech-to-text only while in it.
@@ -574,6 +627,11 @@ def start_bot(app, *, url, chat, trigger, event):
     # The call's board room: the token is also what its live link is made of.
     if re.fullmatch(r'[0-9a-f]{32}', str(created.get('board_token') or '')):
         record.update(board_token=created['board_token'], board_url=created.get('board_url'))
+    return record
+
+
+def start_bot(app, *, url, chat, trigger, event):
+    record = create_bot(app, url=url, chat=chat, trigger=trigger, event=event)
     app.store.put(record)
     return record
 
@@ -604,20 +662,44 @@ def optin_entry(event, chat, opted_at):
             'failures': 0, 'error': None}
 
 
-def ensure_bot(app, optins, key):
-    """Start the bot for an opt-in that has none yet, once it is due. A failed start is kept on the opt-in for the tick."""
-    entry, now = optins[key], app.now()
-    if entry.get('bot_id') or now < dt(entry['start']) - LEAD or dt(entry['end']) <= now:
-        return
+def ensure_bot(app, key, *, messages=None):
+    """Start the bot for an opt-in that has none yet, once it is due. POST /bots runs without the state lock so live
+    board commands never wait on a slow start; a failed start is kept on the opt-in for the tick."""
+    with app.store.lock():
+        optins = app.store.optins()
+        entry, now = optins.get(key), app.now()
+        if not entry or entry.get('bot_id') or now < dt(entry['start']) - LEAD or dt(entry['end']) <= now:
+            return
+        snapshot = dict(entry)
+    record = error = orphan = None
     try:
-        record = start_bot(app, url=entry['meeting_url'], chat=entry['chat'], trigger='calendar',
-                           event={**entry, 'key': key})
+        record = create_bot(app, url=snapshot['meeting_url'], chat=snapshot['chat'], trigger='calendar',
+                            event={**snapshot, 'key': key})
     except Exception as exc:
-        entry['failures'] = entry.get('failures', 0) + 1
-        entry['error'] = describe(exc)
-    else:
-        entry.update(bot_id=record['bot_id'], failures=0, error=None)
-    app.store.put_optins(optins)
+        error = describe(exc)
+    with app.store.lock():
+        optins = app.store.optins()
+        entry = optins.get(key)
+        if record is not None:
+            if entry and not entry.get('bot_id'):
+                app.store.put(record)
+                entry.update(bot_id=record['bot_id'], failures=0, error=None)
+                app.store.put_optins(optins)
+            else:
+                orphan = record
+        elif entry and not entry.get('bot_id'):
+            was = entry.get('failures', 0)
+            entry['failures'] = was + 1
+            entry['error'] = error
+            app.store.put_optins(optins)
+            if messages is not None and entry['failures'] == START_FAILURES_TOLD and was < START_FAILURES_TOLD:
+                messages.append(f"The notetaker could not start for {entry.get('title') or 'a calendar call'}: {entry['error']}. "
+                                'It keeps trying until the call ends.')
+    if orphan is not None:
+        try:
+            delete_bot(app, orphan)
+        except ServiceError:
+            pass
 
 
 def view(app, key):
@@ -713,14 +795,18 @@ def pick_record(app, event_key, phases):
 
 def chat_lock(app, bot_id):
     """One chat line at a time per call: two sent at once can mix in the meeting's chat box."""
-    return locked(app.store.root / 'locks' / f'chat-{safe_key(bot_id)}.lock')
+    return locked(app.store.files(bot_id).lock('chat'))
 
 
-def post_chat(app, record, text):
-    with chat_lock(app, record['bot_id']):
-        app.service.call('POST', f"/bots/{record['bot_id']}/chat", {'message': text})
-    record['said'].append({'at': z(app.now()), 'text': text})
-    app.store.put(record)
+def post_chat(app, bot_id, text):
+    """One line in the meeting chat. It is sent without the state lock, so nothing else waits on the meeting chat, then
+    kept in the record's `said` under it. Call it without the state lock held."""
+    with chat_lock(app, bot_id):
+        app.service.call('POST', f'/bots/{bot_id}/chat', {'message': text})
+    with app.store.lock():
+        record = app.store.bot(bot_id)
+        record['said'].append({'at': z(app.now()), 'text': text})
+        app.store.put(record)
 
 
 def cmd_say(app, args):
@@ -731,14 +817,14 @@ def cmd_say(app, args):
         record = pick_record(app, args.event, ('in_call',))
         if not chat_enabled(app, record):
             raise Usage('Chat replies are off for this call.')
-        post_chat(app, record, text)
+    post_chat(app, record['bot_id'], text)
     return {'bot_id': record['bot_id'], 'sent': text}
 
 
 def cmd_leave(app, args):
     with app.store.lock():
         record = pick_record(app, args.event, ACTIVE)
-        app.service.call('POST', f"/bots/{record['bot_id']}/leave")
+    app.service.call('POST', f"/bots/{record['bot_id']}/leave")
     return {'bot_id': record['bot_id'], 'left': True}
 
 
@@ -809,9 +895,8 @@ def spoken_question(message):
     """A question spoken straight to Hermes. Anyone may have said it, and the answer goes only to the owner by text.
     Only something said as a question counts, so a misheard command or a remark never makes the owner get a text, nor
     does frustration said like one ("what the f---?")."""
-    question = ' '.join(MENTION.sub(' ', str(message.get('text') or '')).split())[:QUESTION_CHARS]
-    asked = question.endswith('?') or meeting_board.QUESTION.match(meeting_board.POLITE.sub('', question))
-    return question if message.get('direct') and asked and not meeting_board.frustrated(question) else None
+    question = meeting_board.question(message.get('text'))
+    return question if message.get('direct') and question and not meeting_board.frustrated(question) else None
 
 
 def voice_minutes(record):
@@ -858,30 +943,33 @@ def addressed(app, message, record):
         return None
     if not ADDRESSED.search(text):
         return None
-    question = ' '.join(MENTION.sub(' ', text).split())[:QUESTION_CHARS]
-    return question or None
+    return meeting_board.bare(text) or None
 
 
-def poll(app, record, messages, chats):
-    """Update a running bot from the service. Queues the chat questions to answer once the state lock is released."""
+def fetch_status(app, record):
+    """A running bot's status from the service, or None when the service no longer knows it. Asked without the state
+    lock, so the panel's commands and the whiteboard never wait on the service."""
     try:
-        status = app.service.call('GET', f"/bots/{record['bot_id']}/status")
+        return app.service.call('GET', f"/bots/{record['bot_id']}/status") or {}
     except ServiceError as exc:
         if exc.status != 404:
             raise
-        lost(app, record, 'bot_not_found')
-        return
-    if (status or {}).get('state') == 'idle':
+        return None
+
+
+def apply_status(app, record, status, messages, chats):
+    """Update a running bot from the status fetch_status got, on a fresh read of its record under the state lock. Asks
+    nothing of the service: returns True when the bot's container should be deleted once the lock is released. Queues
+    the chat questions to answer then too."""
+    if status is None:
+        return lost(app, record, 'bot_not_found')
+    if status.get('state') == 'idle':
         # A started bot is never idle again unless its container restarted, and the recording went with it.
         lost(app, record, 'bot_restarted')
-        try:
-            delete_bot(app, record)
-        except ServiceError:
-            pass
-        return
-    state = PHASE_OF_STATE.get((status or {}).get('state'))
+        return True
+    state = PHASE_OF_STATE.get(status.get('state'))
     if not state:
-        raise ServiceError(0, f"unknown bot state {(status or {}).get('state')!r}")
+        raise ServiceError(0, f"unknown bot state {status.get('state')!r}")
     record.update(changes=status.get('changes') or [], audio_bytes=int(status.get('audio_bytes') or 0),
                   error=status.get('error'))
     if isinstance(status.get('voice'), dict):
@@ -934,8 +1022,7 @@ def poll(app, record, messages, chats):
         chats.extend((record['bot_id'], question) for question in take)
     else:
         record['pending'] = []
-    if state in ('ended', 'failed'):
-        conclude(app, record, state)
+    return conclude(app, record, state) if state in ('ended', 'failed') else False
 
 
 def board_messages(record, fresh):
@@ -963,26 +1050,26 @@ def drive_brain(app, record):
 
 
 def brain_running(app, bot_id):
-    with try_lock(app.store.root / 'locks' / f'brain-{safe_key(bot_id)}.lock') as got:
+    with try_lock(app.store.files(bot_id).lock('brain')) as got:
         return not got
 
 
 def lost(app, record, error):
     """The bot is gone in the middle of the call. The audio copied here as the call went is filed like a call that
-    stopped early; with too little of it, the call failed."""
+    stopped early; with too little of it, the call failed. True when its container should be deleted (conclude)."""
     have = audio_here(app, record['bot_id'])
     admitted = any(c.get('state') == 'in_call' for c in record['changes'])
     if admitted and have >= MIN_AUDIO_BYTES:
         record.update(audio_bytes=have, error='bot_lost')
-        conclude(app, record, 'failed')
-    else:
-        record.update(phase='failed', error=error)
-        shutil.rmtree(app.store.root / 'audio' / safe_key(record['bot_id']), ignore_errors=True)
-        log_voice(app, record)
+        return conclude(app, record, 'failed')
+    record.update(phase='failed', error=error)
+    shutil.rmtree(app.store.files(record['bot_id']).audio, ignore_errors=True)
+    log_voice(app, record)
+    return False
 
 
 def audio_here(app, bot_id):
-    ogg = app.store.root / 'audio' / safe_key(bot_id) / 'call.ogg'
+    ogg = app.store.files(bot_id).audio / 'call.ogg'
     return ogg.stat().st_size if ogg.exists() else 0
 
 
@@ -990,7 +1077,7 @@ def pull_audio(app, bot_id, running=False):
     """Copy the call's audio recorded since the last copy from the bot to here: on each pass while the call runs, so a
     bot lost in the middle loses at most its last few seconds, and the rest once it is over. `running`: only while the
     call is still under way, so a copy taken after filing cannot leave the audio behind."""
-    with locked(app.store.root / 'locks' / f'audio-{safe_key(bot_id)}.lock'):
+    with locked(app.store.files(bot_id).lock('audio')):
         if running and (app.store.bot(bot_id) or {}).get('phase') != 'in_call':
             return
         have = audio_here(app, bot_id)
@@ -1014,21 +1101,32 @@ ROOM_LIFETIME = timedelta(hours=12)
 
 def close_room(app, record):
     """The call is over: the room's final boards are kept here (final_boards), then its board link stops working and the
-    room forgets them. A room that cannot be read stays open, and each tick tries again until it has emptied itself."""
+    room forgets them. A room that cannot be read stays open, and each tick tries again until it has emptied itself.
+    Asks the service, so it runs without the state lock: returns the record's new `room_closed` (True, or 'emptied'),
+    or None to leave the room as it is."""
     if not record.get('board_token') or record.get('room_closed'):
-        return
+        return None
     room = app.service.room(record['board_token'])
     try:
         keep_final_boards(app, record['bot_id'], room.state())
         room.close()
-        record['room_closed'] = True
+        return True
     except board_brain.RoomError:
-        if app.now() >= dt(record['created_at']) + ROOM_LIFETIME:
-            record['room_closed'] = 'emptied'
+        return 'emptied' if app.now() >= dt(record['created_at']) + ROOM_LIFETIME else None
+
+
+def close_finished_room(app, bot_id):
+    """close_room for a finished call, with what it did kept on a fresh read of the record under the state lock."""
+    closed = close_room(app, app.store.bot(bot_id))
+    if closed:
+        with app.store.lock():
+            record = app.store.bot(bot_id)
+            record['room_closed'] = closed
+            app.store.put(record)
 
 
 def final_path(app, bot_id):
-    return app.store.root / 'boards' / safe_key(bot_id) / 'final.json'
+    return app.store.files(bot_id).final
 
 
 def keep_final_boards(app, bot_id, state):
@@ -1095,29 +1193,26 @@ def check_boards(app, bot_id):
 
 
 def conclude(app, record, state):
-    """The call is over: file what the bot heard, or give up when it heard nothing."""
+    """The call is over: file what the bot heard, or give up when it heard nothing. Asks nothing of the service (its room
+    is closed after the state lock is released): True when the bot's container should then be deleted."""
     admitted = any(c.get('state') == 'in_call' for c in record['changes'])
     log_voice(app, record)
     record['ended_at'] = app.now().isoformat()
     record['presenting'] = False
-    close_room(app, record)
     if record.get('boards'):
-        record['boards_dir'] = str(app.store.root / 'boards' / record['bot_id'])
+        record['boards_dir'] = str(app.store.files(record['bot_id']).boards)
     if not admitted or record['audio_bytes'] < MIN_AUDIO_BYTES:
         record['phase'] = 'failed'
         # Too little audio to file; what was copied here during the call goes too.
-        shutil.rmtree(app.store.root / 'audio' / safe_key(record['bot_id']), ignore_errors=True)
+        shutil.rmtree(app.store.files(record['bot_id']).audio, ignore_errors=True)
         # A bot that never got its notice into the chat never recorded.
         untold = (record.get('notice') or {}).get('state') not in (None, 'posted')
         record['error'] = record['error'] if state == 'failed' and record['error'] else (
             'it never got into the call' if not admitted else 'notice_failed' if untold else 'it recorded no audio')
-        try:
-            delete_bot(app, record)
-        except ServiceError:
-            pass
-        return
+        return True
     record['phase'] = 'ended'
     record['call_error'] = record['error'] if state == 'failed' else None
+    return False
 
 
 # The bot's share error when the host lets only the host share (bot/container/zoom-ui.mjs HOST_ONLY).
@@ -1189,7 +1284,7 @@ def tell_board_check(record, messages):
 
 
 def filer_running(app, bot_id):
-    with try_lock(app.store.root / 'locks' / f'filing-{safe_key(bot_id)}.lock') as got:
+    with try_lock(app.store.files(bot_id).lock('filing')) as got:
         return not got
 
 
@@ -1210,35 +1305,77 @@ def drive_filing(app, record):
 
 def fail_filing(app, record, error):
     record.update(phase='failed', error=f'the notes could not be filed ({error})')
-    audio = app.store.root / 'audio' / record['bot_id']
+    audio = app.store.files(record['bot_id']).audio
     if audio.exists():
         record['error'] += f'. The audio is kept in {audio}; `meeting-bot file {record["bot_id"]}` retries.'
     app.store.put(record)
 
 
-def advance(app, record, messages, problems, chats):
+def advance(app, bot_id, messages, problems, chats):
+    """One pass over a call that is not over. The service is only asked with the state lock released, so the panel's
+    commands and the whiteboard never wait on it: the status is fetched, then applied to a fresh read of the record under
+    the lock; leaving, cancelling, deleting and closing the room run after it, and what they did is kept under the lock
+    again. Call it without the state lock held."""
+    record = app.store.bot(bot_id)
     try:
+        leave = cancel = delete = False
+        # A removed bot is checked first: it may have got into the call since the last tick.
         if record['phase'] in ACTIVE:
-            # A removed bot is checked first: it may have got into the call since the last tick.
-            poll(app, record, messages, chats)
-        if record['phase'] == 'in_call' and record.get('cancel'):
-            # Removed during the call: it leaves, and what it recorded so far is filed like any finished call.
-            app.service.call('POST', f"/bots/{record['bot_id']}/leave")
-            record['cancel'] = False
-        elif record['phase'] in ACTIVE and record.get('cancel'):
+            status = fetch_status(app, record)
+            with app.store.lock():
+                record = app.store.bot(bot_id)
+                if record['phase'] in ACTIVE:
+                    delete = apply_status(app, record, status, messages, chats)
+                # Removed during the call: it leaves, and what it recorded so far is filed like any finished call.
+                leave = record['phase'] == 'in_call' and bool(record.get('cancel'))
+                cancel = record['phase'] in ACTIVE and bool(record.get('cancel')) and not leave
+                app.store.put(record)
+        if leave:
+            app.service.call('POST', f"/bots/{bot_id}/leave")
+        elif cancel:
             cancel_bot(app, record)
-            record['phase'] = 'cancelled'
-        if record['phase'] == 'ended':
-            drive_filing(app, record)
-        announce(record, messages)
+        if delete:
+            try:
+                delete_bot(app, record)
+            except ServiceError:
+                pass
+        closed = close_room(app, record) if cancel or record['phase'] not in ACTIVE else None
+        with app.store.lock():
+            record = app.store.bot(bot_id)
+            if leave:
+                record['cancel'] = False
+            if cancel:
+                record['phase'] = 'cancelled'
+            if closed:
+                record['room_closed'] = closed
+            if record['phase'] == 'ended':
+                drive_filing(app, record)
+            announce(record, messages)
+            app.store.put(record)
     except Exception as exc:
         problems.append(f'{label(record)}: {describe(exc)}')
-    finally:
-        app.store.put(record)
 
 
-def reconcile(app, state, messages, problems):
-    """Prune old opt-ins, check the not-yet-joined ones against the calendar, then start any bot that is due."""
+def read_calendar(app, state, problems):
+    """The calendar, for the opt-ins still waiting on their bot, at most every CALENDAR_RECHECK: None when it was not
+    read. A slow calendar read runs without the state lock, so it never holds up the panel."""
+    now = app.now()
+    pending = [entry for entry in app.store.optins().values()
+               if isinstance(entry, dict) and not entry.get('bot_id') and dt(entry['end']) > now]
+    checked = state.get('calendar_checked_at')
+    if not pending or (checked and now - dt(checked) < CALENDAR_RECHECK):
+        return None
+    furthest = max(dt(entry['end']) for entry in pending)
+    try:
+        return app.events(int((furthest + RECHECK_REACH - now).total_seconds() // 60))
+    except Exception as exc:
+        problems.append(f'calendar: {describe(exc)}')
+        return None
+
+
+def reconcile(app, state, messages, events):
+    """Prune old opt-ins, check the not-yet-joined ones against the calendar `events` read_calendar got (when it read
+    them), and return the opt-in keys whose bots should be checked for starting."""
     now, optins = app.now(), app.store.optins()
     for key, entry in list(optins.items()):
         record = app.store.bot(entry['bot_id']) if entry.get('bot_id') else None
@@ -1247,26 +1384,13 @@ def reconcile(app, state, messages, problems):
             del optins[key]
     app.store.put_optins(optins)
     pending = [key for key, entry in optins.items() if not entry.get('bot_id') and dt(entry['end']) > now]
-    checked = state.get('calendar_checked_at')
-    if pending and not (checked and now - dt(checked) < CALENDAR_RECHECK):
-        recheck(app, state, optins, pending, messages, problems)
-    for key in [k for k, e in optins.items() if not e.get('bot_id')]:
-        entry = optins[key]
-        was = entry.get('failures', 0)
-        ensure_bot(app, optins, key)
-        if entry.get('failures', 0) == START_FAILURES_TOLD and was < START_FAILURES_TOLD:
-            messages.append(f"The notetaker could not start for {entry.get('title') or 'a calendar call'}: {entry['error']}. "
-                            'It keeps trying until the call ends.')
+    if pending and events is not None:
+        recheck(app, state, optins, pending, events, messages)
+    return [k for k, e in optins.items() if not e.get('bot_id')]
 
 
-def recheck(app, state, optins, pending, messages, problems):
+def recheck(app, state, optins, pending, events, messages):
     now = app.now()
-    furthest = max(dt(optins[key]['end']) for key in pending)
-    try:
-        events = app.events(int((furthest + RECHECK_REACH - now).total_seconds() // 60))
-    except Exception as exc:
-        problems.append(f'calendar: {describe(exc)}')
-        return
     by_key = {e['key']: e for e in events}
     by_id = {e['event_id']: e for e in events if e.get('event_id')}
     state['calendar_checked_at'] = now.isoformat()
@@ -1311,7 +1435,8 @@ def forget_call(app, record):
     """Removes every copy of one finished call: its board room is emptied and its container stopped, then its record,
     chat log, audio (with the copies made during the call), whiteboards and final boards, logs, voice-usage line and
     calendar opt-in go.
-    Returns False, keeping the record so the next tick tries again, when the service cannot be reached."""
+    Returns False, keeping the record so the next tick tries again, when the service cannot be reached. The service is
+    asked without the state lock, and the files go under it, so call it without the lock held."""
     bot_id = record['bot_id']
     if record.get('board_token') and not record.get('room_closed'):
         try:
@@ -1324,12 +1449,19 @@ def forget_call(app, record):
         delete_bot(app, record)
     except ServiceError:
         return False
-    root, key = app.store.root, safe_key(bot_id)
-    for path in (root / 'chat-logs' / f'{key}.jsonl', call_log(app, bot_id, 'brain'), call_log(app, bot_id, 'filing'),
-                 *(root / 'locks' / f'{kind}-{key}.lock' for kind in ('chat', 'brain', 'audio', 'filing', 'board'))):
-        path.unlink(missing_ok=True)
-    for folder in ('audio', 'boards'):
-        shutil.rmtree(root / folder / key, ignore_errors=True)
+    with app.store.lock():
+        forget_files(app, bot_id)
+    return True
+
+
+def forget_files(app, bot_id):
+    """Every file of one call, under the state lock."""
+    files = app.store.files(bot_id)
+    for path in files.all()[:-1]:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
     keep_voice_usage(app, lambda line: line.get('bot_id') != bot_id)
     # A calendar call's opt-in keeps the event (title, link) with the bot it started; with the bot forgotten, it goes too,
     # and no bot is started for it again.
@@ -1337,8 +1469,7 @@ def forget_call(app, record):
     kept = {key: entry for key, entry in optins.items() if entry.get('bot_id') != bot_id}
     if len(kept) < len(optins):
         app.store.put_optins(kept)
-    (root / 'bots' / f'{key}.json').unlink(missing_ok=True)
-    return True
+    files.record.unlink(missing_ok=True)
 
 
 def keep_voice_usage(app, keep):
@@ -1366,7 +1497,8 @@ def prune(app):
     for record in app.store.bots():
         if record['phase'] in TERMINAL and dt(record['created_at']) < cutoff and not forget_call(app, record):
             break
-    keep_voice_usage(app, lambda line: not line.get('ended_at') or dt(line['ended_at']) >= cutoff)
+    with app.store.lock():
+        keep_voice_usage(app, lambda line: not line.get('ended_at') or dt(line['ended_at']) >= cutoff)
     for name in ('brain.log', 'filing.log'):
         path = app.store.root / name
         if path.exists() and path.stat().st_mtime < cutoff.timestamp():
@@ -1390,12 +1522,13 @@ def answer_chats(app, chats):
             continue
         with app.store.lock():
             record = app.store.bot(bot_id)
-            if record and record['phase'] == 'in_call' and chat_enabled(app, record):
-                texts.append(f'You asked Hermes in {label(record)}: {question}\n{reply}')
-                try:
-                    post_chat(app, record, SENT_NOTE)
-                except ServiceError:
-                    pass
+            speak = bool(record and record['phase'] == 'in_call' and chat_enabled(app, record))
+        if speak:
+            texts.append(f'You asked Hermes in {label(record)}: {question}\n{reply}')
+            try:
+                post_chat(app, bot_id, SENT_NOTE)
+            except ServiceError:
+                pass
     return texts
 
 
@@ -1444,26 +1577,30 @@ def follower_running(app):
 def check(app):
     """One full pass over the opt-ins and calls. Returns what the owner should be told, as one text ('' for nothing)."""
     messages, problems, chats = [], [], []
+    # Only this pass writes the tick state, so it is read once here and written at the end.
+    state = app.store.tick_state()
+    events = read_calendar(app, state, problems)
     with app.store.lock():
-        state = app.store.tick_state()
-        reconcile(app, state, messages, problems)
-        for record in app.store.bots():
-            if record['phase'] not in TERMINAL:
-                advance(app, record, messages, problems, chats)
-            else:
-                announce_once(app, record, messages)
-            if record['phase'] not in ACTIVE and record.get('board_token') and not record.get('room_closed'):
-                # A room that could not be read when its call ended: its final boards are kept, then it is closed.
-                close_room(app, record)
-                app.store.put(record)
-        forget_forgotten(app)
-        prune(app)
-        problem = '; '.join(problems) or None
-        if problem and problem != state.get('last_error'):
-            messages.append(f'The meeting notetaker check hit a problem: {problem}')
-        state['last_error'] = problem
+        due_keys = reconcile(app, state, messages, events)
+    for key in due_keys:
+        ensure_bot(app, key, messages=messages)
+    for record in app.store.bots():
+        if record['phase'] not in TERMINAL:
+            advance(app, record['bot_id'], messages, problems, chats)
+            continue
+        with app.store.lock():
+            announce_once(app, app.store.bot(record['bot_id']), messages)
+        # A room that could not be read when its call ended: its final boards are kept, then it is closed.
+        close_finished_room(app, record['bot_id'])
+    forget_forgotten(app)
+    prune(app)
+    problem = '; '.join(problems) or None
+    if problem and problem != state.get('last_error'):
+        messages.append(f'The meeting notetaker check hit a problem: {problem}')
+    state['last_error'] = problem
+    with app.store.lock():
         app.store.put_tick_state(state)
-        recording = [r['bot_id'] for r in app.store.bots() if r['phase'] == 'in_call']
+    recording = [r['bot_id'] for r in app.store.bots() if r['phase'] == 'in_call']
     pull_running_audio(app, recording)
     messages.extend(answer_chats(app, chats))
     return '\n'.join(messages)
@@ -1473,12 +1610,11 @@ def look(app):
     """A quick look between full checks: a calendar call's bot that is due now, a bot let in or gone, a call taken off
     the panel, the chat questions. Problems wait for the next full check, which reports them once."""
     messages, chats = [], []
-    with app.store.lock():
-        start_due(app)
-        for record in app.store.bots():
-            if record['phase'] in ACTIVE:
-                advance(app, record, messages, [], chats)
-        recording = [r['bot_id'] for r in app.store.bots() if r['phase'] == 'in_call']
+    start_due(app)
+    for record in app.store.bots():
+        if record['phase'] in ACTIVE:
+            advance(app, record['bot_id'], messages, [], chats)
+    recording = [r['bot_id'] for r in app.store.bots() if r['phase'] == 'in_call']
     pull_running_audio(app, recording)
     return '\n'.join(messages + answer_chats(app, chats))
 
@@ -1486,10 +1622,10 @@ def look(app):
 def start_due(app):
     """Start the bot of each calendar call that is due and has not been tried yet, on the second. One that failed is
     tried again by the full check each minute, which also tells the owner."""
-    optins = app.store.optins()
-    for key, entry in list(optins.items()):
-        if not entry.get('bot_id') and not entry.get('failures'):
-            ensure_bot(app, optins, key)
+    with app.store.lock():
+        keys = [key for key, entry in app.store.optins().items() if not entry.get('bot_id') and not entry.get('failures')]
+    for key in keys:
+        ensure_bot(app, key)
 
 
 def watching(app):
@@ -1535,7 +1671,7 @@ def take_outbox(app):
 # a bot that dies mid-call still leaves every board for the notes.
 
 def board_files(app, bot_id, n):
-    folder = app.store.root / 'boards' / safe_key(bot_id)
+    folder = app.store.files(bot_id).boards
     return folder / f'board-{n}.png', folder / f'board-{n}.excalidraw'
 
 
@@ -1603,7 +1739,7 @@ def say_in_call(app, bot_id, text):
 
 
 def board_lock(app, bot_id):
-    return locked(app.store.root / 'locks' / f'board-{safe_key(bot_id)}.lock')
+    return locked(app.store.files(bot_id).lock('board'))
 
 
 def make_brain(app, bot_id):
@@ -1619,7 +1755,7 @@ def make_brain(app, bot_id):
 
 def cmd_brain(app, args):
     """The whiteboard process for one call (started by the tick). Runs until the call is over."""
-    with try_lock(app.store.root / 'locks' / f'brain-{safe_key(args.bot_id)}.lock') as got:
+    with try_lock(app.store.files(args.bot_id).lock('brain')) as got:
         if not got:
             return ''
         return make_brain(app, args.bot_id).run()
@@ -1641,13 +1777,9 @@ def cmd_board(app, args):
             try:
                 # Each text is its own command, and so its own undo step.
                 result = board_brain.run_command(room, app.model(app.store.root), state, text,
-                                                 cmd=f'text-{secrets.token_hex(4)}', any_text=True)
+                                                 cmd=f'text-{secrets.token_hex(4)}')
             finally:
-                # The call's whiteboard process reads this to know its next command's boards are out of date.
-                with app.store.lock():
-                    current = app.store.bot(record['bot_id'])
-                    current['room_written'] = max(int(current.get('room_written') or 0), room.seq)
-                    app.store.put(current)
+                board_brain.note_room_written(app.store, record['bot_id'], room.seq)
     except ValueError as exc:
         raise Usage(str(exc)) from None
     except board_brain.RoomError as exc:
@@ -1703,7 +1835,8 @@ def save_chat_log(app, record):
         {'sender': 'Hermes', 'text': m['text'], 'at': m['at'], 'from_bot': True} for m in record['said']]
     if rows:
         rows.sort(key=lambda m: str(m.get('at') or ''))
-        path = private_dir(app.store.root / 'chat-logs') / (record['bot_id'] + '.jsonl')
+        path = app.store.files(record['bot_id']).chat_log
+        private_dir(path.parent)
         atomic_write(path, ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
 
 
@@ -1730,7 +1863,7 @@ def kept_boards(app, record):
 
 
 def send_boards(app, record, sid):
-    """Hand the whiteboards to a recorder session: board-<n>.png and .excalidraw, and boards.json naming them with each
+    """Hand the whiteboards to a Hereby session: board-<n>.png and .excalidraw, and boards.json naming them with each
     board's text, action items and decisions (meeting_board.board_text), which meeting processing files into the
     meeting's notes."""
     listed = []
@@ -1760,7 +1893,7 @@ def file_call(app, record):
             pass
         delete_bot(app, record)
         # The audio copied here during the call is not needed.
-        shutil.rmtree(app.store.root / 'audio' / safe_key(bot_id), ignore_errors=True)
+        shutil.rmtree(app.store.files(bot_id).audio, ignore_errors=True)
         # The call's notes are Hereby's recording: forgetting that session forgets what was kept here.
         return 'mac', mac
     work = app.store.audio_dir(bot_id)
@@ -1803,14 +1936,14 @@ def file_call(app, record):
 
 def cmd_file(app, args):
     bot_id = safe_key(args.bot_id)
-    with try_lock(app.store.root / 'locks' / f'filing-{bot_id}.lock') as got:
+    with try_lock(app.store.files(bot_id).lock('filing')) as got:
         if not got:
             return {'bot_id': bot_id, 'filing': 'already running'}
         with app.store.lock():
             record = app.store.bot(bot_id)
             if not record:
                 raise Usage(f'Unknown bot {bot_id}.')
-            if record['phase'] == 'failed' and (app.store.root / 'audio' / bot_id).exists():
+            if record['phase'] == 'failed' and app.store.files(bot_id).audio.exists():
                 # A manual retry of a call whose audio was kept.
                 record.update(phase='ended', error=None, filing=None)
                 app.store.put(record)

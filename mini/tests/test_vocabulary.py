@@ -104,3 +104,22 @@ def test_schedule_events_list_the_attendees_besides_the_user(root, now, hermes, 
     saved = {e['key']: e for e in read_json(root / 'schedule.json')['events']}
     assert saved['evt-1']['people'] == ['Lee Park', 'Priya Shah', 'jo']
     assert saved['evt-2']['people'] == ['Dana Whitfield']
+
+
+def test_meeting_notes_setting_is_where_briefs_find_past_meetings(tmp_path, monkeypatch):
+    import types
+    import live_meeting_brief
+    import lml_settings
+    vault, project_map = write_vault(tmp_path)
+    notes = tmp_path / 'Call notes'
+    atomic_write(notes / '2026-10-05 0900 Elsewhere.md', '---\ndate: 2026-10-05\npeople: ["[[Kay Porter]]"]\n---\n')
+    default = load_vault(vault, project_map)
+    moved = load_vault(vault, project_map, notes)
+    assert [p.path.name for p in moved.meetings] == ['2026-10-05 0900 Elsewhere.md']
+    assert [p.path for p in moved.people] == [p.path for p in default.people] and len(default.meetings) == 2
+    # Production briefs pass the setting through.
+    monkeypatch.setattr(live_meeting_brief, 'collectors', lambda path: types.SimpleNamespace(
+        collect_events=None, normalize_attendees=None, event_key=None, parse_event_dt=None, extract_terms=None,
+        collect_gmail_context=None))
+    settings = lml_settings.Settings(vault=vault, project_map=project_map, meeting_notes=notes)
+    assert [p.path for p in Sources.production(settings).vault().meetings] == [p.path for p in moved.meetings]

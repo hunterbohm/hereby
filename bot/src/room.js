@@ -37,6 +37,8 @@ const EDITS = [20, 5];
 const ROOM_EDITS = [60, 10];
 // Pointer moves from one address (a moving pointer sends about 20 a second), and every message from one address.
 const POINTERS = [25, 25];
+// Pointer moves from everyone in the room together: each is sent to every other socket.
+const ROOM_POINTERS = [100, 100];
 const MESSAGES = [80, 40];
 // Sockets opened from one address, and in the room from anywhere.
 const CONNECTS = [12, 0.2];
@@ -129,6 +131,7 @@ export class BoardRoom extends DurableObject {
     this.clients = new Map();
     this.now = () => Date.now();
     this.roomEdits = new Budget(ROOM_EDITS, this.now());
+    this.roomPointers = new Budget(ROOM_POINTERS, this.now());
     this.roomConnects = new Budget(ROOM_CONNECTS, this.now());
     this.steps = 0;
     ctx.blockConcurrencyWhile(async () => {
@@ -583,7 +586,7 @@ export class BoardRoom extends DurableObject {
     if (!board) return { ok: false, error: `there is no board ${number}` };
     if (by !== 'hermes' && HERMES_ONLY(op)) return { ok: false, error: 'only Hermes draws custom pictures' };
     const result = apply(board, op);
-    if (result.error) return { ok: false, error: result.error };
+    if (result.error) return { ok: false, error: result.error, ...(result.code ? { code: result.code } : {}) };
     if (op.op === 'sketch') return this.drawn(n, op, result, { cmd });
     if (result.same) return { ok: true, changed: [], what: '', same: true };
     const step = this.remember(key, n);
@@ -718,7 +721,8 @@ export class BoardRoom extends DurableObject {
     const name = str(msg.name, 40).trim() || 'Guest';
     const now = this.now();
     if (msg.t === 'pointer') {
-      if (!who.client.pointers.take(now)) return;
+      // Like edits, the room's budget is charged only for a move the address's allows.
+      if (!who.client.pointers.take(now) || !this.roomPointers.take(now)) return;
       if (msg.gone) return this.broadcast({ t: 'pointer', id: who.id, gone: true }, { hermes: false, except: ws });
       // On the lists a pointer is the item it is on, and its board (ids are only unique on one board, and two boards can
       // be on screen), which every page can find whatever its layout.
@@ -744,7 +748,8 @@ export class BoardRoom extends DurableObject {
     }
     if (!result.ok) {
       try {
-        ws.send(JSON.stringify({ t: 'refused', ref: str(msg.ref, 40), error: result.error }));
+        ws.send(JSON.stringify({ t: 'refused', ref: str(msg.ref, 40), error: result.error,
+          ...(result.code ? { code: result.code } : {}) }));
       } catch {
         this.drop(ws);
       }

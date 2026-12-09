@@ -184,7 +184,11 @@ def update_once(
         detail = f'{type(exc).__name__}: {str(exc)[:200]}'
 
     if not ok:
-        git(repo, 'reset', '--hard', before)
+        reset = git(repo, 'reset', '--hard', before)
+        if reset.returncode != 0:
+            # The checkout is left on the broken commit: say so, rather than that it was rolled back.
+            return 1, (f'rollback of {target[:10]} to {before[:10]} FAILED, checkout left at {target[:10]}: '
+                       f'{(reset.stderr or reset.stdout).strip()[:160]}; update failed because {detail}')
         if run_install:
             try:
                 runner(['sh', str(repo / 'mini' / 'install.sh')], cwd=repo, timeout=120)

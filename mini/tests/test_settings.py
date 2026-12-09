@@ -1,3 +1,4 @@
+import json
 import tomllib
 from pathlib import Path
 
@@ -104,6 +105,20 @@ def test_the_notetaker_notice_is_read_and_has_no_default_here(tmp_path):
     notice = "Hi, I'm Sam's AI notetaker. I'm recording and transcribing this call for Sam's notes."
     assert load(write(tmp_path, f'notetaker_notice = "{notice}"\n')).notetaker_notice == notice
     assert Settings().notetaker_notice is None, 'without it, the bot service posts its own neutral notice'
+
+
+def test_the_shared_cases_give_the_same_answers_as_the_mac(tmp_path):
+    cases = json.loads((REPO / 'mac/Tests/LMLCoreTests/Fixtures/settings.cases.json').read_text(encoding='utf-8'))['cases']
+    assert len(cases) > 20
+    for case in cases:
+        expected = case.get('python', case['error'])
+        file = write(tmp_path, case['toml'])
+        if expected is None:
+            load(file)
+            continue
+        with pytest.raises(SettingsError) as raised:
+            load(file)
+        assert str(raised.value) == f"{file}: {expected['field']} {expected['problem']}", case['name']
 
 
 def test_a_file_that_is_not_toml_names_the_file(tmp_path):

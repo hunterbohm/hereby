@@ -18,32 +18,6 @@ final class RecorderSession: Identifiable {
         case failed(String)
     }
 
-    /// Live help for this recording, one answer at a time.
-    enum LiveHelpState: Equatable {
-        case idle
-        /// Asked; nothing back yet.
-        case asking(AskKind)
-        /// The Mac's answer so far.
-        case streaming(AskKind, text: String)
-        /// `onDevice` when this iPhone answered ("On iPhone") instead of the Mac.
-        case answered(AskKind, text: String, onDevice: Bool)
-        case failed(AskKind, String)
-
-        var kind: AskKind? {
-            switch self {
-            case .idle: nil
-            case .asking(let kind), .streaming(let kind, _), .answered(let kind, _, _), .failed(let kind, _): kind
-            }
-        }
-
-        var isBusy: Bool {
-            switch self {
-            case .asking, .streaming: true
-            case .idle, .answered, .failed: false
-            }
-        }
-    }
-
     nonisolated let id: String
     var recording: LocalRecording
     private(set) var phase: Phase = .starting
@@ -67,12 +41,12 @@ final class RecorderSession: Identifiable {
     let brief: [String]
     let owed: [String]
 
-    /// Set by the app store, which answers live help (`AppStore.askLiveHelp`).
-    var liveHelpState: LiveHelpState = .idle
-    var liveHelpTask: Task<Void, Never>?
-    var liveHelpGeneration = 0
-    var onAskLiveHelp: (@MainActor (AskKind, String) -> Void)?
+    /// Live help for this recording, one answer at a time.
+    var liveHelpState: AskState<AskKind> { liveHelp.state }
+    /// Set by the app store, which answers live help: the Mac through Hereby Relay, else this iPhone.
+    var answerLiveHelp: (@MainActor (PhoneAsk, [String], (String) -> Void) async -> (text: String, onDevice: Bool))?
 
+    private let liveHelp = AskRunner<AskKind>()
     private let engine: any RecordingEngine
     private let audioURL: URL
     private let persist: (LocalRecording) throws -> Void
@@ -177,18 +151,17 @@ final class RecorderSession: Identifiable {
     /// Asks for live help: what to say, a recap, their questions, the numbers, or a free question. A new ask replaces
     /// the one before.
     func askLiveHelp(kind: AskKind, question: String = "") {
-        guard let onAskLiveHelp else {
-            liveHelpState = .failed(kind, "Live help isn't available here.")
+        guard let answerLiveHelp else {
+            liveHelp.fail(kind, "Live help isn't available here.")
             return
         }
-        onAskLiveHelp(kind, question)
+        let request = PhoneAsk(kind: kind, question: question, sid: id, key: meetingKey, lines: recentLines())
+        let brief = brief + owed.map { "You owe: \($0)" }
+        liveHelp.run(kind) { progress in await answerLiveHelp(request, brief, progress) }
     }
 
     func dismissLiveHelp() {
-        liveHelpGeneration &+= 1
-        liveHelpTask?.cancel()
-        liveHelpTask = nil
-        liveHelpState = .idle
+        liveHelp.clear()
     }
 
     /// The newest lines heard, oldest first, as live help sends them, with what is being said right now last.
@@ -204,7 +177,7 @@ final class RecorderSession: Identifiable {
     /// Stops the microphone and returns the finished recording once persisted to disk. Throws if saving fails so the
     /// sheet stays open and notes/transcript are never silently discarded.
     func finish() async throws -> LocalRecording? {
-        liveHelpTask?.cancel()
+        liveHelp.cancel()
         heartbeat?.cancel()
         pendingSave?.cancel()
         guard phase == .recording || phase == .paused(bySystem: true) || phase == .paused(bySystem: false) || phase == .stopped else {

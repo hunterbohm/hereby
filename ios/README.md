@@ -24,11 +24,18 @@ cd ios && xcodegen generate
 xcodebuild -project Hereby.xcodeproj -scheme Hereby -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
+To run on an iPhone, sign with your own Apple team: set `HEREBY_TEAM_ID` to your Team ID (Xcode › Settings › Accounts,
+or developer.apple.com › Membership) before `xcodegen generate`. A Simulator build needs no team.
+
+```sh
+HEREBY_TEAM_ID=ABCDE12345 xcodegen generate
+```
+
 `HerebyCore` seals exactly what `hereby-review/web/box.mjs` seals. The tests open boxes that file made. To also have
 `hereby-review`'s own reader accept an answer sealed here, build that repo and point the tests at it:
 
 ```sh
-HEREBY_REVIEW_REPO=~/code/products/hereby-review swift test --package-path ios/HerebyCore
+HEREBY_REVIEW_REPO=/path/to/hereby-review swift test --package-path ios/HerebyCore
 ```
 
 ## See every screen without a Mac

@@ -2,6 +2,7 @@
 // board room is reached, and the API opens a call's room before its bot starts. Run: node --test bot/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { register } from 'node:module';
 
 register(`data:text/javascript,${encodeURIComponent(`
@@ -209,4 +210,84 @@ test("a bot that stops for any reason turns its call's board link off, once", as
   assert.equal(reached.length, 4);
   await bot.onStop();
   assert.equal(reached.length, 4, 'once the link is off, never again');
+});
+
+const BOARD = new URL('../public/board/', import.meta.url);
+const boardFile = (name) => readFileSync(new URL(name, BOARD), 'utf8');
+
+// Every file the board page loads from /board/: its <script> and <link> files, and every module board.mjs and
+// canvas.mjs import, followed through the modules they import.
+function pageFiles() {
+  const names = new Set();
+  for (const [, path] of boardFile('index.html').matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="\/board\/([^"]+)"/g)) {
+    names.add(path);
+  }
+  const walked = new Set();
+  const walk = (name) => {
+    if (walked.has(name)) return;
+    walked.add(name);
+    names.add(name);
+    for (const [, path] of boardFile(name).matchAll(/\bimport\s*(?:[^'"();]*?\bfrom\s*)?\(?\s*['"](\.\.?\/[^'"]+)['"]/g)) {
+      const resolved = new URL(path, new URL(name, 'https://x/board/')).pathname;
+      assert.match(resolved, /^\/board\/[^/]+$/, `${name} imports ${path} from outside /board/`);
+      walk(resolved.slice('/board/'.length));
+    }
+  };
+  walk('board.mjs');
+  walk('canvas.mjs');
+  return names;
+}
+
+test("the board page's code is served by name, without a list to keep up; index.html and anything else are not", async () => {
+  const served = [];
+  const { env } = rig();
+  env.ASSETS = { fetch: async (request) => {
+    const name = new URL(request.url).pathname.replace(/^\/board\//, '');
+    served.push(name);
+    return existsSync(new URL(name, BOARD)) ? new Response(boardFile(name)) : new Response('', { status: 404 });
+  } };
+  const get = (path) => worker.fetch(new Request(`https://bots.example${path}`), env);
+  const wanted = new Set([...readdirSync(BOARD).filter((name) => name !== 'index.html'), ...pageFiles()]);
+  assert.ok(wanted.has('board.mjs') && wanted.has('scene.mjs') && wanted.has('env.js') && wanted.has('blocks.css'));
+  for (const name of wanted) {
+    const answer = await get(`/board/${name}`);
+    assert.equal(answer.status, 200, `/board/${name} is served`);
+    assert.equal(served.at(-1), name);
+  }
+  const refused = ['/board/index.html', '/board/INDEX.HTML', '/board/../board/index.html', '/board/%2e%2e/src/index.js',
+    '/board/..%2fsrc%2findex.js', '/board/sub/board.mjs', '/board/board.mjs.map', '/board/notes.json', '/board/x.html',
+    '/board/board.mjs%00.js', '/board/', '/board'];
+  const before = served.length;
+  for (const path of refused) {
+    const answer = await get(path);
+    assert.ok([401, 404].includes(answer.status), `${path} is refused, not ${answer.status}`);
+  }
+  assert.equal(served.length, before, 'no refused path reached the assets');
+});
+
+test("the page's CSP lets in only the pinned scripts it loads from jsDelivr, its fonts, and Excalidraw's own files", async () => {
+  const { get } = rig();
+  const csp = Object.fromEntries((await get('/b/')).headers.get('content-security-policy').split('; ')
+    .map((d) => { const [name, ...sources] = d.split(' '); return [name, sources]; }));
+  const allows = (directive, url) => csp[directive].some((s) => s === url || (s.endsWith('/') && url.startsWith(s)));
+  const scripts = [...boardFile('index.html').matchAll(/<script\b[^>]*\bsrc="(https:[^"]+)"/g),
+    ...boardFile('canvas.mjs').matchAll(/'(https:[^']+\.js)'/g)].map(([, url]) => url);
+  assert.equal(scripts.length, 4);
+  for (const url of scripts) assert.ok(allows('script-src', url), `script-src allows ${url}`);
+  for (const bare of ['https://cdn.jsdelivr.net', 'https://cdn.jsdelivr.net/', 'https://cdn.jsdelivr.net/npm/', 'https:', '*']) {
+    assert.ok(!csp['script-src'].includes(bare), `script-src does not allow ${bare}`);
+  }
+  assert.ok(!allows('script-src', 'https://cdn.jsdelivr.net/npm/evil@1.0.0/x.js'));
+  assert.ok(!allows('script-src', 'https://cdn.jsdelivr.net/npm/@excalidraw/excalidraw@0.17.7/dist/excalidraw.production.min.js'));
+  // Excalidraw loads its chunks and fonts from the path env.js gives it.
+  const assets = boardFile('env.js').match(/EXCALIDRAW_ASSET_PATH = '([^']+)'/)[1];
+  assert.ok(allows('script-src', `${assets}excalidraw-assets/vendor-677e88ca78c86bddf13d.js`));
+  assert.ok(allows('font-src', `${assets}excalidraw-assets/Virgil.woff2`));
+  assert.ok(allows('connect-src', `${assets}excalidraw-assets/Virgil.woff2`));
+  const fonts = [...boardFile('index.html').matchAll(/url\((https:[^)]+\.woff2)\)/g)].map(([, url]) => url);
+  assert.ok(fonts.length > 0);
+  for (const url of fonts) {
+    assert.ok(allows('font-src', url), `font-src allows ${url}`);
+    assert.ok(allows('connect-src', url), `connect-src allows ${url}, which blocks.mjs fetches for an exported picture`);
+  }
 });

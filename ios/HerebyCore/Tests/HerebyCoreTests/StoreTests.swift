@@ -9,7 +9,7 @@ import Testing
 
     @Test func aRecordingSurvivesReopeningTheStore() throws {
         let store = try LocalRecordingStore(directory: directory)
-        var recording = try store.begin(title: "Coffee with Dana", startedAt: start)
+        var recording = try begin(store, title: "Coffee with Dana", startedAt: start)
         recording.notes = "- deposit is 25%"
         recording.marks = [SessionMark(t: 12, at: Timestamp.utc(start.addingTimeInterval(12)), note: "")]
         recording.lines = [SessionLine(t0: 1, t1: 3, text: "Hello.")]
@@ -22,15 +22,15 @@ import Testing
 
     @Test func recordingsListNewestFirst() throws {
         let store = try LocalRecordingStore(directory: directory)
-        let older = try store.begin(title: "Older", startedAt: start)
-        let newer = try store.begin(title: "Newer", startedAt: start.addingTimeInterval(3600))
+        let older = try begin(store, title: "Older", startedAt: start)
+        let newer = try begin(store, title: "Newer", startedAt: start.addingTimeInterval(3600))
         #expect(store.recordings.map(\.id) == [newer.id, older.id])
         #expect(try LocalRecordingStore(directory: directory).recordings.map(\.title) == ["Newer", "Older"])
     }
 
     @Test func aCrashMidRecordingKeepsWhatWasSavedAndQueuesIt() throws {
         let crashed = try LocalRecordingStore(directory: directory)
-        let id = try crashed.begin(title: "Cut short", startedAt: start).id
+        let id = try begin(crashed, title: "Cut short", startedAt: start).id
         try crashed.update(id) { $0.duration = 42; $0.notes = "- half a thought" }
         let reopened = try LocalRecordingStore(directory: directory)
         let recovered = try #require(reopened.recording(id))
@@ -40,9 +40,22 @@ import Testing
         #expect(reopened.retryQueue().map(\.id) == [id])
     }
 
+    @Test func aFullDiskAfterACrashStillOpensTheStoreAndSettlesInMemory() throws {
+        let crashed = try LocalRecordingStore(directory: directory)
+        let id = try begin(crashed, title: "Cut short", startedAt: start).id
+        try crashed.update(id) { $0.duration = 42 }
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
+        let reopened = try LocalRecordingStore(directory: directory)
+        #expect(reopened.recording(id)?.sync == .pendingSync)
+        #expect(reopened.recording(id)?.endedAt == start.addingTimeInterval(42))
+        #expect(reopened.retryQueue().map(\.id) == [id])
+    }
+
     @Test func unclosedLinearPCMCafAudioRemainsReadableAfterAbruptExit() throws {
         let store = try LocalRecordingStore(directory: directory)
-        let id = try store.begin(title: "Killed mid-call", startedAt: start).id
+        let id = try begin(store, title: "Killed mid-call", startedAt: start).id
         let liveURL = store.audioURL(for: id)
         #expect(liveURL.pathExtension == "caf")
         let settings: [String: Any] = [
@@ -68,7 +81,7 @@ import Testing
 
     @Test func anUploadThatNeverAnsweredGoesBackInTheQueue() throws {
         let store = try LocalRecordingStore(directory: directory)
-        let id = try store.begin(title: "Mid upload", startedAt: start).id
+        let id = try begin(store, title: "Mid upload", startedAt: start).id
         try store.update(id) { $0.sync = .syncing; $0.endedAt = start.addingTimeInterval(10) }
         #expect(store.retryQueue().isEmpty)
         #expect(try LocalRecordingStore(directory: directory).retryQueue().map(\.id) == [id])
@@ -78,7 +91,7 @@ import Testing
         let store = try LocalRecordingStore(directory: directory)
         let states: [LocalRecording.SyncState] = [.failed("offline"), .synced, .pendingSync, .recording, .syncing]
         let ids = try states.enumerated().map { index, state in
-            let id = try store.begin(title: "r\(index)", startedAt: start.addingTimeInterval(Double(index))).id
+            let id = try begin(store, title: "r\(index)", startedAt: start.addingTimeInterval(Double(index))).id
             try store.update(id) { $0.sync = state }
             return id
         }
@@ -88,7 +101,7 @@ import Testing
 
     @Test func aFailedUploadKeepsItsReasonAndCanSucceedLater() throws {
         let store = try LocalRecordingStore(directory: directory)
-        let id = try store.begin(title: "Flaky", startedAt: start).id
+        let id = try begin(store, title: "Flaky", startedAt: start).id
         try store.update(id) { $0.sync = .failed("No connection") }
         let reopened = try LocalRecordingStore(directory: directory)
         #expect(reopened.recording(id)?.sync == .failed("No connection"))
@@ -98,23 +111,31 @@ import Testing
 
     @Test func deletingRemovesTheRecordingAndItsAudioAndCanRepeat() throws {
         let store = try LocalRecordingStore(directory: directory)
-        let id = try store.begin(title: "Gone", startedAt: start).id
+        let id = try begin(store, title: "Gone", startedAt: start).id
         try Data("audio".utf8).write(to: store.audioURL(for: id))
-        #expect(store.hasAudio(id))
+        #expect(store.existingAudioURL(for: id) == store.audioURL(for: id))
         try store.delete(id)
         try store.delete(id)
-        #expect(!store.hasAudio(id) && store.recordings.isEmpty)
+        #expect(store.existingAudioURL(for: id) == nil && store.recordings.isEmpty)
         #expect(try LocalRecordingStore(directory: directory).recordings.isEmpty)
     }
 
     @Test func aFileThatIsNotARecordingIsLeftAloneAndTheRestStillLoad() throws {
         let store = try LocalRecordingStore(directory: directory)
-        try store.begin(title: "Good", startedAt: start)
+        try begin(store, title: "Good", startedAt: start)
         let stray = directory.appendingPathComponent("stray.json")
         try Data("{".utf8).write(to: stray)
         #expect(try LocalRecordingStore(directory: directory).recordings.map(\.title) == ["Good"])
         #expect(FileManager.default.fileExists(atPath: stray.path))
     }
+}
+
+/// A new recording, saved as `RecorderSession` saves one when the microphone starts.
+@discardableResult
+private func begin(_ store: LocalRecordingStore, title: String, startedAt: Date) throws -> LocalRecording {
+    let fresh = LocalRecording(title: title, startedAt: startedAt)
+    try store.save(fresh)
+    return fresh
 }
 
 @Suite struct KeychainStoreTests {

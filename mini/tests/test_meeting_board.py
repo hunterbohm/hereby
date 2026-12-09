@@ -2,13 +2,16 @@
 the whiteboard process that carries out a call's board commands from its board room (each edit sent as the model
 finishes it, captions, the picture and file kept, the boards filed with the notes). Against the fake bot service and a
 stand-in model; no real model, no real call."""
+import ast
 import json
+import re
 import shutil
 import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -401,6 +404,44 @@ def test_a_change_that_names_a_board_goes_to_that_board():
     assert meeting_board.board_for('Hermes, add a new board for marketing', boards) is None
     assert meeting_board.board_for('Hermes, add a step to board 9', boards) is None
     assert [meeting_board.board_name(b) for b in boards] == ['Q1 launch', 'Pricing', 'Design hire', 'Open questions']
+
+
+# Which board a change goes to, and whether it comes on screen first: (n, show, the name said when two are on screen).
+
+def test_a_change_goes_to_the_board_it_names_and_puts_it_on_screen_when_it_is_not():
+    state = {'boards': four_boards(), 'current': 2, 'view': {'mode': 'one'}}
+    assert meeting_board.board_to_change('Hermes, add a risk to the hiring board', state) == (3, True, None)
+    assert meeting_board.board_to_change('Hermes, on board 2, add annual pricing', state) == (2, False, None)
+    assert meeting_board.board_to_change('Hermes, add a risk', state) == (2, False, None)
+
+
+def test_a_correction_goes_to_the_board_of_the_change_it_is_about():
+    state = {'boards': four_boards(), 'current': 2, 'view': {'mode': 'one'}}
+    last = {'board': 1, 'blocks': ['b1'], 'text': 'draw a circle.'}
+    assert meeting_board.board_to_change("Hermes, that's not a circle.", state, last) == (1, True, None)
+    # Not a correction, or no word of the last change, or a last board gone: the one on screen.
+    assert meeting_board.board_to_change('Hermes, add a risk', state, last) == (2, False, None)
+    assert meeting_board.board_to_change("Hermes, that's not a circle.", state) == (2, False, None)
+    assert meeting_board.board_to_change("Hermes, that's not a circle.", state, {**last, 'board': 9}) == (2, False, None)
+
+
+def test_a_change_to_one_of_two_side_by_side_leaves_the_screen_and_names_the_board():
+    state = {'boards': four_boards(), 'current': 3, 'view': {'mode': 'split', 'boards': [1, 3]}}
+    assert meeting_board.board_to_change('Hermes, add a risk', state) == (3, False, 'Design hire')
+    assert meeting_board.board_to_change('Hermes, on board 1, add a goal', state) == (1, False, 'Q1 launch')
+    # A board not among the two comes on screen alone.
+    assert meeting_board.board_to_change('Hermes, on board 2, add annual pricing', state) == (2, True, None)
+
+
+def test_a_change_after_stop_sharing_puts_the_board_last_shown_back_on_screen():
+    state = {'boards': four_boards(), 'current': None, 'last': 2}
+    assert meeting_board.board_to_change('Hermes, add a risk', state) == (2, True, None)
+
+
+def test_a_change_with_every_board_on_screen_puts_its_board_on_screen_alone():
+    state = {'boards': four_boards(), 'current': 2, 'view': {'mode': 'all'}}
+    assert meeting_board.board_to_change('Hermes, add a risk', state) == (2, True, None)
+    assert meeting_board.board_to_change('Hermes, add a risk to the hiring board', state) == (3, True, None)
 
 
 def test_the_model_is_taught_the_kinds_and_told_the_date():
@@ -1526,8 +1567,11 @@ def test_a_custom_picture_shows_as_it_comes_then_whole_and_is_kept_for_the_notes
 
 
 def test_a_custom_picture_asked_for_again_or_undone_stops_without_a_word():
-    for error in ('that picture was asked for again since', 'there is no picture arch'):
-        room = PictureRoom(answer=lambda op, error=error: {'ok': False, 'error': error})
+    # The room's code, then the words a room from before the code gives.
+    for answer in ({'ok': False, 'error': 'refused', 'code': 'stale_drawing'},
+                   {'ok': False, 'error': 'that picture was asked for again since'},
+                   {'ok': False, 'error': 'there is no picture arch'}):
+        room = PictureRoom(answer=lambda op, answer=answer: answer)
         job = {'id': 'arch', 'n': 1, 'nonce': 'd1', 'title': 'Pay', 'brief': 'x', 'previous': None}
         assert board_brain.draw_sketch(room, Painter(SVG), job, clock=ticking(2)) == 'replaced'
         assert len(room.msgs) == 1 and not [m for m in room.msgs if m['t'] == 'caption']
@@ -1597,11 +1641,11 @@ def test_a_block_sent_again_as_it_is_is_not_said_and_alone_says_no_change():
     block = ('block', {'id': 'k', 'type': 'stats', 'title': 'Key numbers'})
     room = PictureRoom(answer=same)
     board_brain.run_command(room, Says(block, ('item', {'id': 'nrr', 'block': 'k', 'target': '110%'})), state,
-                            'Hermes, put on the board that the net retention target is 110', cmd='c1', any_text=True)
+                            'Hermes, put on the board that the net retention target is 110', cmd='c1')
     assert [m['detail'] for m in room.msgs if m['t'] == 'caption' and m['state'] == 'done'] == [
         'Changed “Net retention”: target 110%']
     room = PictureRoom(answer=same)
-    board_brain.run_command(room, Says(block), state, 'Hermes, put the key numbers on the board', cmd='c2', any_text=True)
+    board_brain.run_command(room, Says(block), state, 'Hermes, put the key numbers on the board', cmd='c2')
     assert [m['detail'] for m in room.msgs if m['t'] == 'caption' and m['state'] == 'done'] == ['No change']
 
 
@@ -1833,17 +1877,17 @@ def test_a_picture_the_model_draws_itself_needs_no_stand_in(monkeypatch):
     room = PictureRoom(answer=lambda op: {'ok': True, **({'block': op['title']} if op['op'] == 'block' else {})})
     model = Says(('block', {'id': 'conflict', 'type': 'timeline', 'title': 'Israeli–Palestinian conflict'}),
                  ('item', {'id': 'e1', 'block': 'conflict', 'text': 'UN partition plan', 'when': '1947'}))
-    board_brain.run_command(room, model, state, 'Hermes, can you show the visualization of Palestine and Israel?', cmd='c1',
-                            any_text=True)
+    board_brain.run_command(room, model, state, 'Hermes, can you show the visualization of Palestine and Israel?',
+                            cmd='c1')
     ops = [m['op'] for m in room.msgs if m['t'] == 'op']
     assert [op['op'] for op in ops] == ['block', 'item', 'title'] and ops[-1]['text'] == 'Israeli–Palestinian conflict'
     # A request that names nothing to draw, with nothing made, is said again as before.
     room = PictureRoom()
     with pytest.raises(ValueError, match='Say it again'):
-        board_brain.run_command(room, Says(), state, 'Hermes, draw it.', cmd='c2', any_text=True)
+        board_brain.run_command(room, Says(), state, 'Hermes, draw it.', cmd='c2')
     # Nor is a picture made up for a correction with nothing drawn to correct and nothing named.
     with pytest.raises(ValueError, match='Say it again'):
-        board_brain.run_command(PictureRoom(), Says(), state, 'Hermes, try again.', cmd='c3', any_text=True)
+        board_brain.run_command(PictureRoom(), Says(), state, 'Hermes, try again.', cmd='c3')
 
 
 class Turns(Says):
@@ -1864,7 +1908,7 @@ def test_a_block_asked_to_see_and_left_empty_is_filled_in():
     model = Turns([('block', {'id': 'refunds', 'type': 'flow', 'title': 'Refund process'})],
                   [('item', {'id': 's1', 'block': 'refunds', 'text': 'Customer asks'}),
                    ('item', {'id': 's2', 'block': 'refunds', 'text': 'Support checks the order'})])
-    result = board_brain.run_command(room, model, state, 'Hermes, draw a flow chart for refunds.', cmd='c1', any_text=True)
+    result = board_brain.run_command(room, model, state, 'Hermes, draw a flow chart for refunds.', cmd='c1')
     (first, _), (second, board) = model.asked
     assert first == 'Hermes, draw a flow chart for refunds.'
     assert second == ('draw a flow chart for refunds. (the flow “Refund process” (id refunds) is up but empty: add what goes '
@@ -1877,7 +1921,7 @@ def test_a_block_asked_to_see_and_left_empty_is_filled_in():
                                                                      ('item', {'id': 's1', 'block': 'r', 'text': 'Ask'})]]),
                         ('Hermes, add a risks list.', [[('block', {'id': 'risks', 'type': 'list', 'title': 'Risks'})]])):
         model = Turns(*turns)
-        board_brain.run_command(PictureRoom(), model, state, said, cmd='c2', any_text=True)
+        board_brain.run_command(PictureRoom(), model, state, said, cmd='c2')
         assert len(model.asked) == 1
 
 
@@ -1886,7 +1930,7 @@ def test_a_block_said_to_be_wrong_is_asked_for_again_when_the_model_makes_no_edi
                 'items': [{'id': 'e1', 'text': 'UN partition plan', 'when': '1946'}]}
     room = PictureRoom(blocks=[timeline])
     model = Turns([], [('item', {'id': 'e1', 'block': 'conflict', 'text': 'UN partition plan', 'when': '1947'})])
-    result = board_brain.run_command(room, model, room.state(), 'Hermes, try again.', cmd='c1', any_text=True,
+    result = board_brain.run_command(room, model, room.state(), 'Hermes, try again.', cmd='c1',
                                      last={'board': 1, 'blocks': ['conflict'], 'text': 'show a timeline of the conflict.'})
     assert model.asked[1][0] == ('try again. (the change before this one was "show a timeline of the conflict.", which drew '
                                  'conflict) (the timeline “Key events” (id conflict) came out wrong: fix it now with block '
@@ -1895,8 +1939,7 @@ def test_a_block_said_to_be_wrong_is_asked_for_again_when_the_model_makes_no_edi
     # With no word of the last change (a Hermes that started over), it is the last block on the board.
     model = Turns([], [])
     with pytest.raises(ValueError, match='Say it again'):
-        board_brain.run_command(PictureRoom(blocks=[timeline]), model, room.state(), 'Hermes, try again.', cmd='c2',
-                                any_text=True)
+        board_brain.run_command(PictureRoom(blocks=[timeline]), model, room.state(), 'Hermes, try again.', cmd='c2')
     assert 'the timeline “Key events” (id conflict) came out wrong' in model.asked[1][0]
 
 
@@ -1905,7 +1948,7 @@ def test_a_correction_the_model_makes_itself_redraws_on_the_same_block(monkeypat
                         lambda target, args, kwargs, daemon: type('T', (), {'start': lambda self: None})())
     room = PictureRoom(blocks=[{'id': 'circle', 'type': 'sketch', 'title': 'Circle', 'brief': 'A circle', 'svg': SVG, 'items': []}])
     model = Says(('sketch', {'id': 'circle', 'brief': 'A true circle, round'}))
-    result = board_brain.run_command(room, model, room.state(), "Hermes, that's not a circle.", cmd='c1', any_text=True,
+    result = board_brain.run_command(room, model, room.state(), "Hermes, that's not a circle.", cmd='c1',
                                      last={'board': 1, 'blocks': ['circle'], 'text': 'draw a circle.'})
     assert model.asked == ["""that's not a circle. (the change before this one was "draw a circle.", which drew circle)"""]
     ops = [m['op'] for m in room.msgs if m['t'] == 'op']
@@ -1947,3 +1990,47 @@ def test_putting_both_boards_side_by_side_without_naming_them_splits_the_two_rec
                    'Hermes, put these two boards side by side.'):
         got = meeting_board.navigate(phrase, boards, current=2, recent=[2, 1])
         assert got is not None and got.get('split') == [2, 1] and got.get('n') == 2, (phrase, got)
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('Hey Hermes, what did we decide?', 'what did we decide?'),
+    ('Hermes, how much is the budget', 'how much is the budget'),
+    ('ok @Hermes: did Lee send the deck?', 'did Lee send the deck?'),
+    ('Hey Hermes, add a goal', None),
+    ('Hermes', None),
+])
+def test_a_question_to_hermes_is_read_without_the_name_or_a_greeting(text, expected):
+    assert meeting_board.question(text) == expected
+    assert meeting_bot.spoken_question({'text': text, 'direct': True}) == expected
+    assert meeting_bot.spoken_question({'text': text, 'direct': False}) is None
+
+
+def js_constants(path):
+    """Each `export const NAME = [...]` or `{...}` literal of strings and numbers in a board module, as Python values."""
+    found = {}
+    for name, literal in re.findall(r'^export const (\w+) = ([\[{].*?[\]}]);', path.read_text(), re.M | re.S):
+        try:
+            found[name] = ast.literal_eval(re.sub(r'([{,]\s*)(\w+):', r"\1'\2':", literal))
+        except (ValueError, SyntaxError):
+            continue
+    return found
+
+
+def test_the_board_vocabulary_matches_the_board_room():
+    board = Path(__file__).resolve().parents[2] / 'bot' / 'public' / 'board'
+    js = {**js_constants(board / 'kinds.mjs'), **js_constants(board / 'model.mjs')}
+    for name in ('TYPES', 'STYLES', 'KINDS', 'LEVELS', 'SHAPES', 'STATUSES', 'QUADRANTS', 'TRENDS'):
+        assert list(getattr(meeting_board, name)) == js[name], name
+    for name in ('LIMITS', 'CHARS'):
+        mine = getattr(meeting_board, name)
+        assert mine == {key: js[name][key] for key in mine}, name
+    # The model is told the room's limits in words.
+    limits = meeting_board.LIMITS
+    assert (f"At most {limits['blocks']} blocks, {limits['items']} items in a block, {limits['allItems']} items in all, "
+            f"{limits['columns']} columns in a table or chart, {limits['sketches']} sketches.") in ' '.join(meeting_board.SYSTEM.split())
+    # The tools offer exactly the room's values.
+    block, item = (next(t for t in meeting_board.TOOLS if t['name'] == n)['input_schema']['properties'] for n in ('block', 'item'))
+    assert (block['type']['enum'], block['style']['enum'], block['kind']['enum']) == (js['TYPES'], js['STYLES'], js['KINDS'])
+    assert item['shape']['enum'] == js['SHAPES'] and item['quadrant']['enum'] == js['QUADRANTS']
+    assert (item['level']['enum'], item['status']['enum'], item['trend']['enum']) == (
+        [*js['LEVELS'], ''], [*js['STATUSES'], ''], [*js['TRENDS'], ''])

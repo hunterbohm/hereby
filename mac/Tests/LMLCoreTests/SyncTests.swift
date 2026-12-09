@@ -33,6 +33,7 @@ actor MiniStub: ProcessRunner {
     private(set) var heartbeats: [Data] = []
     private(set) var calls: [Call] = []
     private(set) var bytesWritten = 0
+    private(set) var cancels = 0
     private var failing: [String: Int] = [:]
     private var held: CheckedContinuation<Void, Never>?
     private var holding = false
@@ -80,7 +81,7 @@ actor MiniStub: ProcessRunner {
         calls.append(Call(name: name, arguments: arguments, input: input, status: output.status))
         return output
     }
-    func cancel() async { release() }
+    func cancel() async { cancels += 1; release() }
 
     private func size(_ value: Int) -> Data { Data(#"{"size": \#(value)}"#.utf8) }
     private func receive(_ arguments: [String], _ input: Data) -> ProcessOutput {
@@ -354,6 +355,19 @@ struct SyncProtocolTests {
         try await outbox.tick(at: at(1))
         #expect(try await outbox.tombstones()[sid]?.acked == true)
         #expect(await mini.done[sid] == nil)
+    }
+    @Test func forgettingASessionWithNothingInFlightLeavesAnotherSessionsTransferAlone() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        try f.meta(.closed, version: 2); try f.write("a\n")
+        let mini = MiniStub(); let outbox = Outbox(paths: f.paths, mini: Mini(host: "mini"), runner: mini)
+        await mini.holdReceives()
+        let transfer = Task { try await outbox.tick(at: at(0)) }
+        await mini.waitForHeldReceive()
+        await outbox.cancelSession("20261013-200000-b4c2")
+        #expect(await mini.cancels == 0)
+        await mini.release()
+        _ = try await transfer.value
+        #expect(await mini.done[sid] == 2)
     }
     @Test func testRootCommandsCarryTheRemoteTestRoot() async throws {
         let f = try Fixture(test: true); defer { f.cleanup() }

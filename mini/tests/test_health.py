@@ -195,3 +195,14 @@ def test_malformed_live_file_still_counts_a_live_session(root, now):
     path = make_session(root, now)
     atomic_write(path / 'live.json', [])
     assert check(root, now) == ''
+
+
+def test_an_unexpected_failure_exits_1_and_texts_nothing(monkeypatch, capsys):
+    import live_meeting_health
+
+    def broken(*args, **kwargs):
+        raise OSError('PRIVATE')
+    monkeypatch.setattr(live_meeting_health, 'check', broken)
+    monkeypatch.setattr('sys.argv', ['live-meeting-health'])
+    assert live_meeting_health.main() == 1
+    assert capsys.readouterr() == ('', 'Hereby health check failed (OSError).\n')

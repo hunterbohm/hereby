@@ -62,7 +62,7 @@ struct LocalModeTests {
         _ = blank.withUnsafeBytes { pwrite(fd, $0.baseAddress, blank.count, 0) }
         var times = [info.st_atimespec, info.st_mtimespec]
         _ = futimens(fd, &times); close(fd)
-        #expect(Outbox.stamp(file) == [Int(info.st_ino), Int(info.st_size), Int(info.st_mtimespec.tv_sec), Int(info.st_mtimespec.tv_nsec)])
+        #expect(Outbox.fileStamp(file) == [Int(info.st_ino), Int(info.st_size), Int(info.st_mtimespec.tv_sec), Int(info.st_mtimespec.tv_nsec)])
         try await outbox.tick(at: at(2), force: true)
         #expect(await runner.recorded().count == 1)
         #expect(local.printed.all.count == 1)

@@ -41,7 +41,7 @@ def python_filing_states():
 
 
 def test_session_states_match_the_mac_app():
-    swift = swift_cases('Models.swift', 'public enum State: String, Codable, Sendable { case active')
+    swift = swift_cases('C1Contract.swift', 'public enum State: String, Codable, Sendable { case active')
     # 'active' is the only open state the mini tests for (lml_common.Session.is_live); the rest end a session.
     assert "!= 'active'" in Path(lml_common.__file__).read_text()
     assert swift == {'active'} | set(lml_status.ENDED)

@@ -28,7 +28,8 @@ public enum PushError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// Sends a finished session to the mini over contracts C2 (receive at offset 0, so resends converge) and C3 (done signal).
+/// Sends a finished session to the mini with `live-meeting-receive` (each file from offset 0, so a resend converges),
+/// then tells it the session ended with `live-meeting-done`.
 public struct Pusher: Sendable {
     public enum Delivery: Sendable, Equatable { case received, forgotten }
     public enum Signal: Sendable, Equatable { case done, stale, forgotten }
@@ -37,7 +38,7 @@ public struct Pusher: Sendable {
     public init(runner: any CommandRunner) { self.runner = runner }
 
     public func send(sid: String, directory: URL) async throws -> Delivery {
-        guard SessionBuilder.validID(sid) else { throw PushError.invalidSID }
+        guard SessionID.isValid(sid) else { throw PushError.invalidSID }
         for file in ["transcript.jsonl", "meta.json"] {
             let data = try Data(contentsOf: directory.appendingPathComponent(file))
             let result = try await runner.run(["live-meeting-receive", sid, file, "0"], stdin: data)
@@ -55,7 +56,7 @@ public struct Pusher: Sendable {
     }
 
     public func signalDone(sid: String, transcriptBytes: Int) async throws -> Signal {
-        guard SessionBuilder.validID(sid) else { throw PushError.invalidSID }
+        guard SessionID.isValid(sid) else { throw PushError.invalidSID }
         let result = try await runner.run(["live-meeting-done", sid, String(transcriptBytes)], stdin: Data())
         switch result.status {
         case 0: return .done
@@ -67,8 +68,6 @@ public struct Pusher: Sendable {
 }
 
 public struct SSHRunner: CommandRunner {
-    public static let sshOptions = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-                                    "-o", "ControlMaster=auto", "-o", "ControlPersist=120"]
     public let controlPath: URL
     public let host: String
     public let executable: URL
@@ -79,7 +78,7 @@ public struct SSHRunner: CommandRunner {
 
     /// Remote words are a validated sid, fixed file names, and integers, so joining them needs no shell quoting.
     public func arguments(_ remote: [String]) -> [String] {
-        Self.sshOptions + ["-o", "ControlPath=\"\(controlPath.path)\"", host, remote.joined(separator: " ")]
+        SSHOptions.with(controlPath: controlPath) + [host, remote.joined(separator: " ")]
     }
 
     public func run(_ remote: [String], stdin: Data) async throws -> CommandResult {

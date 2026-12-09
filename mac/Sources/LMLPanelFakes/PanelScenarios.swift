@@ -195,6 +195,13 @@ public enum PanelScenarios {
         point("idle-mics-forget", at: .absent("Shure MV7+"), mics: unplugged())
         await add("idle-mics-one", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics([builtInMic]))
         await add("idle-mics-none", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics([]))
+        // The one mic the order names is unplugged and nothing else is connected: the list still opens to forget it.
+        let loneAbsent = { mics([], settings: "mic_order = [\"Shure MV7+\"]\n") }
+        await add("idle-mics-one-absent", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: loneAbsent())
+        await add("idle-mics-one-absent-open", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: loneAbsent()) { _, store in
+            store.homeOpened = [.mic]
+        }
+        point("idle-mics-one-absent-forget", at: .absent("Shure MV7+"), mics: loneAbsent())
         await add("idle-mics-error", RecorderSnapshot(feed: idleFeed), now: idleNow, mics: mics(settings: "mic_order = [\"Shure MV7+\"\n"))
         await add("idle-connecting", RecorderSnapshot(), now: idleNow)
         await add("idle-empty", RecorderSnapshot(feed: FeedBuilder.feed(at: idleNow)), now: idleNow)

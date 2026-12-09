@@ -26,6 +26,14 @@ TYPES = ('list', 'flow', 'timeline', 'chart', 'table', 'matrix', 'mindmap', 'sta
 STYLES = ('bar', 'line', 'stacked', 'donut', 'pie', 'heatmap')
 KINDS = ('notes', 'goals', 'risks', 'actions', 'decisions', 'pros', 'cons')
 LEVELS = ('high', 'medium', 'low')
+SHAPES = ('step', 'decision', 'start', 'end')
+STATUSES = ('done', 'now', 'next', 'late')
+QUADRANTS = ('tl', 'tr', 'bl', 'br')
+TRENDS = ('up', 'down', 'flat')
+# The room's limits and lengths this file and its prompt rely on (model.mjs LIMITS and CHARS; test_meeting_board checks
+# they match).
+LIMITS = {'blocks': 6, 'items': 12, 'allItems': 48, 'columns': 5, 'sketches': 2}
+CHARS = {'id': 24, 'svg': 20000}
 COMMAND_CHARS = 500
 EMPTY = {'v': 2, 'title': 'Whiteboard', 'blocks': []}
 
@@ -206,6 +214,14 @@ def spoken(text):
 def bare(text):
     """The command without the call's mention of Hermes, on one line."""
     return ' '.join(MENTION.sub(' ', GREETING.sub('', str(text or ''))).split()).strip(' ,:')[:COMMAND_CHARS]
+
+
+def question(text):
+    """What `text` asks Hermes when it is a question, without the name or a greeting ("Hey Hermes, what did we decide?"
+    is "what did we decide?"); None when it is not one: it ends in "?" or opens like a question after any "can you" or
+    "please"."""
+    command = bare(text)
+    return command if command and (command.endswith('?') or QUESTION.match(POLITE.sub('', command))) else None
 
 
 def intent(text, has_board, views=True):
@@ -445,6 +461,10 @@ def _spoken(name):
     return ' '.join(words) or _clean_name(name)
 
 
+class NoBoard(Exception):
+    """A board number said that the call does not have."""
+
+
 def navigate(text, boards, current=None, view=None, recent=()):
     """Which boards to put on screen for `text`, given the call's boards, the one the next change goes to (`current`), how
     they are on screen (`view`, model.mjs fitView) and those on screen lately, latest first (`recent`). One of:
@@ -454,6 +474,13 @@ def navigate(text, boards, current=None, view=None, recent=()):
       {'rename': n, 'title': text}   board n renamed
       {'error': words}               a request about the screen that cannot be done, said so on the board
     each with 'detail', the words for the board's status bar, or None when `text` is no such request."""
+    try:
+        return _navigate(text, boards, current, view, recent)
+    except NoBoard as missing:
+        return {'error': f'There is no whiteboard {missing.args[0]} in this call.'}
+
+
+def _navigate(text, boards, current, view, recent):
     command = POLITE.sub('', bare(text)).strip(' .!')
     count = len(boards or [])
     if not command or not count:
@@ -468,13 +495,16 @@ def navigate(text, boards, current=None, view=None, recent=()):
         return {'show': n, 'detail': detail}
 
     def pick(said, loose=False):
-        """Board n for a name or number said, (n, sure); (None, False) for none. `loose`: only a sure name counts."""
+        """Board n for a name or number said, (n, sure); (None, False) for none. `loose`: only a sure name counts.
+        Raises NoBoard for a number past the last board."""
         said = _clean_name(said)
         if not said or NOT_A_NAME.search(said) or EDITS.match(said):
             return None, False
         number = _board_number(said, count)
         if number:
-            return (number, True) if 1 <= number <= count else (-number, True)
+            if not 1 <= number <= count:
+                raise NoBoard(number)
+            return number, True
         return find_board(said, boards, recent, loose=loose)
 
     renamed = RENAME.match(command)
@@ -483,7 +513,7 @@ def navigate(text, boards, current=None, view=None, recent=()):
         n = current
         if renamed.group('which'):
             n, _ = pick(renamed.group('which'))
-            if not n or n < 0:
+            if not n:
                 return {'error': f'No board is called “{_spoken(renamed.group("which"))}”. Say one of: '
                                  + ', '.join(names) + '.'}
         if not title:
@@ -507,8 +537,6 @@ def navigate(text, boards, current=None, view=None, recent=()):
         found = []
         for piece in pieces:
             n, _ = pick(piece)
-            if n and n < 0:
-                return {'error': f'There is no whiteboard {-n} in this call.'}
             if n and n not in found:
                 found.append(n)
         if pieces and not found:
@@ -546,8 +574,6 @@ def navigate(text, boards, current=None, view=None, recent=()):
     just = JUST.match(command)
     if just:
         n, sure = pick(just.group('name'), loose=not re.search(_BOARDISH + r'\s*$', just.group('name'), re.I))
-        if n and n < 0:
-            return {'error': f'There is no whiteboard {-n} in this call.'}
         return one(n, just.group('name'), sure) if n else None
 
     go = GO.match(command)
@@ -560,8 +586,6 @@ def navigate(text, boards, current=None, view=None, recent=()):
         # ("show how the refund works"), so it counts only when it plainly names one.
         explicit = bool(re.search(_BOARDISH + r'\s*$', name, re.I))
         n, sure = pick(name, loose=not explicit)
-        if n and n < 0:
-            return {'error': f'There is no whiteboard {-n} in this call.'}
         if n:
             return one(n, name, sure)
         if explicit and not NOT_A_NAME.search(name) and not EDITS.match(_clean_name(name)):
@@ -571,8 +595,6 @@ def navigate(text, boards, current=None, view=None, recent=()):
     the_one = THE_ONE.match(command)
     if the_one:
         n, sure = pick(the_one.group('name'), loose=the_one.group('name').lower().endswith('one'))
-        if n and n < 0:
-            return {'error': f'There is no whiteboard {-n} in this call.'}
         return one(n, the_one.group('name'), sure) if n else None
     return None
 
@@ -599,6 +621,25 @@ def board_for(text, boards, recent=()):
         if n:
             return n
     return None
+
+
+def board_to_change(text, state, last=None):
+    """Which board a change goes to, and how it gets on screen, for the call's boards as they are (`state`, as
+    board_brain.run_command takes it) and what the change before it did (`last`: {'board': n, ...}). A change goes to the
+    board `text` names ("add a risk to the hiring board"), else, for a correction ("that's not a circle"), to the board of
+    the change it is about, else to the one on screen (of two side by side, the one changed last; after "stop sharing",
+    the one last shown). Returns (n, show, where): `show` when board n must first come on screen, alone, to be changed
+    there; `where`, its name for the status bar, when it is one of two side by side, which stay as they are. For a call
+    with a board on screen or last shown; with none, n is None."""
+    boards, current = state.get('boards') or [], state.get('current')
+    shown = current or state.get('last')
+    view = state.get('view') or {'mode': 'one'}
+    n = board_for(text, boards, state.get('recent') or ()) or (
+        last['board'] if correction(text) and last and 1 <= int(last.get('board') or 0) <= len(boards) else shown)
+    split = (view.get('boards') or []) if view.get('mode') == 'split' else []
+    if n in split:
+        return n, False, board_name(boards[n - 1])
+    return n, n != current or view.get('mode') == 'all', None
 
 
 def template(text, has_board=False):
@@ -677,7 +718,7 @@ def corners(op, said):
         level = lambda q: (('low' if q[1] == 'l' else 'high'), ('high' if q[0] == 't' else 'low'))
     else:
         return op
-    return {**op, 'quadrants': {q: CORNERS[level(q)] for q in ('tl', 'tr', 'bl', 'br')}}
+    return {**op, 'quadrants': {q: CORNERS[level(q)] for q in QUADRANTS}}
 
 
 def sentence(done, started=None, refused=0):
@@ -866,7 +907,7 @@ def _block_lines(block):
         x, y = block.get('x') or {}, block.get('y') or {}
         where = {'tl': (y.get('high'), x.get('low')), 'tr': (y.get('high'), x.get('high')),
                  'bl': (y.get('low'), x.get('low')), 'br': (y.get('low'), x.get('high'))}
-        for q in ('tl', 'tr', 'bl', 'br'):
+        for q in QUADRANTS:
             inside = [_line(i['text']) for i in items if i.get('quadrant') == q]
             if not inside:
                 continue
@@ -956,44 +997,24 @@ def board_text(board):
 
 
 def board_text_v1(board):
-    """A board from before blocks as text for the meeting notes, as board_text().
-    The markdown has one bold line per section with its items under it: an action item with its owner (or "no owner")
-    and due date, a risk with its level; a flow's or timeline's arrows follow as "A → B". Empty sections are left out."""
-    sections = [s for s in (board or {}).get('sections') or [] if isinstance(s, dict)]
+    """A board from before blocks as text for the meeting notes, as board_text(): each section reads as a list block of
+    its kind (an action item with its owner, or "no owner", and due date; a risk with its level), and a flow's or
+    timeline's arrows follow as "A → B". Empty sections are left out."""
+    board = board or {}
+    sections = [s for s in board.get('sections') or [] if isinstance(s, dict)]
+    text = board_text({'recap': board.get('recap'), 'blocks': [
+        {'type': 'list', 'kind': s.get('kind'), 'title': s.get('title'), 'items': s.get('notes')} for s in sections]})
     names = {}
     for section in sections:
         names[section.get('id')] = section.get('title')
         for note in section.get('notes') or []:
             names[note.get('id')] = note.get('text')
-    lines, actions, decisions = [], [], []
-    for section in sections:
-        notes = [n for n in section.get('notes') or [] if isinstance(n, dict) and str(n.get('text') or '').strip()]
-        if not notes:
-            continue
-        kind = section.get('kind')
-        lines += ['' if lines else None, f'**{_line(section.get("title") or "Notes")}**']
-        for note in notes:
-            text = _line(note['text'])
-            owner, due = _line(note.get('owner')), _line(note.get('due'))
-            if (board or {}).get('recap') and RECAP_MORE.match(_plain(note['text'])):
-                lines.append(f'- {text}')
-                continue
-            if kind == 'actions':
-                lines.append(f'- {text}: {owner or "no owner"}' + (f', due {due}' if due else ''))
-                actions.append({'text': _plain(note['text']), 'owner': _plain(note.get('owner')) or None,
-                                'due': _plain(note.get('due')) or None})
-                continue
-            extra = [w for w in (LEVEL_WORDS.get(note.get('level')), owner, f'due {due}' if due else '') if w]
-            lines.append(f'- {text}' + (f' ({", ".join(extra)})' if extra else ''))
-            if kind == 'decisions':
-                decisions.append(_plain(note['text']))
-    arrows = [a for a in (board or {}).get('arrows') or [] if isinstance(a, dict) and a.get('from') in names
-              and a.get('to') in names]
+    arrows = [a for a in board.get('arrows') or [] if isinstance(a, dict) and a.get('from') in names and a.get('to') in names]
     if arrows:
-        lines += ['' if lines else None, '**Arrows**']
-        lines += [f'- {_line(names[a["from"]])} → {_line(names[a["to"]])}' + (f' ({_line(a["label"])})' if a.get('label') else '')
-                  for a in arrows]
-    return {'markdown': '\n'.join(line for line in lines if line is not None), 'actions': actions, 'decisions': decisions}
+        lines = ['**Arrows**', *(f'- {_line(names[a["from"]])} → {_line(names[a["to"]])}'
+                                 + (f' ({_line(a["label"])})' if a.get('label') else '') for a in arrows)]
+        text['markdown'] = '\n'.join([text['markdown'], '', *lines] if text['markdown'] else lines)
+    return text
 
 
 # Requests that rebuild the board rather than add to it: the stronger model makes these.
@@ -1150,9 +1171,9 @@ TOOLS = [
          'owner': {'type': 'string', 'description': "list of actions: who owns it"},
          'due': {'type': 'string', 'description': 'list of actions: when it is due'},
          'level': {'type': 'string', 'enum': [*LEVELS, ''], 'description': "list of risks: how serious"},
-         'shape': {'type': 'string', 'enum': ['step', 'decision', 'start', 'end'], 'description': 'flow, swimlane'},
+         'shape': {'type': 'string', 'enum': list(SHAPES), 'description': 'flow, swimlane'},
          'when': {'type': 'string', 'description': 'timeline: its date or period'},
-         'status': {'type': 'string', 'enum': ['done', 'now', 'next', 'late', ''], 'description': 'timeline, roadmap'},
+         'status': {'type': 'string', 'enum': [*STATUSES, ''], 'description': 'timeline, roadmap'},
          'value': {'type': ['number', 'string'], 'description': 'chart, funnel: its number; stats: the number as said'},
          'lane': {'type': 'string', 'description': 'roadmap, swimlane: the team, person or system it belongs to'},
          'start': {'type': 'string', 'description': 'roadmap: when it starts, as said ("Jan", "March 15", "Q3")'},
@@ -1162,10 +1183,10 @@ TOOLS = [
                     'description': 'stats: the values for the last few periods, oldest first'},
          'cells': {'type': 'object', 'description': "table: each option's score (1-5) or words, by column id; chart: "
                                                     "each series' number, by column id"},
-         'quadrant': {'type': 'string', 'enum': ['tl', 'tr', 'bl', 'br'], 'description': 'matrix'},
+         'quadrant': {'type': 'string', 'enum': list(QUADRANTS), 'description': 'matrix'},
          'parent': {'type': 'string', 'description': 'mindmap: the id of the item it hangs off; tree: the one above it'},
          'note': {'type': 'string', 'description': 'stats: a short line under the number; tree: a short role'},
-         'trend': {'type': 'string', 'enum': ['up', 'down', 'flat', ''], 'description': 'stats'}},
+         'trend': {'type': 'string', 'enum': [*TRENDS, ''], 'description': 'stats'}},
          'required': ['id']}},
     {'name': 'link', 'description': "Draw an arrow between two steps of a flow or a swimlane, beyond their order: a "
                                     "branch or a loop, with a short label.",
@@ -1194,8 +1215,7 @@ def today_line(today=None):
 
 # How each model runs. Haiku, for every command but a rebuild, with thinking off: on real meeting commands it drew the
 # same edits as with thinking at low effort, and its first edit came sooner and steadier (0.94 s median, 1.26 s worst,
-# against 1.17 s and 3.18 s). Sonnet, for a rebuild, thinks at low effort. Measured 2026-11-21, ~/research/
-# hermes-dynamic-board/results/probe-meeting-commands.jsonl.
+# against 1.17 s and 3.18 s). Sonnet, for a rebuild, thinks at low effort. Measured 2026-11-21 on real meeting commands.
 SETTINGS = {'claude-haiku-5-5': {'thinking': {'type': 'disabled'}},
             'claude-sonnet-5-5': {'output_config': {'effort': 'low'}}}
 
@@ -1222,23 +1242,33 @@ def compact(board):
     return json.dumps(shown, ensure_ascii=False, separators=(',', ':'))
 
 
+def sse(lines, keepalive=False):
+    """The events of a server-sent event stream, as dicts, from its lines (bytes or text); one whose data is not a JSON
+    object is skipped. With `keepalive`, each comment line (the server's keep-alive) gives None, so a reader can look
+    around between events."""
+    data = []
+    for raw in lines:
+        line = (raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw).rstrip('\r\n')
+        if line.startswith('data:'):
+            data.append(line[5:].strip())
+        elif line.startswith(':'):
+            if keepalive:
+                yield None
+        elif not line and data:
+            try:
+                event = json.loads('\n'.join(data))
+            except ValueError:
+                event = None
+            data = []
+            if isinstance(event, dict):
+                yield event
+
+
 def edits(lines):
     """Each finished tool call in a streamed Messages API reply, as (name, input), from its server-sent event lines.
     A call is yielded the moment its block ends, while the model is still writing the next one."""
-    blocks, data = {}, []
-    for raw in lines:
-        line = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
-        line = line.rstrip('\r\n')
-        if line.startswith('data:'):
-            data.append(line[5:].strip())
-            continue
-        if line or not data:
-            continue
-        try:
-            event = json.loads('\n'.join(data))
-        except ValueError:
-            event = {}
-        data = []
+    blocks = {}
+    for event in sse(lines):
         kind = event.get('type')
         if kind == 'error':
             raise ValueError(str((event.get('error') or {}).get('message') or 'the model stopped')[:200])
@@ -1261,7 +1291,7 @@ def edits(lines):
 # in the background while the block shows that it is being drawn (board_brain.draw_sketch). The board room keeps only
 # the shapes and words it allows (bot/public/board/svg.mjs) and the page shows it as an image, which cannot run anything.
 SKETCH_SIZE = (1000, 520)
-SKETCH_CHARS = 20000
+SKETCH_CHARS = CHARS['svg']
 SKETCH_SYSTEM = """You draw one custom picture for a whiteboard shared on screen in a live video call, for what no \
 ready-made chart fits: how a system's parts talk to each other, a one-off diagram, a sketch of an idea. Reply with one \
 <svg> element and nothing else: no words before or after it, no code fence.
@@ -1330,7 +1360,7 @@ and colors, and move as little as you can to make room. Then check the picture a
 missing or goes to the wrong box is drawn right. To mark a link, draw that arrow again as one whole path from box to \
 box in its own color (dashed if asked); its words sit beside it on the small white rect, clear of every box."""
 
-# Measured 2026-11-22 (~/research/hermes-rich-visuals/results/probe-sketch/): see SKETCH_MODEL in board_brain.py.
+# Measured 2026-11-22: see SKETCH_MODEL in board_brain.py.
 SKETCH_SETTINGS = {'claude-haiku-5-5': {'thinking': {'type': 'disabled'}},
                    'claude-sonnet-5-5': {'thinking': {'type': 'between_tools'}},
                    'claude-opus-5-5': {'output_config': {'effort': 'low'}}}
@@ -1355,19 +1385,7 @@ def sketch_request(title, brief, model, previous=None, shows=None, max_tokens=60
 def text_deltas(lines, usage=None):
     """The text of a streamed Messages API reply as it comes, from its server-sent event lines. `usage` (a dict) gets
     the reply's token counts."""
-    data = []
-    for raw in lines:
-        line = (raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw).rstrip('\r\n')
-        if line.startswith('data:'):
-            data.append(line[5:].strip())
-            continue
-        if line or not data:
-            continue
-        try:
-            event = json.loads('\n'.join(data))
-        except ValueError:
-            event = {}
-        data = []
+    for event in sse(lines):
         kind = event.get('type')
         if kind == 'error':
             raise ValueError(str((event.get('error') or {}).get('message') or 'the model stopped')[:200])
@@ -1382,7 +1400,7 @@ SVG_SPAN = re.compile(r'<svg\b.*</svg\s*>', re.S | re.I)
 
 def ident(value):
     """An id as the board room keeps it (bot/public/board/model.mjs ident)."""
-    return re.sub(r'[^\w-]', '', str(value or ''))[:24]
+    return re.sub(r'[^\w-]', '', str(value or ''))[:CHARS['id']]
 
 
 def words(value, limit):

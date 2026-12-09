@@ -195,3 +195,19 @@ def test_rolls_back_on_self_check_timeout(tmp_path):
     )
     assert rc == 1 and 'rolled back' in msg and 'TimeoutExpired' in msg
     assert git(checkout, 'rev-parse', 'HEAD') == before
+
+
+def test_a_rollback_that_fails_is_reported_as_failed(tmp_path, monkeypatch):
+    _, seed, checkout = make_repo(tmp_path)
+    push_commit(seed, 'mini/meeting_board.py', 'def broken(:\n')
+    real = auto_update.git
+
+    def refusing_reset(repo, *args, **kwargs):
+        if args[:1] == ('reset',):
+            return subprocess.CompletedProcess(args, 128, stdout='', stderr='fatal: index.lock exists')
+        return real(repo, *args, **kwargs)
+    monkeypatch.setattr(auto_update, 'git', refusing_reset)
+    rc, msg = auto_update.update_once(checkout, lml_root=tmp_path / 'lml', bot_root=tmp_path / 'bot', skip_ci_check=True,
+                                      skip_install=True, python_bin=sys.executable)
+    assert rc == 1 and 'rolled back' not in msg
+    assert 'FAILED' in msg and 'index.lock exists' in msg and 'py_compile failed' in msg, msg

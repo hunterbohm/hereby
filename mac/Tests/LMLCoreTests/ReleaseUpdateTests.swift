@@ -261,6 +261,18 @@ struct ReleaseUpdaterTests {
         #expect(await relaunched.mayInstallUnattended(ReleaseVersion(2, 14, 1)))
     }
 
+    @Test func aJobLaunchdWouldNotStartKeepsTheVersionsUnattendedTry() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try await releaseZip(in: root)
+        let downloads = FakeDownloads(feed: try feed(archive).encoded(), archive: archive)
+        let version = ReleaseVersion(2, 14, 0)
+        let updates = updater(HybridRunner(["print": output("", status: 113), "bootstrap": output("", status: 5)]), downloads, root: root)
+        await #expect(throws: UpdateFailure(status: 5)) { try await updates.startUpdate(to: version, inCall: false) }
+        #expect(await updates.mayInstallUnattended(version))
+        #expect(await updater(HybridRunner(), downloads, root: root).mayInstallUnattended(version))
+    }
+
     @Test func aCallOrARunningJobRefusesBeforeAnyDownload() async throws {
         let root = try folder()
         defer { try? FileManager.default.removeItem(at: root) }

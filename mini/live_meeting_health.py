@@ -132,9 +132,10 @@ def main():
     args = parser.parse_args()
     try:
         text = check(root_path(), now_local(), dry_run=args.print_only)
-    except Exception:
-        print('Hereby health check failed.', file=sys.stderr)
-        return 0
+    except Exception as exc:
+        # Stdout is texted to the user, so the failure goes to stderr only, with exit 1 for the cron's failure log.
+        print(f'Hereby health check failed ({type(exc).__name__}).', file=sys.stderr)
+        return 1
     if text:
         print(text, flush=True)
     return 0

@@ -23,16 +23,6 @@ final class AppStore {
         case refused(String)
     }
 
-    /// Ask past meetings, from the search screen.
-    enum PastAskState: Equatable {
-        case idle
-        case asking(question: String)
-        /// The Mac's answer so far.
-        case streaming(question: String, text: String)
-        /// `onDevice` when this iPhone answered ("On iPhone") instead of the Mac.
-        case answered(question: String, text: String, onDevice: Bool)
-    }
-
     static let shared = AppStore.make(arguments: ProcessInfo.processInfo.arguments)
 
     // What the screens read.
@@ -44,9 +34,8 @@ final class AppStore {
     private(set) var syncProblem: RelayStatus?
     private(set) var isPairing = false
     var pairingProblem: String?
-    /// A valid incoming pairing link waiting for explicit user confirmation before replacing an existing pairing.
-    var pendingReplaceLink: PairingLink?
-    private(set) var pendingReplaceRawLink: String?
+    /// A valid pairing link waiting for the user to confirm it: every deep link, and any link while already paired.
+    var pendingLink: PairingLink?
     private(set) var notifications: UNAuthorizationStatus = .notDetermined
     /// Reviews answered here that the relay may still list until the Mac collects the answer.
     private(set) var answered: Set<String>
@@ -70,7 +59,8 @@ final class AppStore {
         didSet { if searchQuery != oldValue { scheduleSearch() } }
     }
     private(set) var searchHits: [MemoryHit] = []
-    private(set) var pastAskState: PastAskState = .idle
+    /// Ask past meetings, from the search screen, labeled with the question.
+    var pastAskState: AskState<String> { pastAsk.state }
     /// Why meetings from the Mac didn't arrive, if they didn't. Reviews still sync.
     private(set) var memoryProblem: String?
 
@@ -92,8 +82,7 @@ final class AppStore {
     private let defaults: UserDefaults
     private var activeSync: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
-    private var pastAskTask: Task<Void, Never>?
-    private var pastAskGeneration = 0
+    private let pastAsk = AskRunner<String>()
     private var watchers: [Task<Void, Never>] = []
 
     init(sync: HerebySync, keychain: any KeychainStore, store: LocalRecordingStore, memory: MemoryStore,
@@ -185,9 +174,10 @@ final class AppStore {
 
     /// Fetches the reviews waiting and sends every recording that still owes the Mac an upload.
     /// If a sync is already running, callers await that run instead of returning early with stale state.
+    /// Does nothing while a pairing is being made or replaced; `pair` syncs once it is done.
     func syncNow() async {
         refreshCalendar()
-        guard pairing != nil else { return }
+        guard pairing != nil, !isPairing else { return }
         if let activeSync {
             await activeSync.value
             return
@@ -201,12 +191,14 @@ final class AppStore {
         await task.value
     }
 
+    /// Every step after an `await` checks `isCurrent` first, so a pass that outlived its pairing writes nothing.
     private func runSyncPass() async {
         guard let pairing else { return }
         isSyncing = true
         defer { isSyncing = false }
         do {
             let pending = try await sync.pendingReviews(pairing)
+            guard isCurrent(pairing) else { return }
             reviews = pending
             answered.formIntersection(pending.map(\.id))
             defaults.set(Array(answered), forKey: Self.answeredKey)
@@ -214,32 +206,58 @@ final class AppStore {
             lastSync = .now
             syncProblem = nil
         } catch {
+            guard isCurrent(pairing) else { return }
             syncProblem = Self.status(for: error)
         }
         await pullMemory(pairing)
-        for owed in store.retryQueue() { await upload(owed.id) }
+        for owed in store.retryQueue() {
+            guard isCurrent(pairing) else { return }
+            await upload(owed.id)
+        }
+        guard isCurrent(pairing) else { return }
         await registerPushIfNeeded()
     }
 
     /// Asks the Mac to drop everything again when this pairing is new or long idle, then applies every drop since the
     /// cursor. A failure here leaves reviews alone; it shows only as `memoryProblem`.
     private func pullMemory(_ pairing: Pairing) async {
-        if await memory.needsBackfill(now: .now) {
+        let needsBackfill = await memory.needsBackfill(now: .now)
+        guard isCurrent(pairing) else { return }
+        if needsBackfill {
+            let asked: Bool
             do {
                 try await sync.requestBackfill(pairing: pairing)
-                await memory.setNeedsBackfill(false)
+                asked = true
             } catch {
-                await memory.setNeedsBackfill(true)
+                asked = false
             }
+            guard isCurrent(pairing) else { return }
+            await memory.setNeedsBackfill(!asked)
+            guard isCurrent(pairing) else { return }
         }
         do {
-            let pulled = try await sync.pullDrops(pairing: pairing, after: await memory.cursor())
+            let cursor = await memory.cursor()
+            guard isCurrent(pairing) else { return }
+            let pulled = try await sync.pullDrops(pairing: pairing, after: cursor)
+            guard isCurrent(pairing) else { return }
             try await memory.apply(drops: pulled.items, maxSeq: pulled.nextCursor, now: .now)
+            guard isCurrent(pairing) else { return }
             memoryProblem = nil
         } catch {
+            guard isCurrent(pairing) else { return }
             memoryProblem = Self.explain(error)
         }
         await reloadMemory()
+    }
+
+    /// Whether a sync pass for `pairing` may still write: nobody unpaired, re-paired, or cancelled it meanwhile.
+    private func isCurrent(_ pairing: Pairing) -> Bool { self.pairing == pairing && !Task.isCancelled }
+
+    /// Cancels the sync pass in flight, if any, and returns once it has stopped writing.
+    private func stopSync() async {
+        guard let running = activeSync else { return }
+        running.cancel()
+        await running.value
     }
 
     /// Reads what the screens show of meeting memory again.
@@ -260,7 +278,8 @@ final class AppStore {
             try await sync.upload(recording, pairing: pairing)
             setSync(id, .synced)
         } catch {
-            setSync(id, .failed(Self.explain(error)))
+            // A cancelled sync pass leaves the upload queued instead of failed.
+            setSync(id, Task.isCancelled ? .pendingSync : .failed(Self.explain(error)))
         }
     }
 
@@ -275,81 +294,90 @@ final class AppStore {
     /// unpaired iPhone) so an untrusted external link cannot silently connect and upload queued notes and transcripts.
     func receivePairingURL(_ text: String) async {
         showsSettings = true
-        do {
-            let parsed = try PairingLink(text)
-            pairingProblem = nil
-            pendingReplaceLink = parsed
-            pendingReplaceRawLink = text
-        } catch PairingLink.Failure.notAPairingLink {
-            pairingProblem = "That isn't a Hereby pairing code."
-        } catch {
-            pairingProblem = "That pairing code is incomplete. Show a new one on your Mac."
-        }
+        if let link = parsePairingLink(text) { pendingLink = link }
     }
 
     func confirmReplacePairing() async {
-        guard let raw = pendingReplaceRawLink else { return }
-        pendingReplaceLink = nil
-        pendingReplaceRawLink = nil
-        await pair(with: raw, replacingExisting: true)
+        guard let link = pendingLink else { return }
+        pendingLink = nil
+        await pair(link, replacingExisting: true)
     }
 
     func cancelReplacePairing() {
-        pendingReplaceLink = nil
-        pendingReplaceRawLink = nil
+        pendingLink = nil
     }
 
-    func pair(with text: String, replacingExisting: Bool = false) async {
+    /// A code typed or scanned in Settings.
+    func pair(with text: String) async {
+        guard !isPairing, let link = parsePairingLink(text) else { return }
+        await pair(link)
+    }
+
+    /// Pairs with `link`. While already paired, the link waits in `pendingLink` unless `replacingExisting` confirms it.
+    func pair(_ link: PairingLink, replacingExisting: Bool = false) async {
         guard !isPairing else { return }
-        let link: PairingLink
-        do {
-            link = try PairingLink(text)
-        } catch PairingLink.Failure.notAPairingLink {
-            pairingProblem = "That isn't a Hereby pairing code."
-            return
-        } catch {
-            pairingProblem = "That pairing code is incomplete. Show a new one on your Mac."
-            return
-        }
         if pairing != nil && !replacingExisting {
-            pairingProblem = nil
-            pendingReplaceLink = link
-            pendingReplaceRawLink = text
+            pendingLink = link
             return
         }
+        guard await claim(link) else { return }
+        await registerPush()
+        await syncNow()
+    }
+
+    /// Claims `link` and makes it the pairing. Replacing a pairing first stops its sync and forgets its Mac, so nothing
+    /// from the old Mac outlives the swap. `isPairing` holds new syncs off until then.
+    private func claim(_ link: PairingLink) async -> Bool {
         isPairing = true
         defer { isPairing = false }
         let previous = pairing
         do {
             let fresh = try await sync.pair(link, label: UIDevice.current.name)
             try fresh.save(to: keychain)
-            if let previous { try? await sync.unregisterPush(previous) }
-            defaults.removeObject(forKey: Self.registeredPushKey)
+            // Make the new pairing current before wiping so any in-flight sync or review send for `previous` stops writing.
             pairing = fresh
+            defaults.removeObject(forKey: Self.registeredPushKey)
             pairingProblem = nil
             syncProblem = nil
-            pendingReplaceLink = nil
-            pendingReplaceRawLink = nil
-        } catch let failure as RelayFailure where failure.isPermanent {
-            pairingProblem = "That code has expired or was already used. Show a new one on your Mac."
-            return
+            pendingLink = nil
+            if let previous {
+                await stopSync()
+                await resetPairingState()
+                try? await sync.unregisterPush(previous)
+            }
+            return true
         } catch {
-            pairingProblem = Self.explain(error)
-            return
+            pairingProblem = Self.pairingMessage(for: error)
+            return false
         }
-        await registerPush()
-        await syncNow()
+    }
+
+    private func parsePairingLink(_ text: String) -> PairingLink? {
+        do {
+            let link = try PairingLink(text)
+            pairingProblem = nil
+            return link
+        } catch {
+            pairingProblem = Self.pairingMessage(for: error)
+            return nil
+        }
     }
 
     /// Unpairs here even when the relay cannot be told, so a lost connection never keeps the secret on the phone.
     func unpair() async {
         guard let pairing else { return }
-        pastAskTask?.cancel()
-        pastAskState = .idle
-        try? await memory.wipeAll()
-        try? await sync.unregisterPush(pairing)
-        try? Pairing.forget(in: keychain)
         self.pairing = nil
+        try? Pairing.forget(in: keychain)
+        await stopSync()
+        await resetPairingState()
+        try? await sync.unregisterPush(pairing)
+    }
+
+    /// Forgets everything the last Mac sent or was owed: its meetings and drop cursor, its reviews and answers.
+    /// Callers stop the sync first so no pass in flight writes the old Mac's data back.
+    private func resetPairingState() async {
+        pastAsk.clear()
+        path = []
         reviews = []
         drafts = [:]
         answered = []
@@ -358,7 +386,7 @@ final class AppStore {
         syncProblem = nil
         memoryProblem = nil
         lastSync = nil
-        path = []
+        try? await memory.wipeAll()
         await reloadMemory()
     }
 
@@ -381,17 +409,19 @@ final class AppStore {
         do {
             try await sync.send(answer, for: review, pairing: pairing)
         } catch RelayFailure.refused(status: 409, _) {
-            settle(review.id)
+            if self.pairing == pairing { settle(review.id) }
             return .alreadyAnswered
         } catch RelayFailure.refused(status: 404, _) {
-            settle(review.id)
+            if self.pairing == pairing { settle(review.id) }
             return .gone
         } catch {
             return .failed(Self.explain(error))
         }
+        guard self.pairing == pairing else { return .sent }
         settle(review.id)
         // Approved reviews stay on this iPhone after the relay lets them go.
-        try? await memory.archive(review: review, answer: answer, at: .now)
+        try? await memory.archive(ArchivedReview(review: review, answer: answer, at: .now))
+        guard self.pairing == pairing else { return .sent }
         await reloadMemory()
         return .sent
     }
@@ -432,9 +462,8 @@ final class AppStore {
     }
 
     func present(_ session: RecorderSession) {
-        session.onAskLiveHelp = { [weak self, weak session] kind, question in
-            guard let self, let session else { return }
-            self.askLiveHelp(kind: kind, question: question, session: session)
+        session.answerLiveHelp = { [weak self] request, brief, progress in
+            await self?.answer(request, brief: brief, progress: progress) ?? ("", false)
         }
         recorder = session
         Task { await session.begin() }
@@ -530,51 +559,20 @@ final class AppStore {
     func askPastMeetings(_ question: String) {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return }
-        pastAskGeneration &+= 1
-        let generation = pastAskGeneration
-        pastAskTask?.cancel()
-        pastAskState = .asking(question: question)
-        pastAskTask = Task { [weak self] in
-            guard let self else { return }
-            let result = await self.answer(PhoneAsk(kind: .past, question: question), brief: []) { text in
-                guard !Task.isCancelled, self.pastAskGeneration == generation else { return }
-                self.pastAskState = .streaming(question: question, text: text)
-            }
-            guard !Task.isCancelled, self.pastAskGeneration == generation else { return }
-            self.pastAskState = .answered(question: question, text: result.text, onDevice: result.onDevice)
+        pastAsk.run(question) { [weak self] progress in
+            await self?.answer(PhoneAsk(kind: .past, question: question), brief: [], progress: progress) ?? ("", false)
         }
     }
 
     func clearPastAsk() {
-        pastAskGeneration &+= 1
-        pastAskTask?.cancel()
-        pastAskState = .idle
+        pastAsk.clear()
     }
 
     // MARK: Live help
 
-    /// Live help during a recording. The Mac answers through Hereby Relay with the meeting's brief; when this iPhone
-    /// isn't paired, is offline, or hears nothing in 8 seconds, it answers itself, labeled "On iPhone".
-    func askLiveHelp(kind: AskKind, question: String = "", session: RecorderSession) {
-        session.liveHelpGeneration &+= 1
-        let generation = session.liveHelpGeneration
-        session.liveHelpTask?.cancel()
-        session.liveHelpState = .asking(kind)
-        let request = PhoneAsk(kind: kind, question: question, sid: session.id, key: session.meetingKey,
-                               lines: session.recentLines())
-        let brief = session.brief + session.owed.map { "You owe: \($0)" }
-        session.liveHelpTask = Task { [weak self, weak session] in
-            guard let self else { return }
-            let result = await self.answer(request, brief: brief) { text in
-                guard !Task.isCancelled, let session, session.liveHelpGeneration == generation else { return }
-                session.liveHelpState = .streaming(kind, text: text)
-            }
-            guard !Task.isCancelled, let session, session.liveHelpGeneration == generation else { return }
-            session.liveHelpState = .answered(kind, text: result.text, onDevice: result.onDevice)
-        }
-    }
-
-    /// The Mac's answer when it gives one in time, else this iPhone's.
+    /// Answers live help (`RecorderSession.answerLiveHelp`) and Ask past meetings. The Mac answers through Hereby Relay
+    /// with the meeting's brief; when this iPhone isn't paired, is offline, or hears nothing in 8 seconds, it answers
+    /// itself, labeled "On iPhone".
     private func answer(_ request: PhoneAsk, brief: [String],
                         progress: (String) -> Void) async -> (text: String, onDevice: Bool) {
         if let pairing {
@@ -614,36 +612,48 @@ final class AppStore {
         await registerPush()
     }
 
-    private func registerPush() async {
-        guard let pairing, let token = defaults.string(forKey: Self.pushTokenKey) else { return }
+    /// What `registerPush` sends, and the marker it keeps once Hereby Relay has it.
+    private var pushRegistration: (pairing: Pairing, token: String, environment: APNsEnvironment, marker: String)? {
+        guard let pairing, let token = defaults.string(forKey: Self.pushTokenKey) else { return nil }
         #if DEBUG
         let environment = APNsEnvironment.sandbox
         #else
         let environment = APNsEnvironment.production
         #endif
-        let marker = "\(pairing.deviceId):\(environment.rawValue):\(token)"
+        return (pairing, token, environment, "\(pairing.deviceId):\(environment.rawValue):\(token)")
+    }
+
+    private func registerPush() async {
+        guard let push = pushRegistration else { return }
         do {
-            try await sync.registerPush(token, environment: environment, pairing: pairing)
-            defaults.set(marker, forKey: Self.registeredPushKey)
+            try await sync.registerPush(push.token, environment: push.environment, pairing: push.pairing)
+            // A pairing replaced meanwhile must not mark the new one registered.
+            guard pairing == push.pairing else { return }
+            defaults.set(push.marker, forKey: Self.registeredPushKey)
         } catch {
             // Retried on the next syncNow() once connectivity returns.
         }
     }
 
     private func registerPushIfNeeded() async {
-        guard let pairing, let token = defaults.string(forKey: Self.pushTokenKey) else { return }
-        #if DEBUG
-        let environment = APNsEnvironment.sandbox
-        #else
-        let environment = APNsEnvironment.production
-        #endif
-        let marker = "\(pairing.deviceId):\(environment.rawValue):\(token)"
-        if defaults.string(forKey: Self.registeredPushKey) != marker {
-            await registerPush()
-        }
+        guard let push = pushRegistration, defaults.string(forKey: Self.registeredPushKey) != push.marker else { return }
+        await registerPush()
     }
 
     // MARK: Words for failures
+
+    private static func pairingMessage(for error: Error) -> String {
+        switch error {
+        case PairingLink.Failure.notAPairingLink:
+            "That isn't a Hereby pairing code."
+        case is PairingLink.Failure:
+            "That pairing code is incomplete. Show a new one on your Mac."
+        case let failure as RelayFailure where failure.isPermanent:
+            "That code has expired or was already used. Show a new one on your Mac."
+        default:
+            explain(error)
+        }
+    }
 
     private static func status(for error: Error) -> RelayStatus {
         switch error {

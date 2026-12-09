@@ -42,13 +42,17 @@ done
 bot_dir="$repo_dir/bot"
 
 case $env_name in
-production) worker=hermes-meet-bot app=hermes-meet-bot-meetbot env_flag=() ;;
-test) worker=hermes-meet-bot-test app=hermes-meet-bot-test-meetbot env_flag=(--env test) ;;
+production) env_flag=() ;;
+test) env_flag=(--env test) ;;
 *)
 	echo "usage: deploy.sh test|production [commit] [--skip-active-check] [--allow-dirty]" >&2
 	exit 2
 	;;
 esac
+# The Worker and container app wrangler.jsonc names for this target; it refuses a test copy that shares either with
+# production.
+names=$(node "$scripts_dir/wrangler-names.mjs" "$env_name" "$bot_dir/wrangler.jsonc")
+read -r worker app <<<"$names"
 
 [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || {
 	echo "deploy.sh: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required" >&2
@@ -79,14 +83,6 @@ if [ "$env_name" = production ] && [ "$skip_active" -eq 0 ]; then
 	elif [ "$rc" -ne 0 ]; then
 		exit "$rc"
 	fi
-fi
-
-# Verify test config stays isolated from production container app.
-if [ "$env_name" = test ]; then
-	grep -q '"hermes-meet-bot-test-meetbot"' "$bot_dir/wrangler.jsonc" || {
-		echo "deploy.sh: wrangler.jsonc missing hermes-meet-bot-test-meetbot test config" >&2
-		exit 2
-	}
 fi
 
 # Stamp each built image with commit + timestamp so every deploy triggers a traceable rollout.

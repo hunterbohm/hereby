@@ -55,10 +55,18 @@ const PASS = new Set(['GET /status', 'POST /chat', 'POST /leave', 'GET /audio', 
 
 // What the mini may ask of a call's board room.
 const ROOM = new Set(['GET events', 'POST send', 'GET state', 'POST close']);
-// The board page's own code, served to anyone (it holds no data).
-const PAGE_FILES = new Set(['board.mjs', 'model.mjs', 'kinds.mjs', 'view.mjs', 'views.mjs', 'arrange.mjs', 'sizes.mjs',
-  'blocks.mjs', 'blocks.css', 'scene.mjs', 'canvas.mjs', 'env.js']);
-const VENDOR = 'https://cdn.jsdelivr.net';
+// The board page's own code, served to anyone (it holds no data): any script or stylesheet in public/board, by name.
+// index.html is not one of them; it is served only at /b/, with its CSP.
+const PAGE_FILE = /^[a-z0-9._-]+\.(?:mjs|js|css)$/i;
+const NPM = 'https://cdn.jsdelivr.net/npm';
+const EXCALIDRAW = `${NPM}/@excalidraw/excalidraw@0.17.6/`;
+// The pinned libraries the page loads from jsDelivr (index.html and canvas.mjs, each with SRI), and the chunks Excalidraw
+// loads itself from its own pinned version. Nothing else on jsDelivr may run here.
+const VENDOR_SCRIPTS = [`${NPM}/qrcode-generator@1.5.2/qrcode.js`, `${NPM}/react@18.3.1/umd/react.production.min.js`,
+  `${NPM}/react-dom@18.3.1/umd/react-dom.production.min.js`, `${EXCALIDRAW}dist/excalidraw.production.min.js`,
+  `${EXCALIDRAW}dist/excalidraw-assets/`];
+// The page's own fonts: index.html loads them, and blocks.mjs fetches them for an exported picture.
+const FONTS = `${NPM}/@fontsource/`;
 // A call's board links stop working this long after the call's bot started, when its room empties itself too.
 const ROOM_SECONDS = 12 * 3600;
 // Meet's chat takes 500 characters.
@@ -97,9 +105,10 @@ async function page(request, env) {
   const asset = await env.ASSETS.fetch(new Request(new URL('/board/index.html', request.url)));
   const headers = new Headers(asset.headers);
   const host = new URL(request.url).host;
-  headers.set('content-security-policy', [`default-src 'none'`, `script-src 'self' ${VENDOR}`,
-    `style-src 'self' 'unsafe-inline' ${VENDOR}`, `font-src ${VENDOR} data:`, `img-src 'self' data: blob:`,
-    `connect-src 'self' wss://${host} ${VENDOR}`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`].join('; '));
+  headers.set('content-security-policy', [`default-src 'none'`, `script-src 'self' ${VENDOR_SCRIPTS.join(' ')}`,
+    `style-src 'self' 'unsafe-inline' ${EXCALIDRAW}`, `font-src ${FONTS} ${EXCALIDRAW} data:`, `img-src 'self' data: blob:`,
+    `connect-src 'self' wss://${host} ${EXCALIDRAW} ${FONTS}`, `base-uri 'none'`, `form-action 'none'`,
+    `frame-ancestors 'none'`].join('; '));
   headers.set('referrer-policy', 'no-referrer');
   headers.set('cache-control', 'no-store');
   headers.set('x-robots-tag', 'noindex');
@@ -109,7 +118,8 @@ async function page(request, env) {
 // Every public way into a board room shows a key this Worker signed (src/links.js); one that does not is turned away
 // here, before any room is reached, so nobody can make a room by inventing a link.
 async function publicRequest(request, env, parts) {
-  if (parts[0] === 'board' && parts.length === 2 && PAGE_FILES.has(parts[1]) && request.method === 'GET') {
+  if (parts[0] === 'board' && parts.length === 2 && parts[1] !== 'index.html' && PAGE_FILE.test(parts[1])
+    && request.method === 'GET') {
     return env.ASSETS.fetch(request);
   }
   if (parts[0] === 'j' && parts.length === 2 && request.method === 'GET') return shortLink(env, parts[1]);

@@ -125,10 +125,6 @@ public struct UpNextCard: Equatable, Sendable, Identifiable, Hashable {
         self.meetingURL = meetingURL; self.location = location; self.people = people; self.brief = brief
         self.owed = owed; self.onCalendar = onCalendar
     }
-
-    public var hasBrief: Bool { eventKey != nil }
-
-    public func isLive(at now: Date) -> Bool { start <= now && now < end }
 }
 
 // MARK: Meeting memory

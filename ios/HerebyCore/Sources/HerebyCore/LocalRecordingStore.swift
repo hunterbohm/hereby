@@ -75,7 +75,8 @@ public final class LocalRecordingStore {
     private let files = FileManager.default
 
     /// Opening the store settles what a crash left behind: a recording that never stopped is closed at its last saved
-    /// length, and an upload that never answered goes back in the queue.
+    /// length, and an upload that never answered goes back in the queue. Only a folder that cannot be opened throws; a
+    /// full disk keeps the settled state in memory and writes it on the next save, so it cannot stop the app launching.
     public init(directory: URL) throws {
         self.directory = directory
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -85,39 +86,27 @@ public final class LocalRecordingStore {
             .filter { $0.pathExtension == "json" }
             .compactMap { try? decoder.decode(LocalRecording.self, from: Data(contentsOf: $0)) }
         recordings = found.sorted { $0.startedAt > $1.startedAt }
-        for interrupted in recordings where interrupted.sync == .recording || interrupted.sync == .syncing {
+        for (index, interrupted) in recordings.enumerated() where interrupted.sync == .recording || interrupted.sync == .syncing {
             var settled = interrupted
             settled.endedAt = settled.endedAt ?? settled.startedAt.addingTimeInterval(settled.duration)
             settled.sync = .pendingSync
-            try save(settled)
+            recordings[index] = settled
+            try? write(settled)
         }
     }
 
     public func audioURL(for id: String) -> URL { directory.appendingPathComponent("\(id).caf") }
 
-    private func legacyAudioURL(for id: String) -> URL { directory.appendingPathComponent("\(id).m4a") }
-
-    /// Returns the recording's audio file if present (`.caf`, or legacy `.m4a`).
+    /// The recording's audio file, if it has one.
     public func existingAudioURL(for id: String) -> URL? {
-        [audioURL(for: id), legacyAudioURL(for: id)].first { files.fileExists(atPath: $0.path) }
+        let url = audioURL(for: id)
+        return files.fileExists(atPath: url.path) ? url : nil
     }
-
-    public func hasAudio(_ id: String) -> Bool { existingAudioURL(for: id) != nil }
 
     public func recording(_ id: String) -> LocalRecording? { recordings.first { $0.id == id } }
 
-    @discardableResult
-    public func begin(title: String, startedAt: Date) throws -> LocalRecording {
-        let fresh = LocalRecording(title: title, startedAt: startedAt)
-        try save(fresh)
-        return fresh
-    }
-
     public func save(_ recording: LocalRecording) throws {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(recording).write(to: file(recording.id), options: .atomic)
+        try write(recording)
         if let index = recordings.firstIndex(where: { $0.id == recording.id }) {
             recordings[index] = recording
         } else {
@@ -134,7 +123,7 @@ public final class LocalRecordingStore {
 
     /// Removing twice is the same as removing once.
     public func delete(_ id: String) throws {
-        for url in [file(id), audioURL(for: id), legacyAudioURL(for: id)] where files.fileExists(atPath: url.path) {
+        for url in [file(id), audioURL(for: id)] where files.fileExists(atPath: url.path) {
             try files.removeItem(at: url)
         }
         recordings.removeAll { $0.id == id }
@@ -148,6 +137,13 @@ public final class LocalRecordingStore {
             case .recording, .syncing, .synced: false
             }
         }
+    }
+
+    private func write(_ recording: LocalRecording) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(recording).write(to: file(recording.id), options: .atomic)
     }
 
     private func file(_ id: String) -> URL { directory.appendingPathComponent("\(id).json") }

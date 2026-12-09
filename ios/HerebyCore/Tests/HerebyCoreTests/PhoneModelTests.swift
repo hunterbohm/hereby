@@ -99,7 +99,7 @@ import Testing
         #expect(cards[0].id == "e1" && cards[0].eventKey == "k1" && cards[0].title == "Renamed on phone")
         #expect(cards[0].brief == ["Brief for k1"] && cards[0].owed == ["Owed for k1"])
         #expect(cards[0].people == ["Dana Ruiz", "Sam Ortiz"] && cards[0].meetingURL == "https://meet.example/k1")
-        #expect(cards[0].onCalendar && cards[0].hasBrief)
+        #expect(cards[0].onCalendar && cards[0].eventKey != nil)
     }
 
     @Test func eachOccurrenceOfARepeatingMeetingFindsItsOwnBrief() {
@@ -142,7 +142,7 @@ import Testing
                                     event("far", "Next week", in: 37 * 60)],
                            feed: Feed(at: now, upcoming: [brief("old", "Old", in: -90)]), now: now)
         #expect(cards.map(\.id) == ["live"])
-        #expect(cards[0].isLive(at: now))
+        #expect(cards[0].start <= now && now < cards[0].end)
         #expect(upNext(events: [], feed: nil, now: now).isEmpty)
     }
 }

@@ -166,7 +166,7 @@ Releases up to v2.16 installed Hereby as `~/Applications/LiveMeetingListener.app
 
 `mac/scripts/build-app.sh` does the same for an app built from a clone. The move refuses, changing nothing, if both the old and the new data folder exist; keep the one whose `sessions` folder holds your meetings and update again. If you use the iPhone importer, give `~/Library/Application Support/Hereby/bin/hereby-import` Full Disk Access again: macOS keeps that permission for the old path.
 
-Settings are read from `~/.config/hereby/settings.toml`. Until that file exists, Hereby keeps reading `~/.config/hereby/recorder.toml`. The update keeps your mic helper and importer binaries, which read only `recorder.toml`, so rename the file only after running `~/Applications/Hereby.app/Contents/Resources/scripts/install.sh` (or `mac/scripts/install.sh` from a clone) and, if you use the importer, `import/scripts/install.sh` (it keeps the inbox folder and `--since` date its agents already have).
+Settings are read from `~/.config/hereby/settings.toml`. Until that file exists, Hereby keeps reading `~/.config/hereby/recorder.toml`. An update replaces the mic helper but not the importer binaries, which read only `recorder.toml`, so rename the file only after running `~/Applications/Hereby.app/Contents/Resources/scripts/install.sh` (or `mac/scripts/install.sh` from a clone) and, if you use the importer, `import/scripts/install.sh` (it keeps the inbox folder and `--since` date its agents already have).
 
 ## License
 

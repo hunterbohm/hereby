@@ -84,11 +84,7 @@ download_url="https://github.com/$HEREBY_UPDATE_REPO/releases/download/$version/
 binary_dir="$(swift build --package-path "$package_dir" -c release --show-bin-path)"
 release_tool="$binary_dir/hereby-release"
 
-# A downloaded app has no clone, so it carries what install.sh and the updater need.
-mkdir -p "$app/Contents/Helpers" "$app/Contents/Resources/scripts" "$app/Contents/Resources/LaunchAgent"
-cp "$binary_dir/hereby-mic" "$app/Contents/Helpers/hereby-mic"
-cp "$package_dir/scripts/install.sh" "$package_dir/scripts/install-app.sh" "$package_dir/scripts/migrate-names.sh" "$app/Contents/Resources/scripts/"
-cp "$package_dir"/LaunchAgent/*.plist "$app/Contents/Resources/LaunchAgent/"
+# assemble-app.sh builds under umask 077; a release is opened by whoever downloads it.
 chmod -R u+rwX,go+rX "$app"
 info="$app/Contents/Info.plist"
 plutil -replace HerebyUpdateFeed -string "$feed_url" "$info"

@@ -46,11 +46,12 @@ public struct NotesReader: Sendable {
             }
             guard let startedAt = doc.startTime else { continue }
             let parts = fragments[attachment.pk] ?? []
+            let content: Recording.Content
+            if let transcript = Self.transcript(doc) { content = .transcript(transcript) }
+            else { content = await audio(fragments: parts, parent: attachment.media).map(Recording.Content.audio) ?? .notDownloaded }
             recordings.append(Recording(
                 id: id, source: .phone, title: attachment.title, startedAt: startedAt,
-                duration: parts.reduce(0) { $0 + $1.duration },
-                audio: await audio(fragments: parts, parent: attachment.media),
-                transcript: Self.transcript(doc)))
+                duration: parts.reduce(0) { $0 + $1.duration }, content: content))
         }
         return NotesScan(recordings: recordings.sorted { $0.startedAt < $1.startedAt }, unreadable: unreadable)
     }
@@ -58,7 +59,7 @@ public struct NotesReader: Sendable {
     static func transcript(_ doc: AudioRecordingDoc) -> [Utterance]? {
         guard doc.fragments.count == 1, !doc.fragments[0].words.isEmpty else { return nil }
         return SessionBuilder.utterances(doc.fragments[0].words.map { word in
-            let speaker: Speaker = word.speaker != nil && word.speaker == doc.localHandle ? .me : .them
+            let speaker: Channel = word.speaker != nil && word.speaker == doc.localHandle ? .me : .them
             return (speaker, Word(start: word.start, end: word.start + word.duration, text: word.text))
         })
     }

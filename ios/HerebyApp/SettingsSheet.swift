@@ -40,7 +40,7 @@ struct SettingsSheet: View {
         .confirmationDialog(
             store.pairing == nil ? "Pair with your Mac?" : "Replace your Mac pairing?",
             isPresented: Binding(
-                get: { store.pendingReplaceLink != nil },
+                get: { store.pendingLink != nil },
                 set: { if !$0 { store.cancelReplacePairing() } }
             ),
             titleVisibility: .visible
@@ -52,7 +52,7 @@ struct SettingsSheet: View {
             }
             Button("Cancel", role: .cancel) { store.cancelReplacePairing() }
         } message: {
-            let host = store.pendingReplaceLink?.relayURL.host() ?? store.pendingReplaceLink?.relayURL.absoluteString
+            let host = store.pendingLink?.relayURL.host() ?? store.pendingLink?.relayURL.absoluteString
             if store.pairing == nil {
                 if let host {
                     Text("Connecting to \(host) will upload any queued notes and transcripts using the key in this link.")

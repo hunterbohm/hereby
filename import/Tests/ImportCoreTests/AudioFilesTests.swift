@@ -25,7 +25,7 @@ struct AudioFilesTests {
         #expect(recording.source == .file && recording.title == "memo.wav")
         #expect(abs(recording.duration - 1) < 0.01)
         #expect(abs(recording.startedAt.timeIntervalSince(ended.addingTimeInterval(-1))) < 0.01)
-        #expect(recording.audio == .mixed(original))
+        #expect(recording.content == .audio(.mixed(original)))
         #expect(recording.startEstimated)
         #expect(recording.id.hasPrefix("file:sha256:"))
         #expect(try await AudioFiles.recording(at: copy).id == recording.id)

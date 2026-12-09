@@ -97,6 +97,17 @@ struct SettingsFileTests {
     func aBadValueNamesItsField(toml: String, field: String, problem: String) {
         #expect(failure(toml) == SettingsError(field: field, problem: problem))
     }
+    @Test func theSharedCasesGiveTheSameAnswersAsTheMini() throws {
+        struct Expected: Decodable { var field: String; var problem: String }
+        struct Case: Decodable { var name: String; var toml: String; var error: Expected? }
+        struct Cases: Decodable { var cases: [Case] }
+        let url = try #require(Bundle.module.url(forResource: "settings.cases", withExtension: "json", subdirectory: "Fixtures"))
+        let cases = try JSONDecoder().decode(Cases.self, from: Data(contentsOf: url)).cases
+        #expect(cases.count > 20)
+        for item in cases {
+            #expect(failure(item.toml) == item.error.map { SettingsError(field: $0.field, problem: $0.problem) }, "\(item.name)")
+        }
+    }
     @Test(arguments: [
         ("[mac]\nssh_host = \"mini\"", "line 1: tables are not supported"),
         ("ssh_host \"mini\"", "line 1: expected = after ssh_host"),

@@ -79,7 +79,7 @@ public struct ControlActions: RecorderActions {
     public func resume() async throws { try await send(ControlCommand(action: .resume), expect: "resume") }
     public func stop() async throws { try await send(ControlCommand(action: .stop), expect: "stop") }
     public func forget(sid: String) async throws {
-        guard SessionPaths.validID(sid) else { throw CocoaError(.fileReadInvalidFileName) }
+        guard SessionID.isValid(sid) else { throw CocoaError(.fileReadInvalidFileName) }
         try await send(ControlCommand(action: .forget, sid: sid), expect: "forgotten")
     }
     public func markMoment(note: String?) async throws { try await send(ControlCommand(action: .mark, note: note), expect: "mark") }

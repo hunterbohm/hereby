@@ -97,14 +97,6 @@ async function start({ secrets: given, ...options }) {
   });
   context = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: ['microphone', 'camera'] });
   if (tile) await context.addInitScript(tileScript, { fonts: await tileFonts() });
-  if (options.cookies_file) {
-    const sameSite = { Strict: 'Strict', Lax: 'Lax', None: 'None' };
-    const cookies = JSON.parse(fs.readFileSync(options.cookies_file, 'utf8')).map((c) => ({
-      name: c.name, value: c.value, domain: c.domain, path: c.path, expires: c.expires > 0 ? c.expires : -1,
-      httpOnly: c.httpOnly, secure: c.secure, sameSite: sameSite[c.sameSite] || 'Lax',
-    }));
-    await context.addCookies(cookies);
-  }
   page = await context.newPage();
   await signIn();
   await platform.join(options);

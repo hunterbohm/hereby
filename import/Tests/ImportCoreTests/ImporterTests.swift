@@ -31,8 +31,8 @@ private let speech = [Utterance(speaker: .me, words: [Word(start: 1, end: 2, tex
                       Utterance(speaker: .them, words: [Word(start: 2.5, end: 3, text: " Hi.")])]
 private let plan = AudioPlan.tracks(URL(fileURLWithPath: "/dev/null"), [.me, .them])
 
-private func recording(_ id: String = "notes:A", transcript: [Utterance]? = nil, audio: AudioPlan? = plan, source: Source = .phone) -> Recording {
-    Recording(id: id, source: source, title: "Call", startedAt: epoch, duration: 60, audio: audio, transcript: transcript)
+private func recording(_ id: String = "notes:A", content: Recording.Content = .audio(plan), source: SessionSource = .phone) -> Recording {
+    Recording(id: id, source: source, title: "Call", startedAt: epoch, duration: 60, content: content)
 }
 private func importer(_ root: ImportRoot, _ transcriber: FakeTranscriber, runner: FakeRunner? = nil, now: Date = epoch.addingTimeInterval(7200)) throws -> Importer {
     try Importer(root: root, transcriber: transcriber, pusher: runner.map { Pusher(runner: $0) }, now: now)
@@ -46,7 +46,7 @@ struct ImporterTests {
         let sid = try #require(first.sid)
         let directory = root.session(sid)
         let meta = try JSON.decoder().decode(SessionMeta.self, from: Data(contentsOf: directory.appendingPathComponent("meta.json")))
-        #expect(meta.state == "closed" && meta.source == .phone && meta.asr == SessionBuilder.speechASR)
+        #expect(meta.state == .closed && meta.source == .phone && meta.asr == SessionBuilder.speechASR)
         let transcript = try String(contentsOf: directory.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
         #expect(transcript.hasSuffix("\n"))
         #expect(transcript.split(separator: "\n").count == 2)
@@ -58,7 +58,7 @@ struct ImporterTests {
 
     @Test func prefersApplesTranscript() async throws {
         let root = ImportRoot(try temporaryDirectory()), transcriber = FakeTranscriber(.success([]))
-        let outcome = try await importer(root, transcriber).run(recording(transcript: speech))
+        let outcome = try await importer(root, transcriber).run(recording(content: .transcript(speech)))
         #expect(outcome.outcome == .imported && outcome.rows == 2)
         #expect(await transcriber.calls == 0)
         let meta = try JSON.decoder().decode(SessionMeta.self, from: Data(contentsOf: root.session(outcome.sid!).appendingPathComponent("meta.json")))
@@ -78,7 +78,7 @@ struct ImporterTests {
 
     @Test func missingAudioStaysPending() async throws {
         let root = ImportRoot(try temporaryDirectory())
-        let outcome = try await importer(root, FakeTranscriber(.success(speech))).run(recording(audio: nil))
+        let outcome = try await importer(root, FakeTranscriber(.success(speech))).run(recording(content: .notDownloaded))
         #expect(outcome.outcome == .pending && outcome.reason == "audio not downloaded")
         #expect(!FileManager.default.fileExists(atPath: root.ledger.path))
     }
@@ -101,17 +101,23 @@ struct ImporterTests {
 
     @Test func pushSendsTranscriptThenMetaThenDoneAndStopsOnceDone() async throws {
         let root = ImportRoot(try temporaryDirectory()), runner = FakeRunner()
+        let written = try await importer(root, FakeTranscriber(.success(speech))).run(recording())
+        let sid = try #require(written.sid)
+        let expectedTranscript = try Data(contentsOf: root.session(sid).appendingPathComponent("transcript.jsonl"))
+        let expectedMeta = try Data(contentsOf: root.session(sid).appendingPathComponent("meta.json"))
         let outcome = try await importer(root, FakeTranscriber(.success(speech)), runner: runner).run(recording())
         #expect(outcome.outcome == .done)
-        let sid = try #require(outcome.sid)
-        let directory = root.session(sid)
-        let transcript = try Data(contentsOf: directory.appendingPathComponent("transcript.jsonl"))
-        let meta = try Data(contentsOf: directory.appendingPathComponent("meta.json"))
-        #expect(await runner.calls == [
-            .init(remote: ["live-meeting-receive", sid, "transcript.jsonl", "0"], stdin: transcript),
-            .init(remote: ["live-meeting-receive", sid, "meta.json", "0"], stdin: meta),
-            .init(remote: ["live-meeting-done", sid, String(transcript.count)], stdin: Data()),
+        #expect(outcome.sid == sid)
+        let calls = await runner.calls
+        #expect(calls.map(\.remote) == [
+            ["live-meeting-receive", sid, "transcript.jsonl", "0"],
+            ["live-meeting-receive", sid, "meta.json", "0"],
+            ["live-meeting-done", sid, String(expectedTranscript.count)],
         ])
+        #expect(calls[0].stdin == expectedTranscript)
+        #expect(calls[1].stdin == expectedMeta)
+        #expect(calls[2].stdin.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.session(sid).path))
         let again = try await importer(root, FakeTranscriber(.success(speech)), runner: runner).run(recording())
         #expect(again.outcome == .skipped)
         #expect(await runner.calls.count == 3)
@@ -175,6 +181,66 @@ struct ImporterTests {
         #expect(second.outcome == .imported && second.sid == first.sid)
         #expect(FileManager.default.fileExists(atPath: root.session(first.sid!).appendingPathComponent("meta.json").path))
         #expect(await transcriber.calls == 2)
+    }
+
+    @Test func sessionFilesAreDeletedOnceDoneButTheRecordingStaysSkipped() async throws {
+        let root = ImportRoot(try temporaryDirectory()), runner = FakeRunner(), transcriber = FakeTranscriber(.success(speech))
+        let outcome = try await importer(root, transcriber, runner: runner).run(recording())
+        #expect(outcome.outcome == .done)
+        #expect(!FileManager.default.fileExists(atPath: root.session(try #require(outcome.sid)).path))
+        let again = try await importer(root, transcriber, runner: runner).run(recording())
+        #expect(again.outcome == .skipped && again.state == .done && again.sid == outcome.sid)
+        #expect(await transcriber.calls == 1)
+        #expect(await runner.calls.count == 3)
+    }
+
+    @Test func sessionFilesAreDeletedOnceForgottenButTheRecordingStaysSkipped() async throws {
+        let root = ImportRoot(try temporaryDirectory()), runner = FakeRunner(), transcriber = FakeTranscriber(.success(speech))
+        await runner.respond("live-meeting-receive transcript.jsonl", [4])
+        let outcome = try await importer(root, transcriber, runner: runner).run(recording())
+        #expect(outcome.state == .forgotten)
+        #expect(!FileManager.default.fileExists(atPath: root.session(try #require(outcome.sid)).path))
+        let again = try await importer(root, transcriber, runner: runner).run(recording())
+        #expect(again.outcome == .skipped && again.reason == "forgotten on the mini")
+        #expect(await transcriber.calls == 1)
+        #expect(await runner.calls.count == 1)
+    }
+
+    @Test func emptySessionLeavesNoFilesAndIsSkippedNextRun() async throws {
+        let root = ImportRoot(try temporaryDirectory()), transcriber = FakeTranscriber(.success([]))
+        let outcome = try await importer(root, transcriber).run(recording())
+        #expect(outcome.state == .empty)
+        let sid = try #require(outcome.sid)
+        // A copy left by an older version, or a run stopped before its delete, is cleared by the next run.
+        try PrivateFiles.directory(root.session(sid))
+        try PrivateFiles.write(Data("{}".utf8), to: root.session(sid).appendingPathComponent("meta.json"))
+        let again = try await importer(root, transcriber).run(recording())
+        #expect(again.outcome == .skipped && again.reason == "no speech")
+        #expect(!FileManager.default.fileExists(atPath: root.session(sid).path))
+        #expect(await transcriber.calls == 1)
+    }
+
+    @Test func missingSessionFilesWithFailedTranscriptionLeaveNoLedgerEntry() async throws {
+        let root = ImportRoot(try temporaryDirectory()), transcriber = FakeTranscriber(.success(speech))
+        let first = try await importer(root, transcriber).run(recording("file:sha256:x", source: .file))
+        try FileManager.default.removeItem(at: root.session(try #require(first.sid)))
+        await transcriber.set(.failure(Failure()))
+        let retry = try importer(root, transcriber)
+        let second = await retry.run(recording("file:sha256:x", source: .file))
+        #expect(second.outcome == .failed && second.state == nil && !second.isImported)
+        #expect(await retry.entry("file:sha256:x") == nil)
+        await transcriber.set(.success(speech))
+        #expect(try await importer(root, transcriber).run(recording("file:sha256:x", source: .file)).outcome == .imported)
+    }
+
+    @Test func backlogWithMissingSessionFilesIsPendingWithoutPushing() async throws {
+        let root = ImportRoot(try temporaryDirectory()), runner = FakeRunner()
+        let first = try await importer(root, FakeTranscriber(.success(speech))).run(recording())
+        try FileManager.default.removeItem(at: root.session(try #require(first.sid)))
+        let backlog = try await importer(root, FakeTranscriber(.success(speech)), runner: runner).pushBacklog(excluding: [])
+        #expect(backlog.map(\.outcome) == [.pending])
+        #expect(backlog.first?.reason == "session files missing" && backlog.first?.sid == first.sid)
+        #expect(await runner.calls.isEmpty)
     }
 
     @Test func ledgerAccountsForSilentAndForgottenRecordingsSoInboxFilesMove() async throws {

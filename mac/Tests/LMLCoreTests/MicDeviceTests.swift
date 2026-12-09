@@ -204,6 +204,13 @@ struct MicKeeperTests {
         #expect(update(airPods, recording: true, at: 7, mics: all) == .move(to: shure))
     }
 
+    @Test mutating func aMoveThatFailedDoesNotStopLaterMoves() {
+        #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
+        keeper.moveFailed()
+        #expect(update(airPods, at: 1) == nil, "the default never left AirPods, so this is not macOS taking it back")
+        #expect(update(airPods, recording: true, at: 2) == .move(to: shure))
+    }
+
     @Test mutating func aRetakeLongAfterTheMoveIsANewMoment() {
         #expect(update(airPods, recording: true, at: 0) == .move(to: shure))
         #expect(update(shure, recording: true, at: 1) == nil)

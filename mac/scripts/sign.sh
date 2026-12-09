@@ -5,6 +5,7 @@ set -euo pipefail
 umask 077
 target="$1"
 identifier="$2"
+# The folder keeps its name from before the rename: the identity in it is what source builds' permissions are keyed to.
 signing_dir="${LML_SIGNING_DIR:-$HOME/.config/live-meeting/signing}"
 identity_name="LiveMeetingListener Local Signing"
 # macOS's own LibreSSL, not whatever openssl is first in PATH: `security import` rejects the PKCS12 that OpenSSL 3 or

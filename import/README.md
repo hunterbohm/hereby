@@ -1,6 +1,6 @@
 # hereby-import
 
-`hereby-import` turns iPhone call recordings and audio files into Hereby sessions on the MacBook. A session is the same `meta.json` and `transcript.jsonl` pair Hereby writes (contract C1), so the mini files it through the same pipeline as a Mac call.
+`hereby-import` turns iPhone call recordings and audio files into Hereby sessions on your Mac. A session is the same `meta.json` and `transcript.jsonl` pair Hereby's Mac app writes for a call, so your mini (the server running `mini/`) files it through the same pipeline as a call recorded on the Mac. The two share one definition of those files, `mac/Sources/LMLCore/C1Contract.swift`, which `Sources/ImportCore/C1Contract.swift` links to.
 
 ## Commands
 
@@ -13,7 +13,7 @@
 | Option | Applies to | Effect |
 | --- | --- | --- |
 | `--root DIR` | all | Import root. Default `~/Library/Application Support/Hereby/imports`. |
-| `--push` | all | Sends each new session to the mini (C2) and signals done (C3). Without it nothing leaves the Mac. |
+| `--push` | all | Sends each new session's files to the mini, then tells the mini the session ended (see [Push](#push)). Without it nothing leaves the Mac. |
 | `--quiet` | all | Omits recordings that were already handled. |
 | `--since YYYY-MM-DD` | `phone` | Ignores calls that started before this local date. |
 | `--transcript-wait MIN` | `phone` | Minutes after a call ends to wait for Apple's transcript before transcribing on device. Default 30. |
@@ -38,19 +38,21 @@ Sessions live in `<root>/sessions/<sid>/`. The `sid` is the local start time plu
 
 `<root>/ledger.json` maps each recording id to its `sid` and state. A recording is imported once.
 
-| State | Meaning | Next run |
-| --- | --- | --- |
-| `written` | The session exists locally. | With `--push`, sends it. |
-| `pushed` | The mini acknowledged both files. | Signals done. |
-| `done` | `live-meeting-done` exited 0. | Nothing. |
-| `forgotten` | The mini answered exit 4 for this session. | Nothing. |
-| `empty` | Transcription found no speech. | Nothing. |
+| State | Meaning | Local session files | Next run |
+| --- | --- | --- | --- |
+| `written` | The session exists locally. | Kept. | With `--push`, sends it. |
+| `pushed` | The mini acknowledged both files. | Kept. | Signals done. |
+| `done` | `live-meeting-done` exited 0. | Deleted. | Nothing. |
+| `forgotten` | The mini answered exit 4 for this session. | Deleted. | Nothing. |
+| `empty` | Transcription found no speech. | Never written. | Nothing. |
 
-A recording that is pending or failed has no ledger entry and is tried again on the next run. Phone ids are `notes:<attachment ZIDENTIFIER>`. File ids are `file:sha256:<content hash>`, so a renamed or copied file is not imported twice. Runs that share a root wait for each other on `<root>/lock`.
+Once a session is `done`, `forgotten` or `empty`, its `<root>/sessions/<sid>/` folder is deleted, so no transcript stays on the Mac after the mini has it or forgot it. The ledger keeps the `sid`, so later runs still skip the recording. Each run also deletes any such folder left behind, for example by an earlier version.
+
+A recording that is pending or failed has no ledger entry and is tried again on the next run. When the session folder of a `written` or `pushed` recording is missing, the recording is imported again from scratch the next time it is presented. A backlog session that is not presented again reports `pending` with reason `session files missing`. Phone ids are `notes:<attachment ZIDENTIFIER>`. File ids are `file:sha256:<content hash>`, so a renamed or copied file is not imported twice. Runs that share a root wait for each other on `<root>/lock`.
 
 ## Push
 
-With `--push`, each new session goes to the mini over ssh to the `ssh_host` in `settings.toml` in this order:
+With `--push`, each new session goes to your mini over ssh, to the `ssh_host` in `settings.toml`, in this order:
 
 1. `live-meeting-receive <sid> transcript.jsonl 0` with the file on stdin.
 2. `live-meeting-receive <sid> meta.json 0` with the file on stdin.
@@ -60,7 +62,7 @@ Every send starts at offset 0, so a resend replaces the remote copy. An acknowle
 
 ## How Apple Notes stores a call recording
 
-The iPhone saves each recorded call as a note that holds one attachment of type `com.apple.m4a-audio`. The note syncs to the MacBook through iCloud. `hereby-import` copies `NoteStore.sqlite` with its `-wal` and `-shm` files to a scratch directory, reads the copy read-only, and deletes the copy.
+The iPhone saves each recorded call as a note that holds one attachment of type `com.apple.m4a-audio`. The note syncs to your Mac through iCloud. `hereby-import` copies `NoteStore.sqlite` with its `-wal` and `-shm` files to a scratch directory, reads the copy read-only, and deletes the copy.
 
 - The `com.apple.m4a-audio` row in `ZICCLOUDSYNCINGOBJECT` is the recording. Its `ZMEDIA` points to a media row for the mixed `Call with <name>.m4a`.
 - Each `public.mpeg-4-audio` row whose `ZPARENTATTACHMENT` is the recording is a fragment. It has `ZDURATION`, and its media row points to `moments_<date>-audio.MOV`.

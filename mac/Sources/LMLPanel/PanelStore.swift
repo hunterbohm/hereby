@@ -98,12 +98,7 @@ public final class PanelStore {
     /// Permissions whose macOS prompt is up, from Allow until the prompt is answered.
     public private(set) var asking: Set<Permission> = []
     public private(set) var restarting = false
-    /// The mic order as the panel lists it: connected mics most wanted first, and the ones `mic_order` names that
-    /// are not connected, each in its place.
-    public private(set) var micEntries: [MicOrder.Entry] = []
-    /// `mic_order` as last read.
-    public private(set) var micOrder: [String] = []
-    public private(set) var micProblem: MicProblem?
+    private var micList: MicList = .disabled
 
     @ObservationIgnored private var graceStart: Date
     @ObservationIgnored public let hasMini: Bool
@@ -153,27 +148,39 @@ public final class PanelStore {
     public func refreshMics() {
         guard let micSettings else { return }
         let url = micSettings.settings()
-        var order: [String] = []
-        do {
-            order = try Settings.load(url)?.micOrder ?? []
-            micProblem = nil
-        } catch {
-            micProblem = .unreadable(url)
-        }
-        micOrder = order
-        micEntries = MicOrder.entries(micSettings.connected(), order: order)
+        guard let order = try? Settings.load(url)?.micOrder ?? [] else { micList = .unreadable(url); return }
+        micList = .loaded(order: order, entries: MicOrder.entries(micSettings.connected(), order: order), unsaved: false)
     }
 
     /// The panel has mics to show; false in a panel made without `MicSettings`.
-    public var listsMics: Bool { micSettings != nil }
+    public var listsMics: Bool { if case .disabled = micList { false } else { true } }
+
+    /// The mic order as the panel lists it: connected mics most wanted first, and the ones `mic_order` names that
+    /// are not connected, each in its place. Empty when the settings file doesn't parse.
+    public var micEntries: [MicOrder.Entry] {
+        if case .loaded(_, let entries, _) = micList { entries } else { [] }
+    }
+
+    /// `mic_order` as last read.
+    public var micOrder: [String] {
+        if case .loaded(let order, _, _) = micList { order } else { [] }
+    }
+
+    public var micProblem: MicProblem? {
+        switch micList {
+        case .unreadable(let url): .unreadable(url)
+        case .loaded(_, _, unsaved: true): .unsaved
+        case .disabled, .loaded: nil
+        }
+    }
 
     /// The connected mics, most wanted first: hereby-mic moves to the first when a call starts.
     public var mics: [Mic] { micEntries.compactMap(\.mic) }
 
-    /// There is an order to open: more than one line, read from a file that parses.
+    /// There is an order to open: more than one line, or a mic that is not connected, which only the open list can
+    /// forget. Never from a file that doesn't parse, which leaves `micEntries` empty.
     public var canOrderMics: Bool {
-        if case .unreadable = micProblem { return false }
-        return micEntries.count > 1
+        micEntries.count > 1 || micEntries.contains { $0.mic == nil }
     }
 
     /// `mic` heads the list because `mic_order` names it, not only by kind: a mic plugged in later can't take its place.
@@ -189,6 +196,7 @@ public final class PanelStore {
 
     /// Drops `fragment`, a name `mic_order` holds for a mic that is not connected, from the settings file.
     public func forgetMic(_ fragment: String) {
+        if homeSelection == .mic(.absent(fragment)) { homeSelection = nil }
         saveMicOrder { $0.filter { $0 != fragment } }
     }
 
@@ -200,7 +208,7 @@ public final class PanelStore {
             refreshMics()
         } catch {
             refreshMics()
-            if micProblem == nil { micProblem = .unsaved }
+            if case .loaded(let order, let entries, _) = micList { micList = .loaded(order: order, entries: entries, unsaved: true) }
         }
     }
 
@@ -386,7 +394,9 @@ public final class PanelStore {
     }
 
     /// The live or paused call's event, whichever screen the panel shows.
-    public var liveHermes: HermesTarget? { hasMini ? live?.content.hermes : nil }
+    public var liveHermes: HermesTarget? { live.flatMap { hermesTarget(for: $0.content) } }
+
+    public func hermesTarget(for content: LiveContent) -> HermesTarget? { hasMini ? content.hermes : nil }
 
     /// The state to show: what the user just asked for, else what the feed says.
     public func hermes(_ target: HermesTarget) -> PanelHermes { hermesOverrides[target.key]?.state ?? target.feed }
@@ -575,21 +585,34 @@ public final class PanelStore {
     /// The live or paused call, if any, whichever screen the panel shows: the overlay keeps it while the panel shows
     /// earlier meetings.
     public var live: (content: LiveContent, paused: Bool)? {
-        switch liveScreen {
+        guard hasLiveCall else { return nil }
+        return switch liveScreen {
         case .recording(let content): (content, false)
         case .paused(let content): (content, true)
         case .idle, .before, .after, .access: nil
         }
     }
 
+    /// Whether `live` is set, without building the call's conversation.
+    var hasLiveCall: Bool { snapshot.phase == .recording || snapshot.phase == .paused }
+
     private var liveScreen: PanelScreen {
         PanelScreen.resolve(snapshot, now: now, focus: .auto, forgotten: forgotten, memory: memory, hasMini: hasMini)
     }
 
+    /// The live or paused call's sid, as `live` would give it, read straight from the snapshot: the overlay asks on
+    /// every tick and every new line, and building the whole conversation to get one string would be waste.
+    /// Keep it in step with the `.recording` and `.paused` cases of `PanelScreen.resolve`.
     private var liveSid: String? {
-        switch liveScreen {
-        case .recording(let content), .paused(let content): content.sid
-        case .idle, .before, .after, .access: nil
+        switch snapshot.phase {
+        case .recording: snapshot.sid
+        case .paused:
+            if snapshot.sid == nil, let memory, let frame = memory.pausedFrom, !forgotten.contains(memory.sid) {
+                frame.sid
+            } else {
+                snapshot.sid
+            }
+        case .idle, .armed, .ended: nil
         }
     }
 
@@ -703,6 +726,15 @@ public final class PanelStore {
             self?.tick()
         }
     }
+}
+
+/// The mic order as last read, or why there is none: a file that doesn't parse holds no order or lines.
+private enum MicList {
+    /// A panel made without `MicSettings`.
+    case disabled
+    case unreadable(URL)
+    /// `unsaved`: the last change could not be written, so the file and this list are as they were.
+    case loaded(order: [String], entries: [MicOrder.Entry], unsaved: Bool)
 }
 
 /// Home's two lists, each closed behind one row until asked for.

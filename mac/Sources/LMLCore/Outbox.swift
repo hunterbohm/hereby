@@ -123,8 +123,6 @@ public struct SyncReport: Sendable, Equatable {
 }
 
 public actor Outbox {
-    public static let sshOptions = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-                                    "-o", "ControlMaster=auto", "-o", "ControlPersist=120"]
     public static let heartbeatInterval: TimeInterval = 60
     private let paths: SessionPaths
     /// Nil when meetings stay on this Mac: `tick` then sends nothing and runs `done` itself.
@@ -146,10 +144,9 @@ public actor Outbox {
         guard stat(url.path, &info) == 0 else { return nil }
         return [Int(info.st_ino), Int(info.st_size), Int(info.st_mtimespec.tv_sec), Int(info.st_mtimespec.tv_nsec)]
     }
-    static func stamp(_ url: URL) -> [Int]? { fileStamp(url) }
     private func markIfFinished(_ sid: String, _ state: SyncState, _ directory: URL) {
         guard state.stage == .doneSignaled, state.pending_handoff == nil,
-              let stamp = Self.stamp(directory.appendingPathComponent("sync.json")) else { return }
+              let stamp = Self.fileStamp(directory.appendingPathComponent("sync.json")) else { return }
         finished[sid] = stamp
     }
     /// Called with each handoff once it is saved in `sync.json`; one that was saved but not yet reported is reported again after a restart.
@@ -160,7 +157,7 @@ public actor Outbox {
         self.paths = paths; self.mini = mini; self.done = done; self.onHandoff = onHandoff; self.runner = runner; self.interval = interval
     }
     public static func sshArguments(paths: SessionPaths, mini: Mini) -> [String] {
-        sshOptions + ["-o", "ControlPath=\"\(paths.root.appendingPathComponent(mini.controlName).path)\""]
+        SSHOptions.with(controlPath: paths.root.appendingPathComponent(mini.controlName))
     }
     public static func remoteCommand(paths: SessionPaths, mini: Mini, _ name: String, _ arguments: [String], input: Data? = nil, timeout: TimeInterval) -> ProcessCommand {
         let target = paths.test ? [mini.host, (["LML_ROOT=\"\(mini.shellRoot(test: true))\"", name] + arguments).joined(separator: " ")] : [mini.host, name] + arguments
@@ -175,7 +172,7 @@ public actor Outbox {
     /// `forgotten.json`, decoded again only when the file changes (other processes write it under `forgotten.lock`).
     public func tombstones() throws -> [String: Tombstone] {
         let url = paths.root.appendingPathComponent("forgotten.json")
-        guard let stamp = Self.stamp(url) else { tombstoneCache = nil; return [:] }
+        guard let stamp = Self.fileStamp(url) else { tombstoneCache = nil; return [:] }
         if let tombstoneCache, tombstoneCache.stamp == stamp { return tombstoneCache.entries }
         let entries = try JSON.read([String: Tombstone].self, from: url)
         tombstoneCache = (stamp, entries)
@@ -193,16 +190,18 @@ public actor Outbox {
     }
     public func cancelSession(_ sid: String) async {
         blocked.insert(sid)
-        transfers[sid]?.cancel()
+        // The runner's cancel kills whatever command is in flight, so it runs only when that command is this session's.
+        guard let task = transfers[sid] else { return }
+        task.cancel()
         await runner.cancel()
-        _ = await transfers[sid]?.result
+        _ = await task.result
     }
     /// Lets a session cancelled by `cancelSession` sync again, for a capture that failed rather than was forgotten.
     public func resume(_ sid: String) { blocked.remove(sid) }
     /// Kills the remote command in flight, if any.
     public func interrupt() async { await runner.cancel() }
     public func recordForget(_ sid: String, at now: Date) throws {
-        guard SessionPaths.validID(sid) else { throw CocoaError(.fileReadInvalidFileName) }
+        guard SessionID.isValid(sid) else { throw CocoaError(.fileReadInvalidFileName) }
         try PrivateFiles.directory(paths.root)
         let localOnly = mini == nil
         try updateTombstones { entries in
@@ -214,12 +213,12 @@ public actor Outbox {
         }
     }
     public func deleteSession(_ sid: String) throws {
-        guard SessionPaths.validID(sid) else { throw CocoaError(.fileReadInvalidFileName) }
+        guard SessionID.isValid(sid) else { throw CocoaError(.fileReadInvalidFileName) }
         let directory = paths.session(sid)
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
     }
     public func forget(_ sid: String, at now: Date) async throws {
-        guard SessionPaths.validID(sid) else { throw CocoaError(.fileReadInvalidFileName) }
+        guard SessionID.isValid(sid) else { throw CocoaError(.fileReadInvalidFileName) }
         await cancelSession(sid)
         try recordForget(sid, at: now)
         try deleteSession(sid)
@@ -227,7 +226,7 @@ public actor Outbox {
     public func recover() throws {
         try PrivateFiles.directory(paths.root); try PrivateFiles.directory(paths.sessions)
         let forgotten = try tombstones()
-        for directory in try FileManager.default.contentsOfDirectory(at: paths.sessions, includingPropertiesForKeys: nil) where SessionPaths.validID(directory.lastPathComponent) {
+        for directory in try FileManager.default.contentsOfDirectory(at: paths.sessions, includingPropertiesForKeys: nil) where SessionID.isValid(directory.lastPathComponent) {
             if forgotten[directory.lastPathComponent] != nil { try FileManager.default.removeItem(at: directory); continue }
             let url = directory.appendingPathComponent("meta.json")
             guard var meta = try? JSON.read(SessionMeta.self, from: url) else { continue }
@@ -270,8 +269,8 @@ public actor Outbox {
         guard pushSessions, FileManager.default.fileExists(atPath: paths.sessions.path) else { return report }
         for directory in try FileManager.default.contentsOfDirectory(at: paths.sessions, includingPropertiesForKeys: nil).sorted(by: { $0.path < $1.path }) {
             let sid = directory.lastPathComponent
-            if let stamp = finished[sid], stamp == Self.stamp(directory.appendingPathComponent("sync.json")) { continue }
-            guard SessionPaths.validID(sid), !blocked.contains(sid), try tombstones()[sid] == nil else { continue }
+            if let stamp = finished[sid], stamp == Self.fileStamp(directory.appendingPathComponent("sync.json")) { continue }
+            guard SessionID.isValid(sid), !blocked.contains(sid), try tombstones()[sid] == nil else { continue }
             let task = Task { try await self.sync(directory, sid: sid, at: now, force: force, mini: mini) }
             transfers[sid] = task
             let result = await task.result
@@ -306,24 +305,16 @@ public actor Outbox {
             let forgotten = (try? tombstones()) ?? [:]
             for directory in directories {
                 let sid = directory.lastPathComponent
-                if let stamp = finished[sid], stamp == Self.stamp(directory.appendingPathComponent("sync.json")) { continue }
-                guard SessionPaths.validID(sid), !blocked.contains(sid), forgotten[sid] == nil else { continue }
+                if let stamp = finished[sid], stamp == Self.fileStamp(directory.appendingPathComponent("sync.json")) { continue }
+                guard SessionID.isValid(sid), !blocked.contains(sid), forgotten[sid] == nil else { continue }
                 let state = (try? syncState(directory)) ?? SyncState()
                 if state.stage == .doneSignaled && state.pending_handoff == nil {
                     markIfFinished(sid, state, directory); continue
                 }
                 guard let meta = try? JSON.read(SessionMeta.self, from: directory.appendingPathComponent(SyncFile.meta.rawValue)) else { continue }
-                if mini == nil {
-                    if meta.state == .active { continue }
-                    consider(state.retry_at ?? now)
-                } else {
-                    if let retry = state.retry_at, retry > now { consider(retry) }
-                    else if state.stage == .streaming, meta.state == .active, meta.state == state.meta_state {
-                        consider(state.pushed_at?.addingTimeInterval(interval) ?? now)
-                    } else {
-                        consider(now)
-                    }
-                }
+                // A handoff saved but not reported is reported on the next tick.
+                if state.pending_handoff != nil { consider(now) }
+                if let due = dueAt(meta, state, mini: mini != nil) { consider(due) }
             }
         }
         guard let earliest else { return Self.heartbeatInterval }
@@ -342,15 +333,13 @@ public actor Outbox {
     private enum Delivery { case acked, failed, forgotten }
     private enum Forgotten { case forgottenActive, forgottenEnded }
 
-    private func due(_ meta: SessionMeta, _ state: SyncState, at now: Date, force: Bool) -> Bool {
-        guard force || (state.retry_at ?? .distantPast) <= now else { return false }
-        switch state.stage {
-        case .doneSignaled: return false
-        case .closeAcked, .verifying: return true
-        case .streaming:
-            if meta.state != state.meta_state || meta.state != .active { return true }
-            return state.pushed_at.map { now.timeIntervalSince($0) >= interval } ?? true
-        }
+    /// When `sync` next has work for a session, or nil while it has none: after its backoff (unless `force`), and for a
+    /// call still streaming unchanged, `interval` after its last push. Without a mini a call is handed off once it ends.
+    private func dueAt(_ meta: SessionMeta, _ state: SyncState, mini: Bool, force: Bool = false) -> Date? {
+        guard state.stage != .doneSignaled, mini || meta.state != .active else { return nil }
+        let retry = force ? .distantPast : state.retry_at ?? .distantPast
+        guard state.stage == .streaming, meta.state == .active, meta.state == state.meta_state else { return retry }
+        return max(retry, state.pushed_at?.addingTimeInterval(interval) ?? .distantPast)
     }
 
     private func sync(_ directory: URL, sid: String, at now: Date, force: Bool, mini: Mini?) async throws -> Forgotten? {
@@ -359,10 +348,9 @@ public actor Outbox {
         guard state.stage != .doneSignaled else { markIfFinished(sid, state, directory); return nil }
         guard let metaBytes = try? Data(contentsOf: directory.appendingPathComponent(SyncFile.meta.rawValue)),
               let meta = try? JSON.decoder().decode(SessionMeta.self, from: metaBytes) else { return nil }
-        guard due(meta, state, at: now, force: force) else { return nil }
+        guard let due = dueAt(meta, state, mini: mini != nil, force: force), due <= now else { return nil }
         var delivery = Delivery.acked
         if mini == nil {
-            guard meta.state != .active else { return nil }
             state.stage = .closeAcked
         } else if let mini, state.stage == .streaming || state.stage == .verifying {
             delivery = try await push(directory, sid: sid, meta: meta, metaBytes: metaBytes, state: &state, mini: mini)
@@ -515,7 +503,7 @@ public enum Retention {
         guard FileManager.default.fileExists(atPath: paths.sessions.path) else { return [] }
         let cutoff = now.addingTimeInterval(-Double(days) * 86400)
         return try FileManager.default.contentsOfDirectory(at: paths.sessions, includingPropertiesForKeys: nil).compactMap { directory in
-            guard SessionPaths.validID(directory.lastPathComponent),
+            guard SessionID.isValid(directory.lastPathComponent),
                   let meta = try? JSON.read(SessionMeta.self, from: directory.appendingPathComponent("meta.json")) else { return nil }
             return meta.state != .active && (meta.ended_at ?? meta.started_at) < cutoff ? meta.sid : nil
         }

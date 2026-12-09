@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -9,13 +10,13 @@ from zoneinfo import ZoneInfo
 import lml_settings
 from lml_common import dt, load_sessions, read_json, read_jsonl, safe_key
 from lml_events import is_meeting
-from lml_notes import front_matter, links, section
+from lml_notes import (as_dict, clip, front_matter, front_text, links, meetings_dir, note_times, plain,
+                       read_text, section, section_items, stamp)
 from lml_records import records
 
 ENDED = {'closed', 'failed', 'crashed'}
 FILING_GRACE = timedelta(minutes=75)
 LATE_START = timedelta(hours=2)
-MEETINGS = '06 - Contacts/Meetings'
 TASKS = '02 - Planning/Task Records'
 # Live work: the new words plus the old ones still in notes. backlog, triage, parked, done and canceled are not owed.
 OWES = {'todo', 'in-progress', 'waiting', 'in-review', 'open', 'blocked'}
@@ -25,20 +26,14 @@ CANCELLED = re.compile(r'^status:[ \t]*["\']?canceled["\']?[ \t]*$', re.M)
 REVIEW_SENT = ('photon', 'discord-fallback')
 RECENT = 5
 TODAY = 8
-LINE = 140
 SNIPPET = 90
 SUMMARY = 3
-BULLET = re.compile(r'^[ \t]*(?:>[ \t]*)*(?:[-*+]|\d+\.)[ \t]+')
 TIMES = re.compile(rb'"ts([01])":\s*"([^"\\]+)"')
 DUPLICATE = re.compile(r'^duplicate of \[*([^\]|]+?)(?:\|[^\]]*)?\]*\.?(?: \(filed from [^)]*\))?$', re.I)
 
 
 def _env(name, default):
     return Path(os.environ.get(name) or default).expanduser()
-
-
-def _dict(value):
-    return value if isinstance(value, dict) else {}
 
 
 def _strings(value):
@@ -52,50 +47,26 @@ def _when(value):
         return None
 
 
-def _stamp(moment, tz):
-    return moment.astimezone(tz).isoformat(timespec='seconds')
-
-
-def _read(path):
-    try:
-        return Path(path).read_text(encoding='utf-8')
-    except (OSError, ValueError):
-        return ''
-
-
 def note_url(vault, relative):
     return f"obsidian://open?vault={quote(Path(vault).name, safe='')}&file={quote(relative.removesuffix('.md'), safe='')}"
+
+
+def note_link(vault, path):
+    """An Obsidian link to a note in the vault; None for a note kept outside it (a meeting_notes folder elsewhere)."""
+    vault, path = Path(vault), Path(path)
+    return note_url(vault, path.relative_to(vault).as_posix()) if path.is_relative_to(vault) else None
 
 
 def note_title(stem):
     return re.sub(r'^\d{4}-\d{2}-\d{2} \d{4} ', '', stem)
 
 
-def _front(text):
-    match = re.match(r'---\n(.*?\n)---[ \t]*(?:\n|$)', text, re.S)
-    return match.group(1) if match else ''
-
-
-def _scalar(front, key):
-    match = re.search(rf'^{key}:[ \t]*(.*)$', front, re.M)
-    return match.group(1).strip().strip('"\'') if match else ''
-
-
-def _note_times(front, tz):
-    start_s = _scalar(front, 'start')
-    try:
-        start, end = (datetime.fromisoformat(value) for value in (start_s, _scalar(front, 'end') or start_s))
-    except ValueError:
-        return None
-    return tuple(t if t.tzinfo else t.replace(tzinfo=tz) for t in (start, end))
-
-
 def calendar_note(started, ended, notes, tz):
     """check_listener.calendar_event: the note overlapping the capture most, or one that started up to 2h before it."""
     best = None
     for path, text in notes:
-        front = _front(text)
-        times = None if CANCELLED.search(front) else _note_times(front, tz)
+        front = front_text(text)
+        times = None if CANCELLED.search(front) else note_times(front, tz)
         if times is None:
             continue
         start, end = times
@@ -108,23 +79,6 @@ def calendar_note(started, ended, notes, tz):
     return best[1] if best else None
 
 
-def _plain(text):
-    text = re.sub(r'!\[\[[^\]]*\]\]', ' ', text)
-    text = re.sub(r'\[\[([^\]|]*)\|([^\]]*)\]\]', r'\2', text)
-    text = re.sub(r'\[\[([^\]]*)\]\]', lambda m: m.group(1).split('#')[0].split('/')[-1], text)
-    text = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', text)
-    text = re.sub(r'(?m)^[ \t]*(?:>[ \t]*)*(?:\[![^\]]*\][+-]?[ \t]*)?(?:#+[ \t]+|[-*+][ \t]+(?:\[.\][ \t]+)?|\d+\.[ \t]+)?', '', text)
-    text = re.sub(r'\*\*|__|~~|`|\*', '', text)
-    return ' '.join(text.split())
-
-
-def _clip(text, limit=LINE):
-    if len(text) <= limit:
-        return text
-    cut = text[:limit - 1]
-    return (cut.rsplit(' ', 1)[0] if ' ' in cut[limit // 2:] else cut).rstrip(' ,;:.') + '…'
-
-
 def _day(value):
     try:
         day = date.fromisoformat(value)
@@ -135,15 +89,15 @@ def _day(value):
 
 def brief_lines(text):
     items = sorted(records(text), key=lambda r: r.date, reverse=True)
-    summaries = ((r.date, _plain(r.text.partition('\n')[2])) for r in items if r.kind == 'prior_meeting')
-    actions = (_plain(line) for r in items if r.kind in {'action_item', 'commitment'} for line in r.text.splitlines())
-    subjects = ((r.date, _plain(r.text.partition('\n')[0])) for r in items if r.kind == 'email')
+    summaries = ((r.date, plain(r.text.partition('\n')[2])) for r in items if r.kind == 'prior_meeting')
+    actions = (plain(line) for r in items if r.kind in {'action_item', 'commitment'} for line in r.text.splitlines())
+    subjects = ((r.date, plain(r.text.partition('\n')[0])) for r in items if r.kind == 'email')
     summary = next(((day, line) for day, line in summaries if line), None)
     action = next((line for line in actions if line), None)
     subject = next(((day, line) for day, line in subjects if line), None)
     lines = [summary and f'Last met {_day(summary[0])}: {summary[1]}', action and f'Open: {action}',
              subject and f'Email {_day(subject[0])}: {subject[1]}']
-    return [_clip(line) for line in lines if line]
+    return [clip(line) for line in lines if line]
 
 
 def owed(vault, note_text):
@@ -153,7 +107,7 @@ def owed(vault, note_text):
         return []
     tasks = []
     for path in (vault / TASKS).glob('*.md'):
-        meta = front_matter(_read(path))[0]
+        meta = front_matter(read_text(path))[0]
         status, title = meta.get('status'), meta.get('title')
         if isinstance(status, str) and status in OWES and links(meta.get('people')) & people:
             when = str(meta.get('due') or meta.get('scheduled') or '')[:10] or '9999'
@@ -168,8 +122,12 @@ def hermes_states():
     """Event key -> the `hermes` field, from the meeting-bot state. Empty when Hermes is on for nothing or the state is unreadable."""
     try:
         import meeting_bot
+    except ImportError:
+        return {}
+    try:
         return meeting_bot.hermes_states()
-    except Exception:
+    except Exception as exc:
+        print(f'hermes state unreadable: {exc!r}', file=sys.stderr)
         return {}
 
 
@@ -180,12 +138,12 @@ PHONE_ONLY = ('people', 'ical_uid')
 def meeting_card(root, event, calendar, vault, hermes=None):
     """One calendar event as the Mac panel and the iPhone feed show it: its note, brief, owed tasks and attendees."""
     key = str(event['key'])
-    relative = _dict(_dict(calendar.get('events')).get(event.get('event_id') or '')).get('path')
+    relative = as_dict(as_dict(calendar.get('events')).get(event.get('event_id') or '')).get('path')
     if not isinstance(relative, str) or not (vault / relative).is_file():
         relative = None
     stem = Path(relative).stem if relative else None
     try:
-        brief = _read(root / 'briefs' / (safe_key(key) + '.md'))
+        brief = read_text(root / 'briefs' / (safe_key(key) + '.md'))
     except ValueError:
         brief = ''
     others = [name.strip() for name in event.get('people') or [] if isinstance(name, str) and name.strip()]
@@ -193,7 +151,7 @@ def meeting_card(root, event, calendar, vault, hermes=None):
     return {'title': event.get('title') or (note_title(stem) if stem else 'Untitled meeting'),
             'start': event['start'], 'end': event['end'], 'meeting_url': event.get('meeting_url'),
             'note': stem, 'note_url': note_url(vault, relative) if relative else None,
-            'brief': brief_lines(brief) if brief else [], 'owed': owed(vault, _read(vault / relative)) if relative else [],
+            'brief': brief_lines(brief) if brief else [], 'owed': owed(vault, read_text(vault / relative)) if relative else [],
             'with': others[0].split()[0] if len(others) == 1 else None,
             'key': key, 'hermes': dict((hermes or {}).get(key, OFF)),
             'people': others, 'ical_uid': uid if isinstance(uid, str) and uid else None}
@@ -241,14 +199,14 @@ class Ledger:
     """What meeting processing recorded about listener captures, keyed by note id lm-<sid>."""
 
     def __init__(self, state):
-        listener = _dict(state.get('listener'))
+        listener = as_dict(state.get('listener'))
         self.processed = _strings(listener.get('processed'))
-        self.skipped = {key: reason for key, reason in _dict(listener.get('skipped')).items() if isinstance(key, str)}
-        self.filed = {record['note_id']: name for name, record in _dict(state.get('filed')).items()
+        self.skipped = {key: reason for key, reason in as_dict(listener.get('skipped')).items() if isinstance(key, str)}
+        self.filed = {record['note_id']: name for name, record in as_dict(state.get('filed')).items()
                       if isinstance(record, dict) and isinstance(record.get('note_id'), str) and record['note_id']}
         self.reviews = {}
         self.review_ids = {}
-        reviews = _dict(_dict(state.get('granola')).get('reviews')).items()
+        reviews = as_dict(as_dict(state.get('granola')).get('reviews')).items()
         for slug, review in sorted(((k, r) for k, r in reviews if isinstance(r, dict)),
                                    key=lambda item: str(item[1].get('created_at') or '')):
             note_id = review.get('note_id')
@@ -267,28 +225,11 @@ class Ledger:
         return 'waiting' if now - arrived < FILING_GRACE else 'failed'
 
 
-def _items(text):
-    """A section's bullets, one item each; a plain paragraph gives one item per sentence. Lead-ins ending in ':' are dropped."""
-    chunks = []
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
-            chunks.append(None)
-        elif BULLET.match(line) or not chunks or chunks[-1] is None:
-            chunks.append([bool(BULLET.match(line)), line])
-        else:
-            chunks[-1].append(line)
-    items = []
-    for bullet, *lines in filter(None, chunks):
-        plain = _plain('\n'.join(lines))
-        items.extend([plain] if bullet else re.split(r'(?<=[.!?])\s+(?=[A-Z0-9"“])', plain))
-    return [item for item in items if item and not item.endswith(':')]
-
-
 def digest(text):
     """A filed note's one-line snippet and up to three bullets from its Summary, then its Decisions."""
     body = front_matter(text)[1]
-    items = list(dict.fromkeys(item for name in ('Summary', 'Decisions') for item in _items(section(body, [name]))))
-    return (_clip(items[0], SNIPPET) if items else None), [_clip(item) for item in items[:SUMMARY]]
+    items = list(dict.fromkeys(item for name in ('Summary', 'Decisions') for item in section_items(section(body, [name]))))
+    return (clip(items[0], SNIPPET) if items else None), [clip(item) for item in items[:SUMMARY]]
 
 
 def _spans(path):
@@ -335,7 +276,7 @@ def spoken_at(spans, at):
 def marked_moments(session, tz):
     marks = [at for at in (_when(item.get('at')) for item in read_jsonl(session.path / 'marks.jsonl')) if at]
     spans = _spans(session.path / 'transcript.jsonl') if marks else []
-    return [{'at': _stamp(at, tz), 'text': _clip(spoken_at(spans, at))} for at in marks]
+    return [{'at': stamp(at, tz), 'text': clip(spoken_at(spans, at))} for at in marks]
 
 
 def _duplicated_note(reason, meetings):
@@ -355,14 +296,14 @@ def _review(review):
             'answered': bool(review.get('applied_at'))}
 
 
-def recent_entry(session, now, ledger, vault, tz):
+def recent_entry(session, now, ledger, vault, tz, meetings=None):
     sid, note_id = session.sid, 'lm-' + session.sid
     ended = session.ended_at()
     known_start = _when(session.meta.get('started_at'))
     started = known_start or ended
-    meetings = vault / MEETINGS
+    meetings = meetings or meetings_dir(vault)
     days = sorted({m.astimezone(tz).strftime('%Y-%m-%d') for m in (started - LATE_START, started, ended)})
-    notes = [(path, _read(path)) for day in days for path in sorted(meetings.glob(f'{day} *.md'))]
+    notes = [(path, read_text(path)) for day in days for path in sorted(meetings.glob(f'{day} *.md'))]
     review = ledger.reviews.get(note_id) or {}
     recorded = [meetings / Path(name).name for name in (ledger.filed.get(note_id), review.get('meeting'))
                 if isinstance(name, str)]
@@ -377,15 +318,15 @@ def recent_entry(session, now, ledger, vault, tz):
         arrived = max(ended, datetime.fromtimestamp((session.path / 'meta.json').stat().st_mtime, tz))
     except OSError:
         arrived = ended
-    state = ledger.state(note_id, _when(_dict(read_json(session.path / 'done.json')).get('at')), arrived, now)
+    state = ledger.state(note_id, _when(as_dict(read_json(session.path / 'done.json')).get('at')), arrived, now)
     note = ((filed or matched) if state == 'filed'
             else _duplicated_note(ledger.skipped.get(note_id), meetings) if state == 'skipped' else None)
-    snippet, summary = digest(_read(note)) if note else (None, [])
-    return {'sid': sid, 'title': title, 'ended_at': _stamp(ended, tz),
+    snippet, summary = digest(read_text(note)) if note else (None, [])
+    return {'sid': sid, 'title': title, 'ended_at': stamp(ended, tz),
             'duration_s': max(0, int((ended - known_start).total_seconds())) if known_start else None,
             'marks': len(read_jsonl(session.path / 'marks.jsonl')), 'state': state,
             'note': note.stem if note else None,
-            'note_url': note_url(vault, f'{MEETINGS}/{note.name}') if note else None,
+            'note_url': note_link(vault, note) if note else None,
             'review': _review(review), 'snippet': snippet, 'summary': summary,
             'marked_moments': marked_moments(session, tz)}
 
@@ -397,38 +338,47 @@ def live_session(root, sessions, now, tz):
         return None
     session = max(current, key=lambda s: (_when(s.meta.get('started_at')) or s.ended_at(), s.sid))
     sent = [entry for entry in read_jsonl(root / 'nudges' / (session.sid + '.jsonl')) if entry.get('gate') == 'sent']
-    warnings = [{'at': _stamp(at, tz), 'text': entry['text'], 'n': n}
+    warnings = [{'at': stamp(at, tz), 'text': entry['text'], 'n': n}
                 for n, entry in enumerate(sent, 1)
                 if (at := _when(entry.get('at'))) and isinstance(entry.get('text'), str) and entry['text'].strip()]
     return {'sid': session.sid, 'warnings': warnings}
 
 
 def load_sources(now, *, processing=None, calendar=None, vault=None, tz=None):
-    """The meeting-processing state, calendar-sync state, vault folder and display time zone every feed reads."""
-    processing = _dict(read_json(processing or _env('MEETING_PROCESSING_STATE', '~/.hermes/data/meeting-processing.json'), {}))
-    calendar = _dict(read_json(calendar or _env('CALENDAR_SYNC_STATE', '~/.hermes/data/calendar-sync.json'), {}))
-    vault = Path(vault or os.environ.get('MEETING_VAULT') or lml_settings.load().vault).expanduser()
+    """The meeting-processing state, calendar-sync state, vault folder, filed meetings folder and display time zone
+    every feed reads. The zone is $CALENDAR_SYNC_TZ when set, else the system's (now's)."""
+    settings = lml_settings.load()
+    processing = as_dict(read_json(processing or _env('MEETING_PROCESSING_STATE', '~/.hermes/data/meeting-processing.json'), {}))
+    calendar = as_dict(read_json(calendar or _env('CALENDAR_SYNC_STATE', '~/.hermes/data/calendar-sync.json'), {}))
+    vault = Path(vault or os.environ.get('MEETING_VAULT') or settings.vault).expanduser()
+    zone = os.environ.get('CALENDAR_SYNC_TZ')
     try:
-        tz = tz or ZoneInfo(os.environ.get('CALENDAR_SYNC_TZ') or 'America/Chicago')
+        tz = tz or (ZoneInfo(zone) if zone else now.tzinfo)
     except (KeyError, ValueError, OSError):
         tz = now.tzinfo
-    return processing, calendar, vault, tz
+    return processing, calendar, vault, meetings_dir(vault, settings), tz
+
+
+def schedule_events(root):
+    """The calendar events in <root>/schedule.json, then its `next` (the first meeting past the synced window)."""
+    schedule = as_dict(read_json(Path(root) / 'schedule.json', {}))
+    events = schedule.get('events')
+    events = events if isinstance(events, list) else []
+    return [*events, schedule['next']] if isinstance(schedule.get('next'), dict) else events
 
 
 def status(root, now, *, processing=None, calendar=None, vault=None, tz=None):
     """C4 status.json for the panel. Reads only; a missing or malformed source gives nulls or []."""
     root = Path(root)
-    processing, calendar, vault, tz = load_sources(now, processing=processing, calendar=calendar, vault=vault, tz=tz)
-    schedule = _dict(read_json(root / 'schedule.json', {}))
-    events = schedule.get('events')
-    if isinstance(events, list) and isinstance(schedule.get('next'), dict):
-        events = [*events, schedule['next']]
+    processing, calendar, vault, meetings, tz = load_sources(now, processing=processing, calendar=calendar, vault=vault,
+                                                            tz=tz)
+    events = schedule_events(root)
     sessions = load_sessions(root, now)
     ended = sorted((s for s in sessions if s.meta.get('state') in ENDED),
                    key=lambda s: (s.ended_at(), s.sid), reverse=True)[:RECENT]
     ledger = Ledger(processing)
     hermes = hermes_states()
-    return {'v': 1, 'at': _stamp(now, tz), 'next': next_meeting(root, events, now, calendar, vault, hermes),
+    return {'v': 1, 'at': stamp(now, tz), 'next': next_meeting(root, events, now, calendar, vault, hermes),
             'today': today(events, now, tz, hermes),
-            'recent': [recent_entry(s, now, ledger, vault, tz) for s in ended],
+            'recent': [recent_entry(s, now, ledger, vault, tz, meetings) for s in ended],
             'live': live_session(root, sessions, now, tz)}

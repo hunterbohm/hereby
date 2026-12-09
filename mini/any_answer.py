@@ -10,7 +10,8 @@ import lml_settings
 from lml_common import now_local, root_path
 from lml_hermes import CallFailed, TimedOut, ask_once, run_command
 from lml_notes import front_matter, section
-from lml_status import MEETINGS, note_title
+from lml_notes import meetings_dir
+from lml_status import note_title
 
 DEADLINE_S = 45
 KB_S = 8
@@ -163,7 +164,7 @@ def answer(question, *, root=None, vault=None, now=None, runner=None, hermes_run
     wanted, named = terms(question), days(question, now.date())
     if not wanted and not named:
         return NOT_FOUND
-    found = ranked(meetings(settings.meeting_notes or vault / MEETINGS, now.date().isoformat()), wanted, named)
+    found = ranked(meetings(meetings_dir(vault, settings), now.date().isoformat()), wanted, named)
     notes = [evidence(meeting, wanted) for meeting in found]
     records = knowledge(wanted, kb_runner, KB_S)
     if not notes and not records:

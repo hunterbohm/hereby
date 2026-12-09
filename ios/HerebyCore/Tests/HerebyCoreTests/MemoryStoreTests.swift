@@ -74,7 +74,7 @@ import Testing
 
     @Test func anApprovedReviewIsKeptLinkedAndSearchable() async throws {
         let store = try MemoryStore(directory: folder)
-        try await store.archive(review: pending, answer: answer, at: now)
+        try await store.archive(ArchivedReview(review: pending, answer: answer, at: now))
         let archived = try #require(await store.archivedReviews().first)
         #expect(archived.id == "r1" && archived.kept.map(\.id) == ["t1"] && archived.approvedAt == now)
         #expect(archived.answers == ["q1": "The annual pricing sheet"] && archived.questions.map(\.id) == ["q1"])
@@ -159,7 +159,7 @@ import Testing
             let store = try MemoryStore(directory: folder)
             try await store.apply(drops: [("d-feed", 1, .feed(feed)), ("d1", 2, .meeting(meeting("m1", "Roadmap", daysAgo: 1, summary: ["Beta"])))],
                                   maxSeq: 2, now: now)
-            try await store.archive(review: pending, answer: answer, at: now)
+            try await store.archive(ArchivedReview(review: pending, answer: answer, at: now))
         }
         let reopened = try MemoryStore(directory: folder)
         #expect(await reopened.cursor() == 2)
@@ -173,7 +173,7 @@ import Testing
         let store = try MemoryStore(directory: folder)
         try await store.apply(drops: [("d-feed", 1, .feed(feed)), ("d1", 2, .meeting(meeting("m1", "Roadmap", daysAgo: 1, summary: ["Beta"])))],
                               maxSeq: 2, now: now)
-        try await store.archive(review: pending, answer: answer, at: now)
+        try await store.archive(ArchivedReview(review: pending, answer: answer, at: now))
         try await store.index(recording: LocalRecording(id: "rec1", title: "Coffee", startedAt: now, notes: "beta notes"))
         try await store.wipeAll()
         #expect(await store.cursor() == 0)

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Hermes cron script (no-agent): pushes upcoming meeting briefs and filed meetings to Hereby Relay for paired iPhones.
+# Hermes cron script (no-agent): collects iPhone recordings from Hereby Relay, then pushes upcoming meeting briefs and
+# filed meetings to Relay for paired iPhones.
 set -eu
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$HOME/.npm-global/bin:${PATH:-}"
 export PATH
@@ -12,17 +13,17 @@ if [ -r "$phone_env" ]; then
 fi
 state="${MEETING_BOT_ROOT:-$HOME/.local/state/meeting-bot}"
 mkdir -p "$state" && chmod 700 "$state"
-if [ -z "${HEREBY_PHONE_PUSH_CMD:-}" ]; then
-    review_cli="${HEREBY_REVIEW_REPO:-$HOME/code/products/hereby-review}/dist/src/cli.js"
-    if [ -n "${HEREBY_BIN:-}" ] && [ -x "$HEREBY_BIN" ]; then
-        HEREBY_PHONE_PUSH_CMD="$HEREBY_BIN phone push"
-    elif command -v hereby >/dev/null 2>&1; then
-        HEREBY_PHONE_PUSH_CMD="$(command -v hereby) phone push"
-    elif command -v node >/dev/null 2>&1 && [ -f "$review_cli" ]; then
-        HEREBY_PHONE_PUSH_CMD="$(command -v node) $review_cli phone push"
-    else
-        exit 0
-    fi
-    export HEREBY_PHONE_PUSH_CMD
+log="$state/phone-sync.log"
+cli="$HOME/.local/bin/hereby-cli"
+if "$cli" --which >/dev/null 2>&1; then
+    # This is a copy in ~/.hermes/scripts, so the checkout is found through the installed command's link.
+    sync_cmd="$HOME/.local/bin/live-meeting-phone-sync"
+    mini=$(dirname "$(readlink "$sync_cmd" || echo "$sync_cmd")")
+    root=${LML_ROOT:-$(cd "$mini" && python3 -c 'import lml_settings; print(lml_settings.load().storage_root)' 2>/dev/null || true)}
+    root=${root:-$HOME/.local/state/live-meeting}
+    # Without Relay or a sync key this fails; the push below still runs.
+    "$cli" pull-sessions "$root/sessions" >>"$log" 2>&1 || true
+elif [ -z "${HEREBY_PHONE_PUSH_CMD:-}" ]; then
+    exit 0
 fi
-exec "$HOME/.local/bin/live-meeting-phone-sync" >>"$state/phone-sync.log" 2>&1
+exec "$HOME/.local/bin/live-meeting-phone-sync" >>"$log" 2>&1

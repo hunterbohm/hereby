@@ -225,6 +225,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--print', action='store_true', dest='print_only')
     args = parser.parse_args()
+    # Stdout is texted to the user, so a failure goes only to stderr, with exit 1 for the cron's failure log. The alert
+    # and the nudges fail on their own: one failing still runs the other. The message never quotes the exception, which
+    # can carry what was said in the call.
+    failed = False
     try:
         alert = health_check(root_path(), now_local(), dry_run=args.print_only)
         if alert:
@@ -232,16 +236,18 @@ def main():
     except lml_settings.SettingsError as exc:
         print(exc, file=sys.stderr)
         return 1
-    except Exception:
-        print('Hereby health check failed.', file=sys.stderr)
+    except Exception as exc:
+        print(f'Hereby health check failed ({type(exc).__name__}).', file=sys.stderr)
+        failed = True
     try:
         tick(print_only=args.print_only, deliver=lambda text: print(text, flush=True))
     except lml_settings.SettingsError as exc:
         print(exc, file=sys.stderr)
         return 1
-    except Exception:
-        print('Meeting nudge tick failed.', file=sys.stderr)
-    return 0
+    except Exception as exc:
+        print(f'Meeting nudge tick failed ({type(exc).__name__}).', file=sys.stderr)
+        failed = True
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

@@ -20,7 +20,7 @@ public enum AudioFiles {
             startedAt = modified.addingTimeInterval(-duration)
         }
         return Recording(id: "file:sha256:" + (try sha256(url)), source: .file, title: url.lastPathComponent,
-            startedAt: startedAt!, duration: duration, audio: .mixed(url), startEstimated: started == nil)
+            startedAt: startedAt!, duration: duration, content: .audio(.mixed(url)), startEstimated: started == nil)
     }
 
     public static func sha256(_ url: URL) throws -> String {

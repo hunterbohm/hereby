@@ -12,7 +12,12 @@ public struct ImportRoot: Sendable {
 }
 
 public struct LedgerEntry: Codable, Sendable, Equatable {
-    public enum State: String, Codable, Sendable { case written, pushed, done, forgotten, empty }
+    public enum State: String, Codable, Sendable {
+        case written, pushed, done, forgotten, empty
+        /// Only a session still on its way to the mini keeps its files here. Once the mini has it, forgot it, or it held
+        /// no speech, the local copy would only be a second copy of the transcript.
+        public var keepsFiles: Bool { self == .written || self == .pushed }
+    }
     public var sid: String
     public var state: State
     public var title: String?
@@ -59,7 +64,11 @@ public actor Importer {
         self.root = root; self.transcriber = transcriber; self.pusher = pusher; self.now = now
         self.transcriptWait = transcriptWait; self.timeZone = timeZone
         ledger = FileManager.default.fileExists(atPath: root.ledger.path)
-            ? try JSON.decoder().decode([String: LedgerEntry].self, from: Data(contentsOf: root.ledger)) : [:]
+            ? try JSON.read([String: LedgerEntry].self, from: root.ledger) : [:]
+        // Also clears sessions finished before this cleanup existed, or by a run that stopped between the ledger and the delete.
+        for entry in ledger.values where !entry.state.keepsFiles && SessionID.isValid(entry.sid) {
+            Self.discardFiles(root.session(entry.sid))
+        }
     }
 
     public func entry(_ id: String) -> LedgerEntry? { ledger[id] }
@@ -71,60 +80,66 @@ public actor Importer {
     }
 
     public func run(_ recording: Recording) async -> Outcome {
-        let base = Outcome(id: recording.id, outcome: .skipped, state: ledger[recording.id]?.state)
-        switch base.state {
-        case .done?, .forgotten?, .empty?:
-            return skipped(base)
-        case .written?, .pushed?:
-            if hasSessionFiles(ledger[recording.id]!.sid) {
-                return pusher == nil ? skipped(base) : await push(recording.id, outcome: base)
-            }
-            fallthrough
-        case nil:
-            let imported: Outcome
-            do {
-                guard let result = try await importSession(recording) else { return pending(base, recording) }
-                imported = result
-            } catch {
-                var failed = base
-                failed.outcome = .failed; failed.reason = "transcription failed: \(Self.describe(error))"
-                return failed
-            }
-            return imported.state == .written && pusher != nil ? await push(recording.id, outcome: imported) : imported
+        if let entry = ledger[recording.id] {
+            let base = Outcome(id: recording.id, outcome: .skipped, state: entry.state)
+            guard entry.state.keepsFiles else { return skipped(base) }
+            if hasSessionFiles(entry.sid) { return pusher == nil ? skipped(base) : await push(recording.id, outcome: base) }
+            // The local copy is gone, so the recording imports again. Dropping its entry first means a failed
+            // transcription leaves no ledger state, and an inbox file stays in the inbox for the next run.
+            do { try forget(recording.id) }
+            catch { return Outcome(id: recording.id, outcome: .failed, reason: "ledger not saved: \(Self.describe(error))") }
         }
+        let imported: Outcome
+        do {
+            imported = try await importSession(recording)
+        } catch {
+            return Outcome(id: recording.id, outcome: .failed, reason: "transcription failed: \(Self.describe(error))")
+        }
+        return imported.state == .written && pusher != nil ? await push(recording.id, outcome: imported) : imported
     }
 
     /// Pushes ledger sessions not presented this run, such as inbox files already moved or deleted notes.
     public func pushBacklog(excluding ids: Set<String>) async -> [Outcome] {
         guard pusher != nil else { return [] }
         var outcomes: [Outcome] = []
-        for (id, entry) in ledger.sorted(by: { $0.key < $1.key })
-        where !ids.contains(id) && (entry.state == .written || entry.state == .pushed) {
-            outcomes.append(await push(id, outcome: Outcome(id: id, outcome: .skipped, state: entry.state)))
+        for (id, entry) in ledger.sorted(by: { $0.key < $1.key }) where !ids.contains(id) && entry.state.keepsFiles {
+            let base = Outcome(id: id, outcome: .skipped, sid: entry.sid, state: entry.state)
+            if hasSessionFiles(entry.sid) {
+                outcomes.append(await push(id, outcome: base))
+            } else {
+                var pending = base
+                pending.outcome = .pending; pending.reason = "session files missing"
+                outcomes.append(pending)
+            }
         }
         return outcomes
     }
 
-    private func importSession(_ recording: Recording) async throws -> Outcome? {
-        if recording.transcript == nil, recording.audio == nil { return nil }
-        if recording.source == .phone, recording.transcript == nil,
-           now < recording.startedAt.addingTimeInterval(recording.duration + transcriptWait) { return nil }
-        let utterances: [Utterance]
-        if let transcript = recording.transcript { utterances = transcript }
-        else { utterances = try await transcriber.transcribe(recording.audio!) }
-        let session = SessionBuilder.build(recording, utterances: utterances,
-            asr: recording.transcript != nil ? SessionBuilder.appleASR : SessionBuilder.speechASR, timeZone: timeZone)
-        let sid = session.meta.sid
-        var outcome = Outcome(id: recording.id, outcome: .imported, sid: sid, rows: session.rows.count,
-            duration: recording.duration, first_ts0: session.rows.first?.ts0)
-        if session.rows.isEmpty {
-            try record(recording, sid: sid, state: .empty)
-            outcome.outcome = .skipped; outcome.reason = "no speech"; outcome.state = .empty
+    private func importSession(_ recording: Recording) async throws -> Outcome {
+        var outcome = Outcome(id: recording.id, outcome: .pending)
+        let utterances: [Utterance], asr: String
+        switch recording.content {
+        case .notDownloaded:
+            outcome.reason = "audio not downloaded"
             return outcome
+        case .transcript(let transcript):
+            (utterances, asr) = (transcript, SessionBuilder.appleASR)
+        case .audio(let plan):
+            if recording.source == .phone, now < recording.startedAt.addingTimeInterval(recording.duration + transcriptWait) {
+                outcome.reason = "waiting for Apple transcript"
+                return outcome
+            }
+            (utterances, asr) = (try await transcriber.transcribe(plan), SessionBuilder.speechASR)
         }
-        try write(session)
-        try record(recording, sid: sid, state: .written)
-        outcome.state = .written
+        let session = SessionBuilder.build(recording, utterances: utterances, asr: asr, timeZone: timeZone)
+        let state: LedgerEntry.State = session.rows.isEmpty ? .empty : .written
+        if state == .written { try write(session) }
+        try save(recording.id, LedgerEntry(sid: session.meta.sid, state: state, title: recording.title, imported_at: now))
+        outcome.outcome = state == .written ? .imported : .skipped
+        outcome.reason = state == .written ? nil : Self.reason(state)
+        outcome.sid = session.meta.sid; outcome.rows = session.rows.count
+        outcome.duration = recording.duration; outcome.first_ts0 = session.rows.first?.ts0
+        outcome.state = state
         return outcome
     }
 
@@ -135,30 +150,34 @@ public actor Importer {
         let directory = root.session(entry.sid)
         do {
             if entry.state == .written {
-                if try await pusher.send(sid: entry.sid, directory: directory) == .forgotten {
-                    entry.state = .forgotten; try save(id, entry)
-                    outcome.outcome = .skipped; outcome.reason = "forgotten on the mini"; outcome.state = .forgotten
-                    return outcome
-                }
-                entry.state = .pushed; try save(id, entry)
-                outcome.outcome = .pushed; outcome.state = .pushed
+                let delivery = try await pusher.send(sid: entry.sid, directory: directory)
+                try settle(id, &entry, to: delivery == .forgotten ? .forgotten : .pushed, outcome: &outcome)
+                if delivery == .forgotten { return outcome }
             }
             let bytes = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("transcript.jsonl").path)[.size] as? Int ?? 0
-            switch try await pusher.signalDone(sid: entry.sid, transcriptBytes: bytes) {
-            case .forgotten:
-                entry.state = .forgotten; try save(id, entry)
-                outcome.outcome = .skipped; outcome.reason = "forgotten on the mini"; outcome.state = .forgotten
-            case .done:
-                entry.state = .done; try save(id, entry)
-                outcome.outcome = .done; outcome.reason = nil; outcome.state = .done
-            case .stale:
-                entry.state = .written; try save(id, entry)
-                outcome.outcome = .failed; outcome.reason = "mini transcript size differs; resending next run"; outcome.state = .written
+            let state: LedgerEntry.State = switch try await pusher.signalDone(sid: entry.sid, transcriptBytes: bytes) {
+            case .done: .done
+            case .forgotten: .forgotten
+            case .stale: .written
             }
+            try settle(id, &entry, to: state, outcome: &outcome)
         } catch {
             outcome.outcome = .failed; outcome.reason = "push failed: \(Self.describe(error))"
         }
         return outcome
+    }
+
+    /// Saves the state a push reached and reports it. A stale done goes back to `written`, a failure that resends next run.
+    private func settle(_ id: String, _ entry: inout LedgerEntry, to state: LedgerEntry.State, outcome: inout Outcome) throws {
+        entry.state = state
+        try save(id, entry)
+        outcome.state = state
+        switch state {
+        case .written: outcome.outcome = .failed; outcome.reason = "mini transcript size differs; resending next run"
+        case .pushed: outcome.outcome = .pushed; outcome.reason = nil
+        case .done: outcome.outcome = .done; outcome.reason = nil
+        case .forgotten, .empty: outcome.outcome = .skipped; outcome.reason = Self.reason(state)
+        }
     }
 
     private func hasSessionFiles(_ sid: String) -> Bool {
@@ -168,22 +187,19 @@ public actor Importer {
     private func skipped(_ outcome: Outcome) -> Outcome {
         var outcome = outcome
         outcome.sid = ledger[outcome.id]?.sid
-        outcome.reason = switch outcome.state {
-        case .written?: "already imported"
-        case .pushed?: "already pushed"
-        case .done?: "already done"
-        case .forgotten?: "forgotten on the mini"
-        case .empty?: "no speech"
-        case nil: nil
-        }
+        outcome.reason = outcome.state.map(Self.reason)
         return outcome
     }
 
-    private func pending(_ outcome: Outcome, _ recording: Recording) -> Outcome {
-        var outcome = outcome
-        outcome.outcome = .pending
-        outcome.reason = recording.transcript == nil && recording.audio == nil ? "audio not downloaded" : "waiting for Apple transcript"
-        return outcome
+    /// Why a recording already in the ledger is skipped.
+    private static func reason(_ state: LedgerEntry.State) -> String {
+        switch state {
+        case .written: "already imported"
+        case .pushed: "already pushed"
+        case .done: "already done"
+        case .forgotten: "forgotten on the mini"
+        case .empty: "no speech"
+        }
     }
 
     private func write(_ session: Session) throws {
@@ -193,17 +209,29 @@ public actor Importer {
         var transcript = Data()
         for row in session.rows { transcript += try encoder.encode(row) + Data("\n".utf8) }
         try PrivateFiles.write(transcript, to: directory.appendingPathComponent("transcript.jsonl"))
-        try PrivateFiles.write(encoder.encode(session.meta), to: directory.appendingPathComponent("meta.json"))
+        try PrivateFiles.write(session.meta, to: directory.appendingPathComponent("meta.json"))
     }
 
-    private func record(_ recording: Recording, sid: String, state: LedgerEntry.State) throws {
-        try save(recording.id, LedgerEntry(sid: sid, state: state, title: recording.title, imported_at: now))
-    }
-
+    /// Records `entry`, then deletes its session files when its state no longer needs them. The ledger keeps the sid,
+    /// so later runs still skip the recording.
     private func save(_ id: String, _ entry: LedgerEntry) throws {
         ledger[id] = entry
+        try saveLedger()
+        if !entry.state.keepsFiles { Self.discardFiles(root.session(entry.sid)) }
+    }
+
+    private func forget(_ id: String) throws {
+        ledger[id] = nil
+        try saveLedger()
+    }
+
+    private func saveLedger() throws {
         try PrivateFiles.directory(root.url)
-        try PrivateFiles.write(JSON.encoder().encode(ledger), to: root.ledger)
+        try PrivateFiles.write(ledger, to: root.ledger)
+    }
+
+    private static func discardFiles(_ directory: URL) {
+        if FileManager.default.fileExists(atPath: directory.path) { try? FileManager.default.removeItem(at: directory) }
     }
 
     static func describe(_ error: Error) -> String {

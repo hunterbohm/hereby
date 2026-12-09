@@ -6,11 +6,16 @@ import os, plistlib, sys
 agents = os.path.join(sys.argv[1], 'Library', 'LaunchAgents')
 
 def arguments(label):
+    """An agent that is not installed holds nothing. One that cannot be read stops the reinstall, because guessing
+    would reset --since to today and silently skip every pending call from before."""
+    path = os.path.join(agents, label + '.plist')
     try:
-        with open(os.path.join(agents, label + '.plist'), 'rb') as handle:
+        with open(path, 'rb') as handle:
             return plistlib.load(handle).get('ProgramArguments', [])
-    except (OSError, plistlib.InvalidFileException):
+    except FileNotFoundError:
         return []
+    except Exception as error:
+        sys.exit(f'installed-args.py: cannot read {path}: {error}')
 
 phone = arguments('sh.hereby.recorder.import.phone')
 inbox = arguments('sh.hereby.recorder.import.inbox')

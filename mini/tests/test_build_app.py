@@ -39,7 +39,9 @@ SWIFT = '''#!/bin/sh
 echo "swift $*" >> "$STUB_STATE/calls"
 case "$*" in
     *--show-bin-path*) echo "$STUB_BIN" ;;
-    *) mkdir -p "$STUB_BIN"; printf '#!/bin/sh\\necho new build\\n' > "$STUB_BIN/hereby"; chmod +x "$STUB_BIN/hereby" ;;
+    *) mkdir -p "$STUB_BIN"
+       printf '#!/bin/sh\\necho new build\\n' > "$STUB_BIN/hereby"; printf '#!/bin/sh\\necho new mic\\n' > "$STUB_BIN/hereby-mic"
+       chmod +x "$STUB_BIN/hereby" "$STUB_BIN/hereby-mic" ;;
 esac
 '''
 
@@ -50,8 +52,9 @@ def box(tmp_path):
     (package / 'mac' / 'scripts').mkdir(parents=True)
     (package / 'handoff').mkdir()
     (package / 'mini').mkdir()
-    for script in ('build-app.sh', 'assemble-app.sh', 'install-app.sh', 'migrate-names.sh'):
+    for script in ('build-app.sh', 'assemble-app.sh', 'install-app.sh', 'install.sh', 'migrate-names.sh'):
         shutil.copy(REPO / 'mac' / 'scripts' / script, package / 'mac' / 'scripts' / script)
+    shutil.copytree(REPO / 'mac' / 'LaunchAgent', package / 'mac' / 'LaunchAgent')
     shutil.copy(REPO / 'mac' / 'Info.plist', package / 'mac' / 'Info.plist')
     shutil.copy(REPO / 'mac' / 'AppIcon.icns', package / 'mac' / 'AppIcon.icns')
     shutil.copytree(REPO / 'mac' / 'en.lproj', package / 'mac' / 'en.lproj')
@@ -218,12 +221,18 @@ def test_the_app_is_named_hereby_everywhere_macos_shows_it(box):
     assert json.loads(strings.stdout) == {'CFBundleDisplayName': 'Hereby', 'CFBundleName': 'Hereby'}
 
 
-def downloaded(box, identifier=LABEL):
-    """A checked release the updater unpacked, as the install job hands it to install-app.sh: it carries the migration."""
+def downloaded(box, identifier=LABEL, mic=False, starts=True):
+    """A checked release the updater unpacked, as the install job hands it to install-app.sh: it carries the migration,
+    and with mic, the mic helper. An app that does not start has no executable program, which the launchctl stub, like
+    launchd, loads without a process."""
     app = box / 'download' / APP
     (app / 'Contents' / 'MacOS').mkdir(parents=True)
     (app / 'Contents' / 'MacOS' / 'hereby').write_text('#!/bin/sh\necho signed build\n')
-    (app / 'Contents' / 'MacOS' / 'hereby').chmod(0o755)
+    (app / 'Contents' / 'MacOS' / 'hereby').chmod(0o755 if starts else 0o644)
+    if mic:
+        (app / 'Contents' / 'Helpers').mkdir()
+        (app / 'Contents' / 'Helpers' / 'hereby-mic').write_text('#!/bin/sh\necho signed mic\n')
+        (app / 'Contents' / 'Helpers' / 'hereby-mic').chmod(0o755)
     (app / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier, 'CFBundleExecutable': 'hereby'}))
     (app / 'Contents' / 'Resources' / 'scripts').mkdir(parents=True)
     shutil.copy(REPO / 'mac' / 'scripts' / 'migrate-names.sh', app / 'Contents' / 'Resources' / 'scripts' / 'migrate-names.sh')
@@ -336,7 +345,7 @@ def agent(box, label):
     return plistlib.loads((box / 'home' / 'Library' / 'LaunchAgents' / f'{label}.plist').read_bytes())
 
 
-def assert_migrated(box):
+def assert_migrated(box, mic='#!/bin/sh\necho lml-mic\n'):
     home = box / 'home'
     support = home / 'Library' / 'Application Support'
     data = support / 'Hereby'
@@ -350,7 +359,7 @@ def assert_migrated(box):
     assert (home / 'Library' / 'Logs' / 'Hereby' / 'mic.log').read_text() == 'earlier mic log\n'
     assert not os.path.lexists(home / 'Library' / 'Logs' / 'LiveMeetingListener')
     assert sorted(path.name for path in (data / 'bin').iterdir()) == ['hereby-import', 'hereby-mic']
-    assert (data / 'bin' / 'hereby-mic').read_text() == '#!/bin/sh\necho lml-mic\n'
+    assert (data / 'bin' / 'hereby-mic').read_text() == mic
     for path in (home / 'Library' / 'LaunchAgents').glob('*.plist'):
         assert b'LiveMeetingListener' not in path.read_bytes() and b'lml' not in path.read_bytes(), path.name
         assert agent(box, path.stem)['AssociatedBundleIdentifiers'] == [LABEL]
@@ -402,7 +411,8 @@ def test_a_source_build_moves_an_install_from_before_the_rename(box):
     legacy_install(box)
     result = build(box)
     assert result.returncode == 0, result.stderr
-    assert_migrated(box)
+    # The source build's own mic helper replaces the one the move renamed.
+    assert_migrated(box, mic='#!/bin/sh\necho new mic\n')
     assert 'pid = ' in (box / 'state' / LABEL).read_text()
 
 
@@ -443,3 +453,142 @@ def test_a_move_that_fails_halfway_leaves_hereby_running_and_a_second_run_finish
     result = install(box, downloaded(box))
     assert result.returncode == 0, result.stderr
     assert_migrated(box)
+
+
+MIC = f'{LABEL}.mic'
+
+
+def mic_helper(box):
+    return box / 'home' / 'Library' / 'Application Support' / 'Hereby' / 'bin' / 'hereby-mic'
+
+
+def installed_mic(box, loaded=True):
+    """The mic helper an earlier install left, and its agent, loaded and running unless loaded is False."""
+    path = mic_helper(box)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('#!/bin/sh\necho old mic\n')
+    path.chmod(0o700)
+    if loaded:
+        (box / 'state' / MIC).write_text(f'program = {path}\n\tpid = 999997\n')
+
+
+def mic_restarts(box):
+    return [line for line in verbs(box, 'kickstart') if line == f'kickstart -k gui/{os.getuid()}/{MIC}']
+
+
+def test_a_source_build_replaces_the_mic_helper_and_restarts_it(box):
+    installed_app(box)
+    load(box)
+    installed_mic(box)
+    result = build(box)
+    assert result.returncode == 0, result.stderr
+    assert mic_helper(box).read_text() == '#!/bin/sh\necho new mic\n'
+    assert mic_helper(box).stat().st_mode & 0o777 == 0o700
+    assert (box / 'Apps' / APP / 'Contents' / 'Helpers' / 'hereby-mic').exists()
+    assert len(mic_restarts(box)) == 1
+    # The helper restarts while Hereby is stopped, before Hereby comes back.
+    order = calls(box)
+    assert order.index(mic_restarts(box)[0]) < order.index(verbs(box, 'bootstrap')[0])
+
+
+def test_a_downloaded_release_replaces_the_mic_helper_and_restarts_it(box):
+    installed_app(box)
+    load(box)
+    installed_id(box, LABEL)
+    installed_mic(box)
+    result = install(box, downloaded(box, mic=True))
+    assert result.returncode == 0, result.stderr
+    assert 'signed build' in installed(box)
+    assert mic_helper(box).read_text() == '#!/bin/sh\necho signed mic\n'
+    assert len(mic_restarts(box)) == 1
+
+
+def test_a_mic_helper_that_is_not_loaded_is_replaced_but_not_started(box):
+    installed_app(box)
+    load(box)
+    installed_mic(box, loaded=False)
+    result = build(box)
+    assert result.returncode == 0, result.stderr
+    assert mic_helper(box).read_text() == '#!/bin/sh\necho new mic\n'
+    assert not mic_restarts(box)
+
+
+def test_a_build_to_another_destination_leaves_the_running_mic_helper_alone(box):
+    installed_mic(box)
+    load(box, program=box / 'Elsewhere' / APP / 'Contents' / 'MacOS' / 'hereby')
+    result = build(box)
+    assert result.returncode == 0, result.stderr
+    assert 'new build' in installed(box)
+    assert mic_helper(box).read_text() == '#!/bin/sh\necho old mic\n'
+    assert not mic_restarts(box) and not verbs(box, 'bootout')
+
+
+def test_a_new_app_that_does_not_start_is_rolled_back_and_the_old_one_restarted(box):
+    installed_app(box)
+    load(box)
+    installed_id(box, LABEL)
+    installed_mic(box)
+    result = install(box, downloaded(box, mic=True, starts=False))
+    assert result.returncode == 1 and 'Hereby did not start' in result.stderr
+    assert 'Putting the previous Hereby back' in result.stderr
+    assert 'old build' in installed(box)
+    assert (box / 'state' / LABEL).read_text() == f"program = {box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby'}\n\tpid = 999998\n"
+    assert agent(box, LABEL)['ProgramArguments'][0] == str(box / 'Apps' / APP / 'Contents' / 'MacOS' / 'hereby')
+    # The mic helper went back too, and restarted after each change.
+    assert mic_helper(box).read_text() == '#!/bin/sh\necho old mic\n'
+    assert len(mic_restarts(box)) == 2
+    # The new app was loaded, unloaded, and the old one loaded in its place.
+    assert [line.split()[0] for line in calls(box) if line.split()[0] in ('bootout', 'bootstrap')] == \
+        ['bootout', 'bootstrap', 'bootout', 'bootstrap']
+    assert not list((box / 'Apps').glob('.hereby-build.*'))
+
+
+def test_an_update_from_before_the_rename_that_does_not_start_puts_the_old_app_back(box):
+    plists = legacy_install(box)
+    result = install(box, downloaded(box, starts=False), destination=OLD_APP)
+    assert result.returncode == 1 and 'Hereby did not start' in result.stderr
+    legacy = box / 'Apps' / OLD_APP / 'Contents' / 'MacOS' / 'lml'
+    assert 'old build' in legacy.read_text() and not (box / 'Apps' / APP).exists()
+    # The agent runs the old program again, and logs where the move put the logs.
+    assert agent(box, LABEL)['ProgramArguments'] == plists[LABEL]['ProgramArguments']
+    assert agent(box, LABEL)['StandardErrorPath'] == f"{box / 'home'}/Library/Logs/Hereby/stderr.log"
+    assert (box / 'state' / LABEL).read_text() == f'program = {legacy}\n\tpid = 999998\n'
+    # A later update finishes the job.
+    shutil.rmtree(box / 'download')
+    result = install(box, downloaded(box), destination=OLD_APP)
+    assert result.returncode == 0, result.stderr
+    assert_migrated(box)
+
+
+def test_install_sh_keeps_any_home_literal_and_installs_the_app_named_by_the_destination(tmp_path):
+    home = tmp_path / 'ho&me|x'
+    (home / 'Library' / 'LaunchAgents').mkdir(parents=True)
+    clone = tmp_path / 'clone' / 'mac'
+    (clone / 'scripts').mkdir(parents=True)
+    for script in ('install.sh', 'migrate-names.sh'):
+        shutil.copy(REPO / 'mac' / 'scripts' / script, clone / 'scripts' / script)
+    shutil.copytree(REPO / 'mac' / 'LaunchAgent', clone / 'LaunchAgent')
+    app = tmp_path / 'Elsewhere' / APP
+    for path, text in ((app / 'Contents' / 'MacOS' / 'hereby', 'app'), (app / 'Contents' / 'Helpers' / 'hereby-mic', 'installed mic')):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\necho {text}\n')
+        path.chmod(0o755)
+    stubs = tmp_path / 'bin'
+    stubs.mkdir()
+    for name in ('launchctl', 'tmutil', 'swift'):
+        (stubs / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{tmp_path}/calls"\n')
+        (stubs / name).chmod(0o755)
+    environment = {**os.environ, 'HOME': str(home), 'PATH': f"{stubs}:{os.environ['PATH']}", 'LML_APP_DESTINATION': str(app)}
+    result = subprocess.run(['bash', str(clone / 'scripts' / 'install.sh')], capture_output=True, text=True, env=environment)
+    assert result.returncode == 0, result.stderr
+    agents = home / 'Library' / 'LaunchAgents'
+    main = plistlib.loads((agents / f'{LABEL}.plist').read_bytes())
+    assert main['ProgramArguments'] == [str(app / 'Contents' / 'MacOS' / 'hereby'), 'run']
+    assert main['StandardOutPath'] == f'{home}/Library/Logs/Hereby/stdout.log'
+    mic = plistlib.loads((agents / f'{MIC}.plist').read_bytes())
+    helper = home / 'Library' / 'Application Support' / 'Hereby' / 'bin' / 'hereby-mic'
+    assert mic['ProgramArguments'] == [str(helper)]
+    assert mic['StandardErrorPath'] == f'{home}/Library/Logs/Hereby/mic.err' and mic['Label'] == MIC
+    assert helper.read_text() == '#!/bin/sh\necho installed mic\n'
+    used = (tmp_path / 'calls').read_text()
+    assert 'swift' not in used and f'launchctl bootstrap gui/{os.getuid()} {agents / f"{MIC}.plist"}' in used

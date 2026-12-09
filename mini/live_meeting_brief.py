@@ -60,16 +60,24 @@ class Vault:
     projects: tuple = ()
 
 
-def load_vault(vault, project_map=None):
+def load_vault(vault, project_map=None, meeting_notes=None):
+    """People notes from the vault's contacts, and filed meetings from `meeting_notes` when set (settings.meeting_notes),
+    else from the contacts' Meetings folders."""
     contacts = Path(vault) / '06 - Contacts'
     people, meetings = [], []
     for path in sorted(contacts.rglob('*.md')):
+        if meeting_notes and path.is_relative_to(meeting_notes):
+            continue
         text = _read(path)
         meta, body = front_matter(text)
         if 'Meetings' in path.relative_to(contacts).parts:
-            meetings.append(Note(path, meta, body))
+            if not meeting_notes:
+                meetings.append(Note(path, meta, body))
         elif 'person' in meta.get('types', []):
             people.append(Note(path, meta, body, text.casefold()))
+    for path in sorted(Path(meeting_notes).rglob('*.md')) if meeting_notes else ():
+        meta, body = front_matter(_read(path))
+        meetings.append(Note(path, meta, body))
     try:
         with Path(project_map).open(encoding='utf-8') as stream:
             projects = tuple(csv.DictReader(stream, delimiter='\t'))
@@ -240,7 +248,7 @@ class Sources:
                 module.ACCOUNTS = saved
         return cls(events, module.normalize_attendees, module.event_key,
                    module.parse_event_dt, module.extract_terms, module.collect_gmail_context,
-                   vault=functools.partial(load_vault, settings.vault, settings.project_map),
+                   vault=functools.partial(load_vault, settings.vault, settings.project_map, settings.meeting_notes),
                    emails=settings.emails | set(settings.calendars), domains=settings.domains)
 
 

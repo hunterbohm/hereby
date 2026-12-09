@@ -10,19 +10,4 @@ if [ -r "$phone_env" ]; then
     . "$phone_env"
     set +a
 fi
-review_cli="${HEREBY_REVIEW_REPO:-$HOME/code/products/hereby-review}/dist/src/cli.js"
-if [ -n "${HEREBY_BIN:-}" ] && [ -x "$HEREBY_BIN" ]; then
-    [ -z "${HEREBY_PHONE_PUSH_CMD:-}" ] && export HEREBY_PHONE_PUSH_CMD="$HEREBY_BIN phone push"
-    exec "$HEREBY_BIN" phone answer --run "$HOME/.local/bin/live-meeting-phone" "$@"
-elif command -v hereby >/dev/null 2>&1; then
-    hereby_cmd=$(command -v hereby)
-    [ -z "${HEREBY_PHONE_PUSH_CMD:-}" ] && export HEREBY_PHONE_PUSH_CMD="$hereby_cmd phone push"
-    exec "$hereby_cmd" phone answer --run "$HOME/.local/bin/live-meeting-phone" "$@"
-elif command -v node >/dev/null 2>&1 && [ -f "$review_cli" ]; then
-    node_cmd=$(command -v node)
-    [ -z "${HEREBY_PHONE_PUSH_CMD:-}" ] && export HEREBY_PHONE_PUSH_CMD="$node_cmd $review_cli phone push"
-    exec "$node_cmd" "$review_cli" phone answer --run "$HOME/.local/bin/live-meeting-phone" "$@"
-else
-    echo "live-meeting-phone-answer: hereby CLI not found on PATH or at $review_cli" >&2
-    exit 1
-fi
+exec "$HOME/.local/bin/hereby-cli" phone answer --run "$HOME/.local/bin/live-meeting-phone" "$@"

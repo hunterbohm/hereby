@@ -29,7 +29,7 @@ hermes_python() {
 }
 
 run mkdir -p "$HOME/.local/bin" "$HOME/.hermes/scripts"
-for command in live-meeting-forget live-meeting-receive live-meeting-done live-meeting-sync-status live-meeting-ask live-meeting-quick live-meeting-phone live-meeting-phone-answer live-meeting-phone-sync meeting-bot; do
+for command in live-meeting-forget live-meeting-receive live-meeting-done live-meeting-sync-status live-meeting-ask live-meeting-quick live-meeting-phone live-meeting-phone-answer live-meeting-phone-sync meeting-bot hereby-cli; do
     if [ -e "$mini/$command" ]; then
         run chmod +x "$mini/$command"
     fi
@@ -42,84 +42,56 @@ for skill in live-meeting meeting-bot; do
     run ln -sfn "${mini%/mini}/hermes/skills/$skill" "$HOME/.hermes/skills/$skill"
 done
 
-# Hermes refuses a cron script that resolves outside ~/.hermes/scripts, so this is a copy, not a link.
-# Removing first keeps cp from writing through an old symlink into command-center.
-watch=$HOME/.hermes/scripts/listener-watch.sh
-if [ -L "$watch" ] || ! cmp -s "$mini/hermes-listener-watch.sh" "$watch"; then
-    run rm -f "$watch"
-    run cp "$mini/hermes-listener-watch.sh" "$watch"
-fi
+# Copies mini/SOURCE to ~/.hermes/scripts/SCRIPT and points Hermes job NAME at it, editing the job when it exists and
+# creating it otherwise. Hermes refuses a cron script that resolves outside ~/.hermes/scripts, so this is a copy, not a
+# link; removing first keeps cp from writing through an old symlink. A PROMPT makes it an agent job; OPTIONs follow.
+install_cron() {
+    cron_name=$1 cron_script=$2 cron_source=$3 cron_schedule=$4 cron_prompt=$5
+    shift 5
+    cron_target=$HOME/.hermes/scripts/$cron_script
+    if [ -L "$cron_target" ] || ! cmp -s "$mini/$cron_source" "$cron_target"; then
+        run rm -f "$cron_target"
+        run cp "$mini/$cron_source" "$cron_target"
+    fi
+    run chmod +x "$cron_target"
+    cron_state=$(hermes_python -c "from cron.jobs import resolve_job_ref; print(\"present\" if resolve_job_ref(\"$cron_name\") else \"absent\")")
+    case $cron_state in
+        present)
+            if [ -n "$cron_prompt" ]; then
+                run hermes cron edit "$cron_name" --schedule "$cron_schedule" --script "$cron_script" "$@" \
+                    --agent --prompt "$cron_prompt"
+            else
+                run hermes cron edit "$cron_name" --schedule "$cron_schedule" --script "$cron_script" "$@"
+            fi ;;
+        absent)
+            if [ -n "$cron_prompt" ]; then
+                run hermes cron create --name "$cron_name" --script "$cron_script" "$@" "$cron_schedule" "$cron_prompt"
+            else
+                run hermes cron create --name "$cron_name" --script "$cron_script" "$@" "$cron_schedule"
+            fi ;;
+        *)
+            echo "Unexpected Hermes job lookup output: $cron_state" >&2
+            exit 1 ;;
+    esac
+}
 
 # The notetaker's tick: starts a bot a minute before a call the user picked, watches it, and files the call. Its output
-# is texted to the user, so it prints only when something needs them. A script failure is not texted (every minute).
-tick=$HOME/.hermes/scripts/meeting-bot-tick.sh
-if [ -L "$tick" ] || ! cmp -s "$mini/hermes-meeting-bot-tick.sh" "$tick"; then
-    run rm -f "$tick"
-    run cp "$mini/hermes-meeting-bot-tick.sh" "$tick"
-fi
-run chmod +x "$tick"
-tick_job=meeting-bot-tick
+# is delivered to the user (iMessage through photon, or HEREBY_BOT_DELIVER=local), so it prints only when something
+# needs them. A script failure is not delivered (every minute).
 # A cron expression, not 'every 1m'. Hermes's scheduler looks for due jobs once a minute, at the same second each time.
 # An 'every 1m' job is due 60 seconds after its last run finished, which is just after that look, so it ran every 2
 # minutes. A '* * * * *' job is due at the next whole minute after its last run finished, so it runs every minute as long
 # as each run ends before that minute: the tick returns at once and leaves the slow work to `meeting-bot follow`.
-tick_schedule='* * * * *'
-tick_state=$(hermes_python -c "from cron.jobs import resolve_job_ref; print(\"present\" if resolve_job_ref(\"$tick_job\") else \"absent\")")
-case $tick_state in
-    present)
-        run hermes cron edit "$tick_job" --schedule "$tick_schedule" --script meeting-bot-tick.sh --no-agent \
-            --deliver photon --failure-deliver local ;;
-    absent)
-        run hermes cron create --name "$tick_job" --script meeting-bot-tick.sh --no-agent \
-            --deliver photon --failure-deliver local "$tick_schedule" ;;
-    *)
-        echo "Unexpected Hermes job lookup output: $tick_state" >&2
-        exit 1 ;;
-esac
+install_cron meeting-bot-tick meeting-bot-tick.sh hermes-meeting-bot-tick.sh '* * * * *' '' \
+    --no-agent --deliver "${HEREBY_BOT_DELIVER:-photon}" --failure-deliver local
 
 # Safe checkout auto-updater: fast-forwards to green origin/main when no call or bot is active.
-updater=$HOME/.hermes/scripts/hereby-auto-update.sh
-if [ -L "$updater" ] || ! cmp -s "$mini/hermes-hereby-auto-update.sh" "$updater"; then
-    run rm -f "$updater"
-    run cp "$mini/hermes-hereby-auto-update.sh" "$updater"
-fi
-run chmod +x "$updater"
-updater_job=hereby-auto-update
-updater_schedule='*/5 * * * *'
-updater_state=$(hermes_python -c "from cron.jobs import resolve_job_ref; print(\"present\" if resolve_job_ref(\"$updater_job\") else \"absent\")")
-case $updater_state in
-    present)
-        run hermes cron edit "$updater_job" --schedule "$updater_schedule" --script hereby-auto-update.sh --no-agent \
-            --deliver local --failure-deliver local ;;
-    absent)
-        run hermes cron create --name "$updater_job" --script hereby-auto-update.sh --no-agent \
-            --deliver local --failure-deliver local "$updater_schedule" ;;
-    *)
-        echo "Unexpected Hermes job lookup output: $updater_state" >&2
-        exit 1 ;;
-esac
+install_cron hereby-auto-update hereby-auto-update.sh hermes-hereby-auto-update.sh '*/5 * * * *' '' \
+    --no-agent --deliver local --failure-deliver local
 
-# iPhone feed & meeting sync: pushes changed briefs and filed meetings to Hereby Relay every 5 minutes.
-phone_sync=$HOME/.hermes/scripts/hereby-phone-sync.sh
-if [ -L "$phone_sync" ] || ! cmp -s "$mini/hermes-phone-sync.sh" "$phone_sync"; then
-    run rm -f "$phone_sync"
-    run cp "$mini/hermes-phone-sync.sh" "$phone_sync"
-fi
-run chmod +x "$phone_sync"
-phone_sync_job=hereby-phone-sync
-phone_sync_schedule='*/5 * * * *'
-phone_sync_state=$(hermes_python -c "from cron.jobs import resolve_job_ref; print(\"present\" if resolve_job_ref(\"$phone_sync_job\") else \"absent\")")
-case $phone_sync_state in
-    present)
-        run hermes cron edit "$phone_sync_job" --schedule "$phone_sync_schedule" --script hereby-phone-sync.sh --no-agent \
-            --deliver local --failure-deliver local ;;
-    absent)
-        run hermes cron create --name "$phone_sync_job" --script hereby-phone-sync.sh --no-agent \
-            --deliver local --failure-deliver local "$phone_sync_schedule" ;;
-    *)
-        echo "Unexpected Hermes job lookup output: $phone_sync_state" >&2
-        exit 1 ;;
-esac
+# iPhone sync: collects iPhone recordings from Hereby Relay and pushes changed briefs and filed meetings every 5 minutes.
+install_cron hereby-phone-sync hereby-phone-sync.sh hermes-phone-sync.sh '*/5 * * * *' '' \
+    --no-agent --deliver local --failure-deliver local
 
 # iPhone ask answerer: keeps `hereby phone answer --run live-meeting-phone` running via launchd on macOS.
 phone_label=sh.hereby.phone-answer
@@ -163,16 +135,20 @@ PY
     fi
 fi
 
-state=$(hermes_python -c "from cron.jobs import resolve_job_ref; print(\"present\" if resolve_job_ref(\"$job\") else \"absent\")")
-case $state in
-    present)
-        run hermes cron edit "$job" --schedule 'every 60m' --prompt "$prompt" --skill meeting-processing \
-            --script listener-watch.sh --agent --deliver local ;;
-    absent)
-        run hermes cron create --name "$job" --skill meeting-processing --script listener-watch.sh \
-            --deliver local 'every 60m' "$prompt" ;;
-    *)
-        echo "Unexpected Hermes job lookup output: $state" >&2
-        exit 1 ;;
-esac
-run hermes_python -c "import json, sys; from tools.cronjob_tools import cronjob; result = json.loads(cronjob(action=\"update\", job_id=\"$job\", enabled_toolsets=[\"terminal\", \"file\", \"skills\"])); sys.exit(0 if result.get(\"success\") else result.get(\"error\", \"update failed\"))"
+# Meeting processing files each capture through the user's meeting-processing skill. It is opt-in: without that skill's
+# watcher script there is nothing for the hourly agent job to run, so the job is left out.
+processing_script="${HEREBY_PROCESSING_SCRIPT:-$HOME/command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh}"
+if [ -x "$processing_script" ]; then
+    install_cron "$job" listener-watch.sh hermes-listener-watch.sh 'every 60m' "$prompt" \
+        --skill meeting-processing --deliver local
+    run hermes_python -c "import json, sys; from tools.cronjob_tools import cronjob; result = json.loads(cronjob(action=\"update\", job_id=\"$job\", enabled_toolsets=[\"terminal\", \"file\", \"skills\"])); sys.exit(0 if result.get(\"success\") else result.get(\"error\", \"update failed\"))"
+else
+    stale_state=$(hermes_python -c "from cron.jobs import resolve_job_ref; print(\"present\" if resolve_job_ref(\"$job\") else \"absent\")")
+    if [ "$stale_state" = present ]; then
+        run hermes cron remove "$job"
+    fi
+    if [ -e "$HOME/.hermes/scripts/listener-watch.sh" ] || [ -L "$HOME/.hermes/scripts/listener-watch.sh" ]; then
+        run rm -f "$HOME/.hermes/scripts/listener-watch.sh"
+    fi
+    echo "Skipped $job: no meeting-processing watcher at $processing_script (set HEREBY_PROCESSING_SCRIPT to use one)."
+fi

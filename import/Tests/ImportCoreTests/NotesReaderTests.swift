@@ -95,12 +95,11 @@ struct NotesReaderTests {
         #expect(scan.unreadable.map(\.id) == ["notes:BROKEN"])
         let ann = scan.recordings[0], bob = scan.recordings[1]
         #expect(ann.source == .phone && ann.title == "Call with Ann" && ann.startedAt == epoch && ann.duration == 600)
-        #expect(ann.audio == .tracks(container.appendingPathComponent("Accounts/ACCOUNT/Media/M14/1_GEN/moments-audio.MOV"), [.me, .them]))
-        #expect(ann.transcript?.map(\.speaker) == [.me, .them])
-        #expect(ann.transcript?.map(\.words.count) == [1, 2])
-        #expect(bob.transcript == nil)
+        guard case .transcript(let transcript) = ann.content else { Issue.record("Ann's call has Apple's transcript"); return }
+        #expect(transcript.map(\.speaker) == [.me, .them])
+        #expect(transcript.map(\.words.count) == [1, 2])
         #expect(bob.duration == 90)
-        #expect(bob.audio == .mixed(container.appendingPathComponent("Accounts/ACCOUNT/Media/M23/1_GEN/Call with Bob.m4a")))
+        #expect(bob.content == .audio(.mixed(container.appendingPathComponent("Accounts/ACCOUNT/Media/M23/1_GEN/Call with Bob.m4a"))))
         #expect(try Data(contentsOf: store) == before)
         #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
     }
@@ -116,7 +115,22 @@ struct NotesReaderTests {
         try mediaFile(container, id: "M13", generation: "1_GEN", name: "mixed.m4a")
         try mediaFile(container, id: "M14", generation: "1_GEN", name: "fragment.MOV")
         let scan = try await NotesReader(container: container, scratch: try temporaryDirectory(), trackCount: { _ in 1 }).scan()
-        #expect(scan.recordings.first?.audio == .mixed(container.appendingPathComponent("Accounts/ACCOUNT/Media/M13/1_GEN/mixed.m4a")))
+        #expect(scan.recordings.first?.content == .audio(.mixed(container.appendingPathComponent("Accounts/ACCOUNT/Media/M13/1_GEN/mixed.m4a"))))
+    }
+
+    @Test func callWithoutTranscriptUsesBothFragmentTracksOrWaitsForDownload() async throws {
+        let container = try temporaryDirectory()
+        try makeStore(container, rows: [
+            Row(pk: 1, values: ["ZFOLDERTYPE": 0]), note(pk: 10, title: "Call"),
+            call(note: 10, pk: 11, id: "TWO", data: DocBuilder.call(words: []), media: 13),
+            fragment(pk: 12, parent: 11, duration: 5, media: 14),
+            media(pk: 13, id: "M13", name: "mixed.m4a"), media(pk: 14, id: "M14", name: "fragment.MOV"),
+        ])
+        let reader = NotesReader(container: container, scratch: try temporaryDirectory(), trackCount: { _ in 2 })
+        #expect(try await reader.scan().recordings.first?.content == .notDownloaded)
+        try mediaFile(container, id: "M14", generation: "1_GEN", name: "fragment.MOV")
+        #expect(try await reader.scan().recordings.first?.content
+                == .audio(.tracks(container.appendingPathComponent("Accounts/ACCOUNT/Media/M14/1_GEN/fragment.MOV"), [.me, .them])))
     }
 
     @Test func missingStoreIsAnError() async throws {

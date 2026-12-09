@@ -24,7 +24,7 @@ struct HomeView: View {
                 if store.snapshot.phase == .armed { ArmedLine().padding(.bottom, 12) }
                 if let live = store.live {
                     BackToCall(content: live.content, paused: live.paused, store: store)
-                    if let target = store.liveHermes, store.hermes(target).isOn {
+                    if let target = store.hermesTarget(for: live.content), store.hermes(target).isOn {
                         HermesCard(target: target, store: store).padding(.top, 12)
                     }
                 } else if connecting {
@@ -82,7 +82,7 @@ struct HomeView: View {
     private var isBefore: Bool { if case .before = mode { true } else { false } }
 
     private var heroMeeting: PanelMeeting? {
-        guard store.live == nil else { return nil }
+        guard !store.hasLiveCall else { return nil }
         switch mode {
         case .idle(let content): return content.next
         case .before(let content): return content.meeting
@@ -114,8 +114,25 @@ struct HomeView: View {
         case .idle(let content): today = content.today
         case .before(let content): today = content.today
         }
-        let hero = heroMeeting
-        return today.filter { item in !(hero.map { $0.start == item.start && $0.title == item.title } ?? false) }
+        // A row is known by its start and title (`HomeSelection.event`): the call on top is left out, and if two
+        // calendars list the same meeting, keep the entry carrying a join link (or Hermes key).
+        let heroKey = heroMeeting.map { HomeSelection.event(start: $0.start, title: $0.title) }
+        var byKey: [HomeSelection: Int] = [:]
+        var out: [PanelAgendaItem] = []
+        for item in today {
+            let key = HomeSelection.event(start: item.start, title: item.title)
+            guard key != heroKey else { continue }
+            if let existing = byKey[key] {
+                let current = out[existing]
+                let gainsLink = current.meetingURL == nil && item.meetingURL != nil
+                let gainsKey = current.key == nil && item.key != nil && (current.meetingURL == nil || item.meetingURL != nil)
+                if gainsLink || gainsKey { out[existing] = item }
+            } else {
+                byKey[key] = out.count
+                out.append(item)
+            }
+        }
+        return out
     }
 
     private var recent: [AfterContent] {
@@ -133,7 +150,7 @@ struct HomeView: View {
         if !later.isEmpty {
             out.append(.group(.later, count: later.count))
             if open.contains(.later) {
-                out += later.enumerated().map { HomeRow.event($0.element, index: $0.offset) }
+                out += later.map(HomeRow.event)
             }
         }
         switch mode {
@@ -153,7 +170,7 @@ struct HomeView: View {
             }
         }
         // Hereby takes one recording at a time, and the hero already offers it for a call with no link.
-        if store.live == nil, !heroRecords { out.append(.recordInPerson) }
+        if !store.hasLiveCall, !heroRecords { out.append(.recordInPerson) }
         return out
     }
 
@@ -194,9 +211,14 @@ struct HomeView: View {
                 .onSubmit { submit(rows) }
                 .onKeyPress(.downArrow) { move(1, in: rows); return .handled }
                 .onKeyPress(.upArrow) { move(-1, in: rows); return .handled }
+                .onKeyPress(.delete) {
+                    guard store.anyDraft.isEmpty, case .mic(.absent(let fragment)) = store.homeSelection else { return .ignored }
+                    store.forgetMic(fragment)
+                    return .handled
+                }
                 .onKeyPress(.escape) {
                     if store.homeSelection != nil { store.homeSelection = nil; return .handled }
-                    guard store.live != nil, store.action == .idle else { return .ignored }
+                    guard store.hasLiveCall, store.action == .idle else { return .ignored }
                     store.navigate(.auto)
                     return .handled
                 }
@@ -232,7 +254,7 @@ struct HomeView: View {
             Task { await store.submitAnyAsk() }
         } else if let selected = store.homeSelection, let row = rows.first(where: { $0.selection == selected }) {
             activate(row)
-        } else if store.live != nil {
+        } else if store.hasLiveCall {
             store.navigate(.auto)
         } else if let url = heroMeeting?.meetingURL.flatMap(PanelLinks.url) {
             store.open(url)
@@ -398,18 +420,31 @@ private struct Countdown: View {
 
 // MARK: List
 
-public enum HomeSelection: Equatable, Sendable {
+/// A Home row by what it shows, never by its position, so opening a group above it keeps it the same row.
+public enum HomeSelection: Hashable, Sendable {
     case group(HomeGroup)
-    case event(Int)
+    case event(start: Date, title: String)
     case recent(String)
     case mic(MicOrder.Entry)
     case recordInPerson
+
+    /// By hand because `MicOrder.Entry` is only Equatable; a mic hashes by name, which equal mics share.
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .group(let group): hasher.combine(0); hasher.combine(group)
+        case .event(let start, let title): hasher.combine(1); hasher.combine(start); hasher.combine(title)
+        case .recent(let sid): hasher.combine(2); hasher.combine(sid)
+        case .mic(.mic(let mic)): hasher.combine(3); hasher.combine(mic.name)
+        case .mic(.absent(let fragment)): hasher.combine(4); hasher.combine(fragment)
+        case .recordInPerson: hasher.combine(5)
+        }
+    }
 }
 
 enum HomeRow: Equatable {
     /// The one row a closed list shows: its name and how many it holds.
     case group(HomeGroup, count: Int)
-    case event(PanelAgendaItem, index: Int)
+    case event(PanelAgendaItem)
     case recent(AfterContent)
     /// A line of the mic order and its place in it, counted from 1.
     case mic(MicOrder.Entry, place: Int)
@@ -418,7 +453,7 @@ enum HomeRow: Equatable {
     var selection: HomeSelection {
         switch self {
         case .group(let group, _): .group(group)
-        case .event(_, let index): .event(index)
+        case .event(let item): .event(start: item.start, title: item.title)
         case .recent(let row): .recent(row.sid)
         case .mic(let entry, _): .mic(entry)
         case .recordInPerson: .recordInPerson
@@ -429,7 +464,7 @@ enum HomeRow: Equatable {
         switch self {
         case .group:
             break   // Opening a list is the view's own state; see `HomeView.activate`.
-        case .event(let item, _):
+        case .event(let item):
             if let url = item.meetingURL.flatMap(PanelLinks.url) { store.open(url) }
         case .recent(let row):
             store.navigate(.call(row.sid, fromList: true))
@@ -445,9 +480,9 @@ enum HomeRow: Equatable {
 extension HomeRow {
     /// The row as the keyboard selection sees it: Hermes changing on a row is not a change to the list.
     var withoutHermes: HomeRow {
-        guard case .event(var item, let index) = self else { return self }
+        guard case .event(var item) = self else { return self }
         item.hermes = nil
-        return .event(item, index: index)
+        return .event(item)
     }
 }
 
@@ -461,9 +496,9 @@ struct HomeList: View {
     let activate: (HomeRow) -> Void
 
     var body: some View {
-        let lastMic = rows.lastIndex { if case .mic = $0 { true } else { false } }
+        let lastMic = rows.last { if case .mic = $0 { true } else { false } }
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+            ForEach(rows, id: \.selection) { row in
                 if row != .recordInPerson {
                     HomeRowView(row: row, selected: selection == row.selection, open: open, hint: hint(row), store: store) { activate(row) }
                         .onHover { inside in
@@ -471,7 +506,7 @@ struct HomeList: View {
                             else if selection == row.selection { selection = nil }
                         }
                 }
-                if index == lastMic { MicNote() }
+                if row == lastMic { MicNote() }
             }
         }
         .disabled(store.isBusy)
@@ -501,7 +536,7 @@ private struct HomeRowView: View {
 
     private var isActionable: Bool {
         switch row {
-        case .event(let item, _): item.meetingURL != nil
+        case .event(let item): item.meetingURL != nil
         case .group(.mic, _): store.canOrderMics
         case .mic(let entry, _): entry.mic.map { !store.micSaved($0) } ?? false
         default: true
@@ -542,6 +577,8 @@ private struct HomeRowView: View {
             .buttonStyle(.plain)
             .accessibilityLabel([title, detail, trailing].compactMap { $0 }.joined(separator: ", "))
             .accessibilityValue(value)
+            // VoiceOver reaches Forget from the line's Actions menu (VO-Cmd-Space); the button below is for the pointer.
+            .accessibilityActions { if let absent { Button("Forget") { store.forgetMic(absent) } } }
             .help(help)
             if let hermes {
                 HermesRowSwitch(target: hermes, store: store)
@@ -591,13 +628,13 @@ private struct HomeRowView: View {
 
     /// Meet calls the mini sent a key for, unless Hermes already took notes in them.
     private var hermes: HermesTarget? {
-        guard case .event(let item, _) = row, let target = store.hermesTarget(for: item), store.hermes(target).phase != .done else { return nil }
+        guard case .event(let item) = row, let target = store.hermesTarget(for: item), store.hermes(target).phase != .done else { return nil }
         return target
     }
 
     private var symbol: String {
         switch row {
-        case .event(let item, _): item.meetingURL == nil ? "calendar" : "video"
+        case .event(let item): item.meetingURL == nil ? "calendar" : "video"
         case .recent: "doc.text"
         case .group, .mic, .recordInPerson: "mic"
         }
@@ -608,7 +645,7 @@ private struct HomeRowView: View {
         case .group(.later, _): "Later today"
         case .group(.recent, _): "Recent"
         case .group(.mic, _): PanelCopy.micTitle
-        case .event(let item, _): item.title
+        case .event(let item): item.title
         case .mic(.mic(let mic), _): mic.name
         case .mic(.absent(let fragment), _): fragment
         case .recent(let row): row.title
@@ -637,7 +674,7 @@ private struct HomeRowView: View {
 
     /// An event that has started: its "Now" is the one time in the list that is not a clock time.
     private var underWay: Bool {
-        if case .event(let item, _) = row { return item.start <= store.now }
+        if case .event(let item) = row { return item.start <= store.now }
         return false
     }
 
@@ -652,7 +689,7 @@ private struct HomeRowView: View {
             hint?.text
         case .mic(_, let place):
             selected && isActionable ? (place == 1 ? "Keep first" : "Use first") : nil
-        case .event(let item, _):
+        case .event(let item):
             item.start <= store.now ? "Now" : PanelText.clock(item.start, in: store.timeZone, locale: store.locale)
         case .recent(let row):
             (row.startedAt ?? row.endedAt).map { PanelText.past($0, now: store.now, in: store.timeZone, locale: store.locale) }
@@ -737,7 +774,11 @@ struct HomeFooter: View {
     }
 
     private var status: (text: String, light: TallyLight.Status) {
-        if let live = store.live { return live.paused ? ("Paused", .paused) : ("Recording", .recording) }
+        switch store.snapshot.phase {
+        case .recording: return ("Recording", .recording)
+        case .paused: return ("Paused", .paused)
+        case .idle, .armed, .ended: break
+        }
         if store.snapshot.phase == .armed { return ("Call detected", .armed) }
         return store.health.isOK ? ("Ready", .ready) : ("Needs attention", .attention)
     }

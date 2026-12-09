@@ -460,9 +460,9 @@ struct MeetingPresence {
                 let snapshot = state.snapshot
                 let signal = detector.signal(snapshot, schedule: schedule)
                 let meetingOn = presence.isOn(signal: signal, at: snapshot.ts)
-                if try pause.observe(meetingSignal: signal, at: snapshot.ts) {
-                    detector.reset(); suppression = .off
-                }
+                do {
+                    if try pause.observe(meetingSignal: signal, at: snapshot.ts) { detector.reset(); suppression = .off }
+                } catch { FileHandle.standardError.write(Data("pause_observe_failed \(error)\n".utf8)) }
                 do {
                     // A held call files once its wait is over, or as soon as a different call starts. One whose
                     // analyzers failed finishing the held part files too, before the call can come back to it, through
@@ -502,9 +502,15 @@ struct MeetingPresence {
                 } catch { await failCapture(at: now) }
                 watch.enter("purge")
                 if lastPurge == nil || now.timeIntervalSince(lastPurge!) >= 86400 {
-                    let days = Retention.days(settings.retentionDays, schedule: schedule)
-                    for sid in try Retention.expired(in: paths, days: days, now: now) { try await outbox.forget(sid, at: now) }
+                    // A purge that fails waits a day like one that worked, so it never ends a call or loops launchd.
                     lastPurge = now
+                    let days = Retention.days(settings.retentionDays, schedule: schedule)
+                    do {
+                        for sid in try Retention.expired(in: paths, days: days, now: now) {
+                            do { try await outbox.forget(sid, at: now) }
+                            catch { FileHandle.standardError.write(Data("purge_failed sid=\(sid) \(error)\n".utf8)) }
+                        }
+                    } catch { FileHandle.standardError.write(Data("purge_failed \(error)\n".utf8)) }
                 }
                 watch.enter("publish")
                 await publish(at: now)
@@ -706,13 +712,8 @@ struct MeetingPresence {
         for entry in running { await entry.task.value }
     }
     func forgetSession(_ sid: String, reply: @escaping () throws -> Void) async throws {
-        guard SessionPaths.validID(sid) else { throw CocoaError(.fileReadInvalidFileName) }
-        if lastEnded?.sid == sid { lastEnded = nil }
-        lastForgotten = sid
-        if let entry = labeling.removeValue(forKey: sid) {
-            await entry.writer.discard(); entry.task.cancel()
-            try? FileManager.default.removeItem(at: paths.audio.appendingPathComponent(sid + ".caf"))
-        }
+        guard SessionID.isValid(sid) else { throw CocoaError(.fileReadInvalidFileName) }
+        await forgotEnded(sid)
         guard let session = capture, sid == session.writer.sid else {
             try await outbox.forget(sid, at: Date())
             syncWake.signal()
