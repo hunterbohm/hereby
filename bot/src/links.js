@@ -65,7 +65,13 @@ async function shortTail(secret, head) {
 }
 
 export async function newShort(secret) {
-  const head = [...crypto.getRandomValues(new Uint8Array(6))].map((b) => ALPHABET[b % ALPHABET.length]).join('');
+  let head = '';
+  while (head.length < 6) {
+    for (const byte of crypto.getRandomValues(new Uint8Array(6 - head.length))) {
+      const index = byte & 31;
+      if (index < ALPHABET.length) head += ALPHABET[index];
+    }
+  }
   return head + await shortTail(secret, head);
 }
 

@@ -19,7 +19,7 @@ test('tileScript draws full tile on init and updates, and uses 1px keepalive tic
   const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const origSetInterval = globalThis.setInterval;
   try {
-    Object.defineProperty(globalThis, 'location', { value: { host: 'meet.google.com' }, configurable: true });
+    Object.defineProperty(globalThis, 'location', { value: { origin: 'https://meet.google.com' }, configurable: true });
     Object.defineProperty(globalThis, 'document', {
       value: {
         createElement: () => ({ width: 0, height: 0, getContext: () => g, captureStream: () => ({ getVideoTracks: () => [{ clone: () => ({}) }] }) }),

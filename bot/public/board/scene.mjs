@@ -75,7 +75,7 @@ function line(id, points, { color = LINE, width = 3, arrow = false, label = '', 
 const itemId = (item) => `n:${item.id}`;
 
 // Each type of block, drawn in the area { x, y, w, h } under its title. Pushes to `out`.
-const DRAW = {
+const DRAW = { __proto__: null,
   list(block, area, out) {
     const actions = kindOf(block) === 'actions';
     let y = area.y;

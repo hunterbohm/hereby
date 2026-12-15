@@ -164,7 +164,7 @@ export function ticks(min, max, most = 5) {
 
 // --- The block itself ---------------------------------------------------------------------------------------------------
 
-const META = {
+const META = { __proto__: null,
   list: (b) => (b.items.length ? metaOfList(b) : ''),
   flow: (b) => (b.items.length ? `${b.items.length} step${b.items.length === 1 ? '' : 's'}` : ''),
   timeline: (b) => (b.items.length ? `${b.items.filter((i) => i.status === 'done').length} of ${b.items.length} done` : ''),
@@ -1624,7 +1624,7 @@ function drawSketch(body, block) {
   return new Map([[block.id, frame]]);
 }
 
-const DRAW = { list: drawList, flow: drawFlow, timeline: drawTimeline, chart: drawChart, table: drawTable, matrix: drawMatrix,
+const DRAW = { __proto__: null, list: drawList, flow: drawFlow, timeline: drawTimeline, chart: drawChart, table: drawTable, matrix: drawMatrix,
   mindmap: drawMindmap, stats: drawStats, funnel: drawFunnel, roadmap: drawRoadmap, tree: drawTree, swimlane: drawSwimlane,
   sketch: drawSketch };
 export const DRAWN = Object.keys(DRAW);

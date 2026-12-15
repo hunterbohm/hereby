@@ -96,7 +96,7 @@ export class Tile {
 // listed for Meet to pick, and a request for video gets the canvas while sound still comes from the real microphone.
 // `window.hermesTile(view)` sets what it says.
 export function tileScript({ fonts = [] } = {}) {
-  if (!location.host.endsWith('meet.google.com') || !navigator.mediaDevices) return;
+  if (location.origin !== 'https://meet.google.com' || !navigator.mediaDevices) return;
   // Square, with every word inside the middle 700 wide and 440 high: Meet fills each tile by cutting the picture to the
   // tile's shape, wide (about 2 to 1) on a big tile and square or tall beside a shared board (a 16:9 picture lost the
   // ends of "Board on screen" there, a test call, 2026-11-21). Beside a board Meet shows the whole square about 280
