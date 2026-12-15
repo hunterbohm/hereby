@@ -268,7 +268,7 @@ def others(attendees, emails=frozenset()):
     """
     def counts(person):
         email = str(person.get('email') or '').casefold()
-        return not (person.get('self') or email in emails or email.endswith('resource.calendar.google.com')
+        return not (person.get('self') or email in emails or email.endswith('@resource.calendar.google.com')
                     or str(person.get('response') or '').lower() == 'declined')
     return sum(1 for person in attendees if counts(person))
 

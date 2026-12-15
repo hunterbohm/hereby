@@ -292,11 +292,12 @@ def test_others_counts_the_voices_on_the_other_side_of_the_call(root, now, herme
     attendees = [{'name': 'Kim', 'email': 'kim@example.test'}, {'name': 'Lee', 'email': 'lee@example.test'},
                  {'email': 'sam@example.test', 'self': True}, {'email': 'sam.lee@example.org'},
                  {'email': 'pat@example.test', 'response': 'declined'},
+                 {'email': 'kim@otherresource.calendar.google.com'},
                  {'name': 'Room 4', 'email': 'c_123@resource.calendar.google.com'}]
     run(root=root, now=now, sources=sources_for([raw_event(now, attendees=attendees)], emails=frozenset({'sam.lee@example.org'})),
         settings={'retention_days': 14}, runner=hermes)
     upcoming = next(e for e in read_json(root / 'schedule.json')['events'] if e['key'] == 'upcoming')
-    assert (upcoming['attendee_count'], upcoming['others']) == (6, 2)
+    assert (upcoming['attendee_count'], upcoming['others']) == (7, 3)
 
 
 def far_event(now, **changes):

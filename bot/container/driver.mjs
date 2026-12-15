@@ -158,7 +158,7 @@ async function signIn() {
   await page.keyboard.press('Enter');
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
-    if (page.url().startsWith('https://meet.google.com')) return setState('joining');
+    if (new URL(page.url()).origin === 'https://meet.google.com') return setState('joining');
     const accept = page.getByRole('button', { name: /^(i understand|accept|not now|skip)$/i }).first();
     if (await visible(accept)) await accept.click().catch(() => {});
     await page.waitForTimeout(1000);

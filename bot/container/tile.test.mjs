@@ -90,7 +90,7 @@ test('a very long word in the tile caption is cut at the front to fit inside the
   };
   const win = {};
   const sandbox = {
-    location: { host: 'meet.google.com' },
+    location: { origin: 'https://meet.google.com' },
     navigator: { mediaDevices: { getUserMedia: async () => null, enumerateDevices: async () => [] } },
     document: {
       createElement: () => ({ width: 0, height: 0, getContext: () => ctx, captureStream: () => ({ getVideoTracks: () => [{ clone: () => ({}) }] }) }),

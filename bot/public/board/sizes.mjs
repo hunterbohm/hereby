@@ -11,7 +11,7 @@ export const PAD = 40; // a block's padding, top and bottom together (and left a
 export const LIST_COLUMN = 340; // the least width of a list's column of rows
 const lines = (text, width) => Math.max(1, Math.ceil((String(text || '').length * CHAR) / Math.max(60, width)));
 
-const NEEDS = {
+const NEEDS = { __proto__: null,
   // A wide list puts its rows side by side, LIST_COLUMN wide or more each (blocks.css), in reading order.
   list(block) {
     const actions = block.kind === 'actions';
