@@ -1,9 +1,18 @@
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+# Hereby's default folders, such as ~/vault, are in the home folder, and some are read when a module is imported. An empty
+# one keeps every test, and what it starts, out of the real notes and settings of whoever runs it.
+# The real one is kept for test_no_personal.py, by the first process only: pytest's workers inherit the empty one.
+os.environ.setdefault('HEREBY_TESTS_REAL_HOME', str(Path.home()))
+HOME = tempfile.TemporaryDirectory(prefix='hereby-home-')
+os.environ['HOME'] = HOME.name
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

@@ -1,0 +1,150 @@
+/// The user's calendars and mail, read through their own collector: a Python file with functions Hereby calls by name
+/// (`calendar_collector` in the settings). A Python runs it for as long as a brief needs answers from it.
+namespace helpers.calendar
+
+/// Answers one JSON line each: what is on the calendar, then the mail about the events it is asked for by number. What
+/// went wrong is told to the caller only, since it may quote the calendar.
+const SCRIPT: str = "import importlib.util, json, os, sys
+asked, said = os.fdopen(os.dup(0), encoding='utf-8'), os.fdopen(os.dup(1), 'w', encoding='utf-8')
+# What the collector or a program it starts prints or reads must stay out of the answers.
+os.dup2(2, 1)
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+
+
+def say(value):
+    said.write(json.dumps(value) + '\\n')
+    said.flush()
+
+
+try:
+    want = json.loads(asked.readline())
+    # The collector imports modules that sit beside it.
+    sys.path.insert(0, os.path.dirname(want['collector']))
+    spec = importlib.util.spec_from_file_location('_lml_prep', want['collector'])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    collect, invited, key = module.collect_events, module.normalize_attendees, module.event_key
+    moment, terms, mail = module.parse_event_dt, module.extract_terms, module.collect_gmail_context
+    # The collector reads its account list from a module global; mail keeps the collector's own accounts.
+    own = module.ACCOUNTS if want['calendars'] else None
+    if want['calendars']:
+        module.ACCOUNTS = want['calendars']
+    raws, health = collect(want['minutes'])
+    if want['calendars']:
+        module.ACCOUNTS = own
+    if not health.get('ok'):
+        say({'ok': False, 'status': health.get('status')})
+        sys.exit()
+    events = []
+    for raw in raws:
+        start, end = moment(raw.get('startLocal') or raw.get('start')), moment(raw.get('endLocal') or raw.get('end'))
+        if not start or not end or end <= start or raw.get('status') == 'cancelled':
+            continue
+        events.append((raw, start, end, invited(raw), str(key(raw, start))))
+    say({'ok': True, 'status': health.get('status'),
+         'events': [{'raw': raw, 'start': start.isoformat(), 'end': end.isoformat(), 'attendees': people, 'key': name}
+                    for raw, start, end, people, name in events]})
+    for line in asked:
+        raw, _, _, people, _ = events[int(line)]
+        say(list(mail(terms(raw, people), people)))
+except Exception as exc:
+    say({'failed': f'{type(exc).__name__}: {exc}'})
+    sys.exit(1)
+"
+
+/// One event that has a start and a later end.
+pub struct Entry { pub raw: std.json.Value, pub start: str, pub end: str, pub attendees: Vec<std.json.Value>, pub key: str }
+
+/// `whole` is false when some calendar could not be read, and then what was known before still counts; `status` is the
+/// collector's word for it.
+pub struct Calendar { priv child: std.sys.IoChild, priv ahead: std.bytes.Bytes, pub whole: bool, pub status: str, pub entries: Vec<Entry> }
+
+/// The calendar could not be read.
+@derive(std.Eq)
+pub struct Unread { pub why: str }
+
+pub fn unread(status: str) -> Unread { Unread { why: "The calendar could not be read (${if status == "" { "unknown" } else { status }})." } }
+
+/// The Python that Hereby's jobs run with: $HEREBY_PYTHON, else the first one in the installer's order.
+fn python() -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = std.sys.Env.var("HEREBY_PYTHON").unwrap_or("")
+    if set != "" { return set }
+    for path in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] { if helpers.files.is_file(path) { return path.clone() } }
+    std.sys.which("python3", .BinaryOnly) ?? "python3"
+}
+
+/// The next line it says.
+fn answer(mut child: std.sys.IoChild, mut ahead: std.bytes.Bytes) -> std.json.Value fails { Unread } {
+    let looked = 0u64
+    loop {
+        for i in looked..ahead.len() {
+            if ahead.view_of()[i] != 10u8 { continue }
+            let v = std.json.Value.parse_bytes(ahead.view_of()[0..i]) ?? fail unread("")
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(ahead.view_of()[i + 1..ahead.len()])
+            ahead = move rest
+            return v
+        }
+        looked = ahead.len()
+        if (std.sys.IoChild.read_stdout_some(mut child, mut ahead) ?? 0) == 0 { fail unread("") }
+    }
+}
+
+fn entry(v: std.json.Value) -> Entry fails { helpers.json.Broken } {
+    Entry {
+        raw: helpers.json.need(v, "raw")?, start: helpers.json.need_str(v, "start")?, end: helpers.json.need_str(v, "end")?,
+        attendees: helpers.json.items(helpers.json.need(v, "attendees")?)?, key: helpers.json.need_str(v, "key")?,
+    }
+}
+
+/// The events of its first answer, unless no calendar could be read.
+fn entries(v: std.json.Value) -> Option<Vec<Entry>> {
+    if !helpers.json.is_on(v, "ok") { return .None }
+    let out: Vec<Entry> = []
+    let items = helpers.json.items(helpers.json.at(v, "events")) ?? return .None
+    for item in items { out.push(entry(item) ?? return .None) }
+    .Some(move out)
+}
+
+/// Reads the calendars up to so many minutes from now. The collector sets its own time limits.
+pub fn read(collector: str, calendars: Vec<str>, minutes: i64) -> Calendar needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unread } {
+    // -P: a file in the folder this was started in must not stand in for one of Python's own.
+    let cmd = std.sys.Command { program: python(), args: ["-P", "-c", SCRIPT], cwd: "", env: .None, stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) ?? fail unread("")
+    let want = helpers.json.Obj.new()
+    want.text("collector", collector)
+    want.put("calendars", helpers.json.texts(calendars))
+    want.put("minutes", helpers.json.number(minutes))
+    let line = helpers.json.encode(want.done())
+    line.push_byte(10u8)
+    let _ = try std.sys.IoChild.write_all(mut child, line.view_of())
+    let ahead = std.bytes.Bytes.new()
+    let said = try answer(mut child, mut ahead)
+    if said is .Ok(v) && entries(v) is .Some(found) {
+        let status = helpers.json.str_at(v, "status") ?? ""
+        return Calendar { child: move child, ahead: move ahead, whole: status == "ok", status, entries: found }
+    }
+    end(move child)
+    let .Ok(v) = said else { fail unread("") }
+    fail (if helpers.json.str_at(v, "failed") is .Some(why) { Unread { why } } else { unread(helpers.json.str_at(v, "status") ?? "") })
+}
+
+/// The mail threads about one of the entries.
+pub fn Calendar.mail(mut c: Calendar, entry: u64) -> Vec<std.json.Value> fails { Unread } {
+    let _ = std.sys.IoChild.write_all(mut c.child, "$entry\n") ?? fail unread("")
+    let .List { items } = answer(mut c.child, mut c.ahead)? else { fail unread("") }
+    [items.get(i).clone() for i in 0..items.len()]
+}
+
+fn end(move child: std.sys.IoChild) needs { std.sys.Clock, std.sys.Process } {
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = helpers.child.soon(mut child)
+    let _ = try std.sys.IoChild.wait(move child)
+}
+
+/// Lets the collector's Python end.
+pub fn Calendar.close(move c: Calendar) needs { std.sys.Clock, std.sys.Process } {
+    let Calendar { child, .. } = move c
+    end(move child)
+}

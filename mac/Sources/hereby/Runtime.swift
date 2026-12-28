@@ -30,6 +30,7 @@ struct RunOptions {
     private let energy: AsyncStream<(Channel, CaptureEvent)?>.Continuation
     private let makeTranscriber: (Channel) -> any Transcriber
     private let micMeter = PeakMeter()
+    private var batches: [ChunkBatch] = []
     private var energyTask: Task<Void, Never>?
     private var source: (any SystemAudioSource)?
     private var mic: (any MicrophoneSource)?
@@ -90,7 +91,9 @@ struct RunOptions {
         let voice: Channel = writer.kind == .call ? .me : .room
         if writer.kind == .call {
             let meter = PeakMeter(); self.meter = meter
-            let themSink: @Sendable (AudioChunk) -> Void = { chunk in meter.add(chunk.samples); energyContinuation.yield((.them, .chunk(chunk))) }
+            let batch = ChunkBatch { energyContinuation.yield((.them, .chunk($0))) }
+            batches.append(batch)
+            let themSink: @Sendable (AudioChunk) -> Void = { chunk in meter.add(chunk.samples); batch.add(chunk) }
             if options.themFile == nil {
                 source = systemAudio?(themSink) ?? (backend == .tap ? TapSource(clock: clock, sink: themSink) : SCKSource(clock: clock, sink: themSink))
                 source?.onRebuild = { [weak self] reason in self?.requestRebuild(reason) }
@@ -105,11 +108,13 @@ struct RunOptions {
         }
         let micMeter = micMeter
         if options.meFile == nil {
-            let voiceSink: @Sendable (AudioChunk) -> Void = { chunk in micMeter.add(chunk.samples); energyContinuation.yield((voice, .chunk(chunk))) }
+            let batch = ChunkBatch { energyContinuation.yield((voice, .chunk($0))) }
+            batches.append(batch)
+            let voiceSink: @Sendable (AudioChunk) -> Void = { chunk in micMeter.add(chunk.samples); batch.add(chunk) }
             if let microphone { mic = microphone(voiceSink) }
             else {
                 let source = MicSource(clock: clock, sink: voiceSink)
-                source.onRunEnd = { energyContinuation.yield((voice, .endRun)) }
+                source.onRunEnd = { batch.flush(); energyContinuation.yield((voice, .endRun)) }
                 source.onConfigurationChange = { [weak self] in Task { await self?.refreshMic(restart: true) } }
                 mic = source
             }
@@ -258,6 +263,11 @@ struct RunOptions {
         await source?.stop()
         // Finished now, an analyzer that fails on the held part does so while the call is held, and the call files
         // closed. Left open, it failed once the call came back, which filed the whole call as failed.
+        endInput()
+    }
+    /// Ends the analyzers' input once the sources have stopped, after every sample they gave.
+    private func endInput() {
+        for batch in batches { batch.flush() }
         energy.yield(nil)
     }
     /// Listens again after a hold, into new analyzers once the held part's have finished. Throws if one of those
@@ -273,10 +283,10 @@ struct RunOptions {
         // System audio first: the call goes live, and the mic opens, only once it is back.
         let source = self.source
         do { try await source?.start() } catch {
-            await source?.stop(); energy.yield(nil)
+            await source?.stop(); endInput()
             throw error
         }
-        guard !stopped else { await source?.stop(); energy.yield(nil); return }
+        guard !stopped else { await source?.stop(); endInput(); return }
         suspended = false
         await refreshMic()
     }
@@ -290,6 +300,7 @@ struct RunOptions {
     }
     func finishAnalyzers(discard: Bool) async throws {
         if discard { for consumer in consumers { consumer.cancel() } }
+        for batch in batches { batch.flush() }
         energy.finish(); await energyTask?.value
         for continuation in streams.values { continuation.finish() }
         var failed = false
@@ -306,7 +317,39 @@ struct RunOptions {
         guard let recording, let start = await recording.finish() else { return nil }
         return (recording.url, start)
     }
+    /// The held call's audio so far, once its analyzers have written the last of its transcript.
+    func heldAudio() async -> (url: URL, start: Date)? {
+        for consumer in consumers { _ = await consumer.result }
+        guard let recording, let start = await recording.save() else { return nil }
+        return (recording.url, start)
+    }
     func deleteAudio() async { await recording?.delete() }
+}
+
+/// Joins a device's callbacks, about 94 a second, into chunks of `duration` before they leave the audio IO thread.
+/// Every chunk wakes the main actor, the writer, the recording and the analyzer in turn, so one per callback cost a
+/// call three times the CPU. Every sample goes on, in order: a new run, a rate change or a gap sends what is held
+/// first, and `flush` sends the rest once the source has stopped.
+final class ChunkBatch: Sendable {
+    static let duration = 0.1
+    /// How far a chunk's time may sit from the end of the one before it and still join it.
+    static let tolerance = 0.02
+    private let held = OSAllocatedUnfairLock<AudioChunk?>(initialState: nil)
+    private let sink: @Sendable (AudioChunk) -> Void
+    init(sink: @escaping @Sendable (AudioChunk) -> Void) { self.sink = sink }
+    func add(_ chunk: AudioChunk) {
+        held.withLock { held in
+            if var batch = held.take() {
+                if batch.runID == chunk.runID, batch.sampleRate == chunk.sampleRate,
+                   abs(chunk.at.timeIntervalSince(batch.at) - batch.duration) <= Self.tolerance {
+                    batch.samples += chunk.samples; held = batch
+                } else { sink(batch) }
+            }
+            let batch = held ?? chunk
+            if batch.duration >= Self.duration { held = nil; sink(batch) } else { held = batch }
+        }
+    }
+    func flush() { held.withLock { if let batch = $0.take() { sink(batch) } } }
 }
 
 /// Fed from the audio IO thread, so it holds an unfair lock for a few instructions and never blocks on a waiter.
@@ -389,10 +432,12 @@ struct MeetingPresence {
     static let accessWatch: TimeInterval = 5 * 60
     /// The setup window is open: the panel says so, and permissions are reread every second until it closes.
     nonisolated private let setupOpen = Mutex(false)
-    private var labeling: [String: (task: Task<Void, Never>, writer: SessionWriter)] = [:]
+    private var labeling: [String: (id: UUID, task: Task<Void, Never>, writer: SessionWriter)] = [:]
     private let labelSpeakers: @Sendable (URL, Date, Int?) async throws -> SpeakerTurns
     private let idleSleep = IdleSleepGuard()
     private var sleepWatcher: SleepWatcher?
+    /// A call still on as the lid closes is filed now. Detecting it again before the Mac sleeps would file a second, tiny one.
+    private var goingToSleep = false
     init(paths: SessionPaths, options: RunOptions, configURL: URL, settings: Settings,
          labelSpeakers: @escaping @Sendable (URL, Date, Int?) async throws -> SpeakerTurns = { try await SpeakerLabeler.label($0, start: $1, expected: $2) }) {
         self.paths = paths; self.options = options; self.configURL = configURL; self.settings = settings; self.labelSpeakers = labelSpeakers
@@ -498,8 +543,8 @@ struct MeetingPresence {
                     if try pause.observe(meetingSignal: signal, at: snapshot.ts) { detector.reset(); suppression = .off }
                 } catch { FileHandle.standardError.write(Data("pause_observe_failed \(error)\n".utf8)) }
                 do {
-                    // A held call files once its wait is over, or as soon as a different call starts. One whose
-                    // analyzers failed finishing the held part files too, before the call can come back to it, through
+                    // A held call is let go once its wait is over, or as soon as a different call starts. So is one
+                    // whose analyzers failed finishing the held part, before the call can come back to it, through
                     // end() like the others: it keeps its transcript, so it is closed, not failed.
                     let calKeys = schedule?.current(at: snapshot.ts).map(\.key) ?? []
                     if let hold, let held = capture, held.suspended, held.failure || hold.expired(at: now) || (signal && !hold.continues(
@@ -507,7 +552,7 @@ struct MeetingPresence {
                         watch.enter("file_held")
                         try await end(at: now, discard: false)
                     }
-                    if !options.test && !pause.isPaused && !manual {
+                    if !options.test && !pause.isPaused && !manual && !goingToSleep {
                         if suppression.lifts(at: now, meetingSignal: meetingOn) { suppression = .off }
                         if suppression == .off {
                             let transition = detector.update(snapshot, schedule: schedule)
@@ -518,9 +563,9 @@ struct MeetingPresence {
                                 else { try await begin(at: snapshot.ts, forced: false, kind: .call) }
                             case .activate: hold = nil; try await capture?.writer.activate(at: now); syncWake.signal()
                             case .discard:
-                                // A held call that came back for under 10 s goes back to waiting; its transcript stays.
-                                if hold != nil, let capture { await capture.suspend() } else { try await end(at: now, discard: true) }
-                            case .close: try await holdCall(at: now)
+                                // A held call that came back for under 10 s is held again; its transcript stays.
+                                if hold != nil { try await holdCall(at: now) } else { try await end(at: now, discard: true) }
+                            case .close(let endedAt): try await holdCall(at: endedAt)
                             default: break
                             }
                         }
@@ -541,7 +586,7 @@ struct MeetingPresence {
                     let days = Retention.days(settings.retentionDays, schedule: schedule)
                     do {
                         for sid in try Retention.expired(in: paths, days: days, now: now) {
-                            do { try await outbox.forget(sid, at: now) }
+                            do { try await outbox.forget(sid, at: now, expired: true) }
                             catch { FileHandle.standardError.write(Data("purge_failed sid=\(sid) \(error)\n".utf8)) }
                         }
                     } catch { FileHandle.standardError.write(Data("purge_failed \(error)\n".utf8)) }
@@ -594,7 +639,7 @@ struct MeetingPresence {
         } else if pause.isPaused {
             next.phase = .paused
         } else if let capture {
-            // Held: shown as ended and waiting to file, which it does unless the call comes back. On purpose, the
+            // Held: shown as ended, in case the call comes back. On purpose, the
             // heartbeat then reports idle and meta.json and live.json stop updating (a held capture does not tick), so
             // the mini's live features go quiet until the call comes back.
             next.phase = .ended; next.sid = capture.writer.sid; next.kind = capture.kind; next.heldUntil = hold?.until
@@ -612,9 +657,14 @@ struct MeetingPresence {
             current = next
         }
     }
-    private func prepareForSleep() async {
+    /// With a mini, waits for speaker labeling too: a session closes only after it, and one still open is filed when the
+    /// Mac next wakes. Labeling takes about 9 s per hour of call, and macOS sleeps after 30 s whatever this does. One that
+    /// needs longer goes on after the wake and keeps its speakers. Without a mini nothing files during sleep, so no wait.
+    func prepareForSleep(labelingWithin seconds: Double = 15) async {
+        goingToSleep = true; defer { goingToSleep = false }
         let delivery = Task { @MainActor in
             if self.capture != nil { try? await self.end(at: Date(), discard: self.detector.state != .active) }
+            if self.settings.mini != nil { await self.waitForLabeling(within: seconds) }
             if !self.options.noSync { await self.handleForgotten(self.outbox.flush(within: 10)) }
         }
         await withTaskGroup(of: Void.self) { group in
@@ -652,10 +702,11 @@ struct MeetingPresence {
         let config = try Config.load(configURL)
         var sid = SessionPaths.id(at: now)
         while FileManager.default.fileExists(atPath: paths.session(sid).path) { sid = SessionPaths.id(at: now) }
-        let writer = SessionWriter(sid: sid, startedAt: now, directory: paths.session(sid), test: options.test, kind: kind)
+        let writer = SessionWriter(sid: sid, startedAt: now, directory: paths.session(sid), test: options.test, kind: kind,
+                                   onLine: { [mainWake] in mainWake.signal() })
         await writer.setSchedule(schedule)
         let session = CaptureSession(writer: writer, startedAt: now, options: options, monitor: monitor, clients: detector.clients, backend: config.system_audio,
-                                     audio: paths.audio.appendingPathComponent(sid + ".caf"))
+                                     audio: paths.audio.appendingPathComponent(sid + ".wav"))
         capture = session
         idleSleep.hold(true)
         do {
@@ -677,7 +728,7 @@ struct MeetingPresence {
         if discard { await capture.writer.discard() }
         do {
             try await capture.stop(discard: discard)
-            let audio = await capture.themAudio()
+            let audio = hold?.filing == true ? nil : await capture.themAudio()
             let sid = capture.writer.sid
             if discard || lastForgotten == sid {
                 await capture.writer.discard()
@@ -685,12 +736,16 @@ struct MeetingPresence {
             } else if await capture.writer.shouldDiscardShortSession() {
                 await capture.deleteAudio()
                 if lastForgotten != sid { try await outbox.forget(sid, at: now); syncWake.signal() }
+            } else if hold?.filing == true {
+                // The hold filed it, or is filing it, and then the audio goes with that.
+                lastEnded = (sid, capture.kind, now)
+                if labeling[sid] == nil { await capture.deleteAudio() }
             } else if let audio, await capture.writer.isPersisted() {
-                let calKeys = await capture.writer.metadata().cal_keys
+                let meta = await capture.writer.metadata()
                 guard lastForgotten != sid else {
                     await capture.writer.discard(); await capture.deleteAudio(); return
                 }
-                label(capture.writer, audio: audio, expected: schedule?.others(keys: calKeys), endedAt: now)
+                file(capture.writer, meta, endedAt: now) { audio }
                 lastEnded = (sid, capture.kind, now)
             } else {
                 await capture.deleteAudio()
@@ -703,19 +758,30 @@ struct MeetingPresence {
             throw error
         }
     }
-    /// A detected call whose signal stayed gone: stops listening and holds the session for `CallHold.window`, so the
-    /// same call coming back continues it. A call that never recorded, or an in-person one, ends as before.
-    func holdCall(at now: Date) async throws {
-        guard let capture, capture.kind == .call, await capture.writer.isPersisted() else { try await end(at: now, discard: false); return }
+    /// A detected call whose signal stayed gone: stops listening, files the session, and holds it for
+    /// `CallHold.window`, so the same call coming back continues it. A call that never recorded, or an in-person one,
+    /// ends as before.
+    func holdCall(at endedAt: Date) async throws {
+        guard let capture, capture.kind == .call, await capture.writer.isPersisted() else { try await end(at: endedAt, discard: false); return }
         let meta = await capture.writer.metadata()
         await capture.suspend()
-        hold = CallHold(endedAt: now, apps: meta.apps, calKeys: meta.cal_keys)
+        // A sleep or forget that landed meanwhile has it now.
+        guard self.capture === capture, !capture.stopped else { return }
+        hold = CallHold(endedAt: endedAt, apps: meta.apps, calKeys: meta.cal_keys, filing: true)
         detector.reset()
+        file(capture.writer, meta, endedAt: endedAt) { await capture.heldAudio() }
     }
-    /// The held call came back: listening restarts into the same session. If the held part's analyzers failed or
-    /// capture will not restart, the held call files closed, and the next detection starts a new one.
+    /// The held call came back: listening restarts into the same session, which is filed again when it ends. If the
+    /// held part's analyzers failed or capture will not restart, the held call stays as filed, and the next detection
+    /// starts a new one.
     func resumeHeld(_ capture: CaptureSession, at now: Date) async throws {
-        do { try await capture.resume() }
+        do {
+            try await capture.resume()
+            guard self.capture === capture, !capture.stopped else { return }
+            hold?.filing = false
+            labeling.removeValue(forKey: capture.writer.sid)?.task.cancel()
+            try await capture.writer.resume(at: now); syncWake.signal()
+        }
         catch {
             FileHandle.standardError.write(Data("resume_failed \(error)\n".utf8))
             // resume() left it held with nothing listening. end() skips it if a sleep or forget is already ending it.
@@ -723,27 +789,36 @@ struct MeetingPresence {
             try await end(at: now, discard: false)
         }
     }
-    /// Labels the call's speakers off the main loop, deletes the audio, then closes the session, so the mini
-    /// files it with its speakers. A session whose labeling fails is closed without them.
-    private func label(_ writer: SessionWriter, audio: (url: URL, start: Date), expected: Int?, endedAt: Date) {
-        let sid = writer.sid
-        labeling[sid] = (Task { [weak self, labelSpeakers] in
-            defer { try? FileManager.default.removeItem(at: audio.url) }
-            do { try await writer.saveSpeakers(labelSpeakers(audio.url, audio.start, expected)) }
-            catch is CancellationError {}
-            catch { FileHandle.standardError.write(Data("speakers_failed \(error)\n".utf8)) }
-            do { try await writer.close(at: endedAt) } catch { FileHandle.standardError.write(Data("close_failed\n".utf8)) }
-            self?.syncWake.signal()
-            self?.labeling[sid] = nil
+    /// Labels the call's speakers off the main loop, then closes the session, so the mini files it with its speakers. A
+    /// session whose labeling fails is closed without them, and a short one is left to `end`, which forgets it. The audio
+    /// is deleted, unless the call is held and may come back to it.
+    private func file(_ writer: SessionWriter, _ meta: SessionMeta, endedAt: Date, audio: @escaping @MainActor () async -> (url: URL, start: Date)?) {
+        let id = UUID(), sid = writer.sid, expected = schedule?.others(keys: meta.cal_keys)
+        labeling[sid] = (id, Task { [weak self, labelSpeakers] in
+            let audio = await audio()
+            if await !writer.shouldDiscardShortSession() {
+                do { if let audio { try await writer.saveSpeakers(labelSpeakers(audio.url, audio.start, expected), resumed: meta.resumed) } }
+                catch is CancellationError {}
+                catch { FileHandle.standardError.write(Data("speakers_failed \(error)\n".utf8)) }
+                do { try await writer.close(at: endedAt, resumed: meta.resumed) } catch { FileHandle.standardError.write(Data("close_failed\n".utf8)) }
+            }
+            // Neither forgotten, which deleted the audio, nor back on the call, which still records it.
+            guard let self, self.labeling[sid]?.id == id else { return }
+            self.labeling[sid] = nil
+            self.syncWake.signal()
+            if let audio, self.capture?.writer !== writer { try? FileManager.default.removeItem(at: audio.url) }
         }, writer)
     }
     /// On quit: gives labeling a few seconds, then stops it and closes each session without speakers.
     func finishLabeling(within seconds: Double = 12) async {
-        let deadline = Date().addingTimeInterval(seconds)
-        while !labeling.isEmpty, Date() < deadline { try? await Task.sleep(for: .milliseconds(200)) }
+        await waitForLabeling(within: seconds)
         let running = labeling.values
         for entry in running { entry.task.cancel() }
         for entry in running { await entry.task.value }
+    }
+    private func waitForLabeling(within seconds: Double) async {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !labeling.isEmpty, Date() < deadline { try? await Task.sleep(for: .milliseconds(200)) }
     }
     func forgetSession(_ sid: String, reply: @escaping () throws -> Void) async throws {
         guard SessionID.isValid(sid) else { throw CocoaError(.fileReadInvalidFileName) }
@@ -780,7 +855,8 @@ struct MeetingPresence {
     /// Acts on calls the mini said were forgotten, from a regular tick or a flush before sleep.
     private func handleForgotten(_ report: SyncReport) async {
         for sid in report.forgottenActive { await forgetRemotely(sid) }
-        for sid in report.forgottenEnded { await forgotEnded(sid) }
+        // A held call is filed, so the mini can forget it as ended while it may still come back.
+        for sid in report.forgottenEnded { if capture?.writer.sid == sid { await forgetRemotely(sid) } else { await forgotEnded(sid) } }
     }
     /// An ended call the mini forgot before its upload finished: the outbox already deleted it, so only the panel's
     /// saved frame and any speaker labeling still running for it are left to drop.
@@ -789,7 +865,7 @@ struct MeetingPresence {
         lastForgotten = sid
         if let entry = labeling.removeValue(forKey: sid) {
             await entry.writer.discard(); entry.task.cancel()
-            try? FileManager.default.removeItem(at: paths.audio.appendingPathComponent(sid + ".caf"))
+            try? FileManager.default.removeItem(at: paths.audio.appendingPathComponent(sid + ".wav"))
         }
     }
     private func forgetRemotely(_ sid: String) async {

@@ -142,9 +142,11 @@ def config(path=None):
     return value if isinstance(value, dict) else {}
 
 
-def forgotten_sids(root):
+def forgotten_sids(root, *, expired=True):
+    """Every session deleted here; with `expired` False, only those the user forgot, not those retention_days ended.
+    A line that does not say which it was counts as the user's."""
     return {sid for item in read_jsonl(Path(root) / 'forgotten.jsonl')
-            if isinstance((sid := item.get('sid')), str) and sid}
+            if isinstance((sid := item.get('sid')), str) and sid and (expired or not item.get('expired'))}
 
 
 def forgotten(root, sid):
@@ -200,9 +202,9 @@ class Session:
 
 
 def load_sessions(root, now, *, allow_test=False):
-    result = []
+    result, gone = [], forgotten_sids(root)
     for path in (Path(root) / 'sessions').glob('*'):
-        if not path.is_dir() or forgotten(root, path.name):
+        if not path.is_dir() or path.name in gone:
             continue
         meta = read_json(path / 'meta.json', {})
         live = read_json(path / 'live.json', {})

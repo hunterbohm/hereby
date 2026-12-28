@@ -1,0 +1,316 @@
+/// The user's notes on people, past meetings and projects, for a meeting that is coming up.
+namespace helpers.vault
+
+const VOCABULARY: u64 = 100
+const PRIOR: u64 = 3
+const NOTE_CHARS: u64 = 1500
+const PERSON_CHARS: u64 = 600
+const DAY: str = "\\d{4}-\\d{2}-\\d{2}"
+
+/// One note. `folded` is all of its text for finding an address in, and only kept for people.
+pub struct Note { path: str, stem: str, front: helpers.notes.Front, folded: str }
+
+pub struct Vault { root: str, people: Vec<Note>, meetings: Vec<Note>, projects: Vec<Row> }
+
+/// A row of the project map by its heading.
+struct Row { names: Vec<str>, values: Vec<str> }
+
+/// A column's text: empty when the row is too short for it, and none when the map has no such column. Of two with one
+/// name the last counts.
+fn Row.at(r: Row, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..r.names.len() { if r.names[i] == name { found = .Some(if i < r.values.len() { r.values[i].clone() } else { "" }) } }
+    found
+}
+fn Row.text(r: Row, name: str) -> str { r.at(name) ?? "" }
+
+/// Tab-separated rows as Python's `csv` reads them: a value that begins with `"` runs to the next single one, over tabs
+/// and line ends too.
+fn cells(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let b: [u8] = text
+    let i = 0u64
+    while i < b.len {
+        let row: Vec<str> = []
+        if b[i] == 10u8 { rows.push(move row); i = i + 1; continue }
+        loop {
+            let cell = std.bytes.Bytes.new()
+            if i < b.len && b[i] == 34u8 {
+                i = i + 1
+                while i < b.len {
+                    if b[i] == 34u8 {
+                        if !(i + 1 < b.len && b[i + 1] == 34u8) { i = i + 1; break }
+                        i = i + 1
+                    }
+                    cell.push_byte(b[i])
+                    i = i + 1
+                }
+            }
+            while i < b.len && b[i] != 9u8 && b[i] != 10u8 { cell.push_byte(b[i]); i = i + 1 }
+            row.push(cell.to_str() ?? "")
+            if i < b.len && b[i] == 9u8 { i = i + 1; continue }
+            i = i + 1
+            break
+        }
+        rows.push(move row)
+    }
+    move rows
+}
+
+fn project_map(path: Option<str>) -> Vec<Row> needs { std.sys.Fs } {
+    let .Some(p) = path else { return [] }
+    let bytes = std.sys.Fs.read(p) ?? return []
+    let rows = cells(helpers.notes.even(std.text.from_utf8_lossy(bytes.view_of())))
+    if rows.len() == 0 { return [] }
+    [Row { names: rows[0].clone(), values: rows[i].clone() } for i in 1..rows.len() if rows[i].len() > 0]
+}
+
+/// Every `.md` under a folder, in the order of their paths. Links to other folders are not followed.
+fn notes_under(dir: str, mut into: Vec<str>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${entry.name}"
+        if entry.name.ends_with(".md") { into.push(path.clone()) }
+        if entry.kind is std.sys.FileKind.Dir { notes_under(path, mut into) }
+    }
+}
+
+/// A file's name without its folder and its ending, as Python's `Path.stem`.
+pub fn stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let dot = std.text.rfind(name, ".") ?? 0
+    if dot > 0 && dot + 1 < name.len() { name[0..dot].clone() } else { name }
+}
+
+fn note(path: str, text: str) -> Note { Note { path: path.clone(), stem: stem(path), front: helpers.notes.front_matter(text), folded: "" } }
+
+fn is_person(front: helpers.notes.Front) -> bool {
+    match front.field("types") { .None => false, .Some(.One(s)) => s.contains("person"), .Some(.Many(v)) => v.contains("person") }
+}
+
+/// People from the vault's contacts; meetings from the settings' meeting_notes, else from the contacts' Meetings folders.
+pub fn load(settings: helpers.settings.Settings) -> Vault needs { std.sys.Fs } {
+    let v = Vault { root: settings.vault.clone(), people: [], meetings: [], projects: project_map(settings.project_map) }
+    let contacts = "${settings.vault}/06 - Contacts"
+    let paths: Vec<str> = []
+    notes_under(contacts, mut paths)
+    for path in paths {
+        if settings.meeting_notes is .Some(dir) && path.starts_with("$dir/") { continue }
+        if path[contacts.len()..path.len()].contains("/Meetings/") {
+            if settings.meeting_notes.is_none() { v.meetings.push(note(path, helpers.notes.read(path))) }
+            continue
+        }
+        let text = helpers.notes.read(path)
+        let one = note(path, text)
+        if is_person(one.front) { one.folded = helpers.fold.text(text); v.people.push(move one) }
+    }
+    if settings.meeting_notes is .Some(dir) {
+        let filed: Vec<str> = []
+        notes_under(dir, mut filed)
+        for path in filed { v.meetings.push(note(path, helpers.notes.read(path))) }
+    }
+    move v
+}
+
+/// A meeting that is coming up: the calendar's event and who is invited, as the collector gives them.
+pub struct Invite { pub raw: std.json.Value, pub attendees: Vec<std.json.Value>, pub title: std.json.Value, pub start: helpers.moment.Moment }
+
+/// A member that is text when it is there.
+fn said(v: std.json.Value, key: str) -> str fails { helpers.json.Broken } {
+    let found = helpers.json.seek(v, key)?
+    if found.is_null() && v.get_view(key).is_none() { return "" }
+    found.as_str() ?? fail helpers.json.Broken { kind: "AttributeError" }
+}
+/// The part of an address before its first @, which is all of a text without one.
+fn local(email: str) -> str { std.text.split(email, "@")[0].clone() }
+
+fn attendee_people(event: Invite, v: Vault) -> Vec<Note> fails { helpers.json.Broken } {
+    let emails: Vec<str> = []
+    for a in event.attendees { if helpers.json.is_on(a, "email") { emails.push(helpers.fold.text(said(a, "email")?)) } }
+    let out: Vec<Note> = []
+    for p in v.people {
+        for email in emails { if p.folded.contains(email) { out.push(p.clone()); break } }
+    }
+    move out
+}
+
+/// The first ten characters of a note's date, when they are one.
+fn day_of(note: Note) -> str {
+    let day = helpers.notes.first(note.front.text("date"), 10)
+    if helpers.pattern.of(DAY, "").covers(day).is_some() { day } else { "" }
+}
+
+/// Up to three earlier meetings with these people or this title, the latest first.
+fn prior_meetings(event: Invite, v: Vault, people: Vec<Note>) -> Vec<Note> fails { helpers.json.Broken } {
+    let names: Vec<str> = []
+    for p in people {
+        names.push(helpers.fold.text(p.stem))
+        if p.front.field("aliases") is .Some(f) { for name in f.links() { names.push(name.clone()) } }
+    }
+    let dated = helpers.pattern.of("^\\d{4}-\\d{2}-\\d{2}\\s*[- ]*", "")
+    let id = helpers.json.at(event.raw, "id")
+    let today = event.start.day()
+    let out: Vec<Note> = []
+    for m in v.meetings {
+        let known = false
+        if m.front.field("people") is .Some(f) { for name in f.links() { if names.contains(name) { known = true } } }
+        if !known {
+            let title = event.title.as_str() ?? fail helpers.json.Broken { kind: "AttributeError" }
+            if helpers.fold.text(dated.swap_with(m.stem, "")) != helpers.fold.text(title) { continue }
+        }
+        let same = m.front.text("event_id")
+        if same != "" && id.as_str() == .Some(same) { continue }
+        let day = day_of(m)
+        if day == "" || day >= today { continue }
+        out.push(m.clone())
+    }
+    out.sort_by { (a: Note, b: Note) -> Ordering => match b.front.text("date").cmp(a.front.text("date")) {
+        .Equal => (std.path.file_name(b.path) ?? "").cmp(std.path.file_name(a.path) ?? ""),
+        other => other,
+    } }
+    if out.len() > PRIOR { out.slice(0, PRIOR) } else { move out }
+}
+
+/// What the meetings' notes name as their project and company, in order and once each.
+fn project_refs(meetings: Vec<Note>) -> Vec<str> {
+    let refs: Vec<str> = []
+    for m in meetings {
+        for key in ["project", "org"] {
+            match m.front.field(key) { .Some(.One(s)) => if s != "" { refs.push(s.clone()) }, .Some(.Many(v)) => for s in v { refs.push(s.clone()) }, .None => () }
+        }
+    }
+    move refs
+}
+
+fn last_part(path: str) -> str { let parts = std.text.split(path, "/"); parts[parts.len() - 1].clone() }
+
+/// The project map's rows for these names, by the note's name or the client's.
+fn project_rows(refs: Vec<str>, v: Vault) -> Vec<Row> {
+    let names: Vec<str> = []
+    for r in refs { if !names.contains(r) { names.push(r.clone()) } }
+    names.sort()
+    let out: Vec<Row> = []
+    for r in names {
+        let name = helpers.fold.text(std.text.split(std.text.trim_matches(r, "[]"), "|")[0])
+        for row in v.projects {
+            let note = row.text("vault_note")
+            let bare = if note.ends_with(".md") { note[0..note.len() - 3].clone() } else { note }
+            if name == helpers.fold.text(last_part(bare)) || name == helpers.fold.text(row.text("client")) { out.push(row.clone()) }
+        }
+    }
+    move out
+}
+
+/// What Python writes for a text inside a list.
+fn quoted(s: str) -> str {
+    let mark = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    for c in s.chars() {
+        match c {
+            10 => out.push("\\n"), 13 => out.push("\\r"), 9 => out.push("\\t"), 92 => out.push("\\\\"),
+            _ => {
+                let hidden = c < 32 || c >= 127 && c <= 160 || c == 173 || c >= 0x2000 && c <= 0x200f || c >= 0x2028 && c <= 0x202f || c == 0x205f || c == 0x2060 || c == 0x3000 || c == 0xfeff
+                if hidden { out.push(if c < 256 { "\\x${std.enc.hex_str([c.to_u8()])}" } else { "\\u${std.enc.hex_str([(c / 256).to_u8(), (c % 256).to_u8()])}" }) }
+                else { if c == 39 && mark == "'" { out.push("\\") }; out.push_char(std.text.Char(c)) }
+            },
+        }
+    }
+    "$out$mark"
+}
+fn shown(front: helpers.notes.Front, key: str) -> str {
+    match front.field(key) { .None => "", .Some(.One(s)) => s.clone(), .Some(.Many(v)) => "[${std.text.join([quoted(s) for s in v], ", ")}]" }
+}
+
+/// What a brief says of the people, their projects and the last meetings.
+pub struct Context { pub people: Vec<str>, pub projects: Vec<str>, pub records: Vec<helpers.records.Record> }
+
+fn prior(m: Note, mut into: Vec<helpers.records.Record>) {
+    let date = helpers.notes.first(m.front.text("date"), 10)
+    let summary = helpers.notes.section_of(m.front.body, ["Summary", "Decisions"])
+    if summary != "" { into.push(helpers.records.Record { source: m.path.clone(), date: date.clone(), text: "${m.stem}\n$summary", kind: "prior_meeting", due: "" }) }
+    let done = helpers.pattern.of("^\\s*-\\s*\\[[xX]\\]", "")
+    let day = helpers.pattern.of("\\b\\d{4}-\\d{2}-\\d{2}\\b", "")
+    for line in helpers.notes.lines(helpers.notes.section_of(m.front.body, ["Action items", "Next steps"])) {
+        if helpers.notes.strip(line) == "" || done.is_in(line) { continue }
+        into.push(helpers.records.Record { source: m.path.clone(), date: date.clone(), text: line.clone(), kind: "action_item", due: if day.find(line) is .Some(f) { f.text(line) } else { "" } })
+    }
+}
+
+/// The start of a file, under its path.
+fn quote(path: str) -> str needs { std.sys.Fs } { "$path\n${helpers.notes.first(helpers.notes.read(path), NOTE_CHARS)}" }
+
+pub fn context(event: Invite, v: Vault) -> Context needs { std.sys.Env, std.sys.Fs } fails { helpers.json.Broken } {
+    let people = attendee_people(event, v)?
+    let before = prior_meetings(event, v, people)?
+    let out = Context { people: [], projects: [], records: [] }
+    for m in before { prior(m, mut out.records) }
+    for row in project_rows(project_refs(before), v) {
+        let named = row.at("vault_note") ?? fail helpers.json.Broken { kind: "KeyError" }
+        // A map may leave out the note's `.md`, and may name one outside the vault.
+        let path = helpers.settings.expand_home(if named.starts_with("/") { named } else { "${v.root}/$named" })
+        let name = std.path.file_name(path) ?? ""
+        if stem(path) == name { path = "$path.md" }
+        out.projects.push(quote(path))
+        let target = helpers.settings.expand_home(row.text("target"))
+        if target != "." { out.projects.push(quote(if helpers.files.is_dir(target) { "$target/status.md" } else { target })) }
+    }
+    for p in people { out.people.push("${p.stem}, org: ${shown(p.front, "org")}, role: ${shown(p.front, "role")}\n${helpers.notes.first(p.front.body, PERSON_CHARS)}") }
+    move out
+}
+
+/// The names in one front matter text: where its [[links]] go, else all of it.
+fn terms(text: str, link: helpers.pattern.Pattern, mut into: Vec<str>) {
+    let names: Vec<str> = []
+    for f in link.all(text) { names.push(last_part(std.text.split(std.text.split(f.get(text, 1) ?? "", "|")[0], "#")[0])) }
+    if names.len() == 0 { names.push(text.clone()) }
+    // An unquoted [[Link]] was read as a list of one, `[Link]`.
+    for name in names { into.push(std.text.trim_matches(name, " \"'[]").clone()) }
+}
+fn field_terms(front: helpers.notes.Front, key: str, link: helpers.pattern.Pattern, mut into: Vec<str>) {
+    match front.field(key) { .None => (), .Some(.One(s)) => terms(s.clone(), link, mut into), .Some(.Many(v)) => for s in v { terms(s.clone(), link, mut into) } }
+}
+
+/// The names likely to be said in the meeting, for whatever listens to it.
+pub fn vocabulary(event: Invite, v: Vault) -> Vec<str> fails { helpers.json.Broken } {
+    let people = attendee_people(event, v)?
+    let id = helpers.json.str_at(event.raw, "id") ?? ""
+    let own: Vec<Note> = if id == "" { [] } else { [m.clone() for m in v.meetings if m.front.text("event_id") == id] }
+    for m in prior_meetings(event, v, people)? { own.push(m.clone()) }
+    let refs = project_refs(own)
+    let link = helpers.pattern.of("\\[\\[([^\\]]+)\\]\\]", "")
+    let found: Vec<str> = []
+    for a in event.attendees {
+        let name = helpers.json.seek(a, "name")?
+        if name.as_str() != .Some(local(said(a, "email")?)) && helpers.json.is_truthy(name) { terms(helpers.json.python(name), link, mut found) }
+    }
+    for p in people { terms(p.stem, link, mut found) }
+    for p in people { field_terms(p.front, "org", link, mut found) }
+    for r in refs { terms(r, link, mut found) }
+    for row in project_rows(refs, v) { terms(row.text("client"), link, mut found); terms(stem(row.text("vault_note")), link, mut found) }
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for term in found {
+        if term == "" || term.contains("@") || out.len() == VOCABULARY { continue }
+        let folded = helpers.fold.text(term)
+        if !seen.contains(folded) { seen.push(folded); out.push(term.clone()) }
+    }
+    move out
+}
+
+/// Whether an invitation is the user's own.
+fn is_user(a: std.json.Value, emails: Vec<str>, domains: Vec<str>) -> bool fails { helpers.json.Broken } {
+    let email = helpers.fold.text(said(a, "email")?)
+    let parts = std.text.split(email, "@")
+    helpers.json.is_on(a, "self") || emails.contains(email) || domains.contains(parts[parts.len() - 1])
+}
+
+/// Who else is invited, in calendar order: the contact note's name when one carries their address, else the calendar's.
+pub fn others(attendees: Vec<std.json.Value>, v: Vault, emails: Vec<str>, domains: Vec<str>) -> std.json.Value fails { helpers.json.Broken } {
+    let names: Vec<std.json.Value> = []
+    for a in attendees {
+        if is_user(a, emails, domains)? { continue }
+        let email = helpers.fold.text(said(a, "email")?)
+        let known: Option<u64> = if email == "" { .None } else { v.people.find_index { p => p.folded.contains(email) } }
+        names.push(if known is .Some(i) { helpers.json.text(v.people[i].stem) } else if helpers.json.is_on(a, "name") { helpers.json.at(a, "name") } else { helpers.json.text(local(email)) })
+    }
+    helpers.json.list(move names)
+}

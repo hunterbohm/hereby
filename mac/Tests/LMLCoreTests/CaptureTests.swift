@@ -96,6 +96,20 @@ struct MarkAndInPersonTests {
         await writer.discard()
         #expect(await writer.transcriptLines().isEmpty)
     }
+    @Test func eachFinalLineCallsThePanelOnceItCanBeReadAndTentativeWordsDoNot() async throws {
+        let (landed, line) = AsyncStream.makeStream(of: Void.self)
+        let writer = SessionWriter(sid: "20261013-190012-a3f1", startedAt: epoch, directory: nil, test: true, onLine: { line.yield() })
+        await writer.setAnchor(epoch, channel: .them)
+        for final in [false, true, false, true] {
+            let start = await Double(writer.transcriptLines().count) * 5
+            try await writer.receive(Recognition(ch: .them, start: start, end: start + 2, words: [], final: final, at: at(start + 3), text: "words"))
+        }
+        line.finish()
+        var calls = 0
+        for await _ in landed { calls += 1 }
+        #expect(calls == 2)
+        #expect(await writer.transcriptLines().count == 2)
+    }
     @Test func silenceCountsFromTheLastFinalOrFromActivation() async throws {
         let writer = SessionWriter(sid: "20261013-190012-a3f1", startedAt: epoch, directory: nil, test: true, kind: .inPerson)
         await writer.setAnchor(epoch, channel: .room)

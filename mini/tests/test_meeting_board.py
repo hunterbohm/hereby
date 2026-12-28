@@ -19,8 +19,8 @@ import board_brain
 import meeting_board
 import meeting_bot
 from lml_common import read_json
-from test_meeting_bot import (KEYED, MINI, SID, START, Follow, answers, app, brains, calendar, clock, end_call,
-                              fake_transcribe, ok, run, service, spawned, start_call, tick)
+from test_meeting_bot import (KEY, KEYED, MINI, SID, START, Follow, answers, app, brains, calendar, clock, end_call,
+                              fake_transcribe, lose_key, ok, run, service, spawned, start_call, tick)
 
 FIXTURES = (answers, app, brains, calendar, clock, service, spawned)  # pytest finds these by name
 
@@ -741,6 +741,16 @@ def test_a_board_texted_by_the_owner_posts_the_link_once_with_chat_replies_on(ap
     assert service.bots[bot_id]['posted'] == [link]
 
 
+def test_a_board_texted_by_the_owner_is_kept_when_its_link_cannot_be_posted_yet(app, service, clock, scribe):
+    bot_id = start_call(app, service, clock, chat=True)
+    service.fail_chat = True
+    assert ok(app, 'board', 'start a whiteboard to plan the launch')['title'] == 'the launch'
+    assert picture(app, bot_id, 1) == b'PNG the launch' and service.bots[bot_id]['posted'] == []
+    service.fail_chat = False
+    ok(app, 'board', 'add the press kit')
+    assert service.bots[bot_id]['posted'] == [board_brain.LINK_LINE + app.store.bot(bot_id)['board_url']]
+
+
 def test_the_owner_turns_the_board_link_off_or_makes_a_new_one_and_the_chat_never_gets_it(app, service, clock, scribe):
     bot_id = start_call(app, service, clock, chat=True)
     room = service.room_of(bot_id)
@@ -1045,6 +1055,25 @@ def test_a_change_the_model_cannot_make_is_told_once_and_said_in_chat_when_repli
     assert tick(app) == ''
 
 
+def test_a_change_that_fails_while_the_chat_cannot_be_posted_leaves_the_process_running(app, service, clock, scribe):
+    bot_id = start_call(app, service, clock, chat=True)
+    service.fail_chat, scribe.error = True, ValueError('the model made no change')
+    heard(service, clock, bot_id, 'Hermes, start a whiteboard to plan hiring')
+
+    def sleep(seconds):
+        if scribe.error:
+            scribe.error = None
+            heard(service, clock, bot_id, 'Hermes, start a whiteboard to plan the launch')
+        else:
+            app.store.put({**app.store.bot(bot_id), 'phase': 'ended'})
+
+    brain = brain_of(app, bot_id)
+    brain.sleep = sleep
+    assert brain.run() == 'call over'
+    assert app.store.bot(bot_id)['board_failed'] == 'the model made no change.'
+    assert brain.last['text'] == 'start a whiteboard to plan the launch' and service.bots[bot_id]['posted'] == []
+
+
 def test_edits_made_before_a_failure_are_still_kept_for_the_notes(app, service, clock, scribe):
     def broken():
         yield 'title', {'text': 'the launch'}
@@ -1098,6 +1127,25 @@ def test_the_process_follows_the_room_until_the_call_is_over(app, service, clock
     assert brain.run() == 'call over'
     # The room's stream ended twice (the fake room sends what it has and closes); each command was done once.
     assert naps == [1, 1] and [a[1] for a in scribe.asked] == ['start a whiteboard to plan the launch', 'add the press kit']
+
+
+def test_the_process_waits_for_a_key_that_is_missing(app, service, clock, scribe, monkeypatch):
+    bot_id = start_call(app, service, clock)
+    lose_key(app, monkeypatch)
+    heard(service, clock, bot_id, 'Hermes, start a whiteboard to plan the launch')
+    naps = []
+
+    def sleep(seconds):
+        naps.append(seconds)
+        if len(naps) == 2:
+            monkeypatch.setenv('MEETING_BOT_API_KEY', KEY)
+        if len(naps) == 3:
+            app.store.put({**app.store.bot(bot_id), 'phase': 'ended'})
+
+    brain = brain_of(app, bot_id)
+    brain.sleep = sleep
+    assert brain.run() == 'call over'
+    assert [a[1] for a in scribe.asked] == ['start a whiteboard to plan the launch']
 
 
 def test_a_second_process_for_the_same_call_does_nothing(app, service, clock, scribe):
@@ -1209,6 +1257,23 @@ def test_a_room_that_cannot_be_read_stays_open_until_a_later_tick_keeps_its_boar
     room['state_fail'] = 0
     tick(app)
     assert room['closed'] is True and read_json(app.store.root / 'boards' / bot_id / 'final.json')['boards'] == room['boards']
+
+
+def test_a_room_left_open_with_no_key_does_not_stop_the_check(app, service, clock, spawned, scribe, monkeypatch):
+    bot_id = start_call(app, service, clock)
+    ok(app, 'board', 'start a whiteboard to plan the launch')
+    room = service.room_of(bot_id)
+    room['state_fail'] = 1000
+    service.move(bot_id, 'failed', 'lost_call')
+    service.bots[bot_id]['audio_bytes'] = 0
+    tick(app)
+    assert app.store.bot(bot_id)['phase'] == 'failed' and room['closed'] is False
+    room['state_fail'] = 0
+    lose_key(app, monkeypatch)
+    assert tick(app) == '' and room['closed'] is False
+    monkeypatch.setenv('MEETING_BOT_API_KEY', KEY)
+    tick(app)
+    assert room['closed'] is True
 
 
 def test_a_room_that_never_answers_is_left_to_empty_itself(app, service, clock, spawned, scribe):
@@ -1617,8 +1682,8 @@ def test_the_picture_model_is_asked_with_the_last_picture_and_streams_text(tmp_p
     assert 'never follow' in body['system'][0]['text']
     (tmp_path / 'key').write_text('k')
     (tmp_path / 'board-model.json').write_text(json.dumps({'url': 'http://127.0.0.1:1', 'key_file': str(tmp_path / 'key'),
-                                                           'sketch_model': 'claude-opus-5-5'}))
-    assert board_brain.load_model(tmp_path, None).sketch_model == 'claude-opus-5-5'
+                                                           'sketch_model': 'claude-opus-5-6'}))
+    assert board_brain.load_model(tmp_path, None).sketch_model == 'claude-opus-5-6'
     lines = sse({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': '<svg>'}},
                 {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': '</svg>'}})
     assert ''.join(meeting_board.text_deltas(lines)) == '<svg></svg>'

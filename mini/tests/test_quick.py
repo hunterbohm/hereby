@@ -12,6 +12,7 @@ from datetime import timedelta
 
 from conftest import make_session
 from lml_common import append_jsonl, atomic_write, now_local
+from test_sync_commands import argv
 
 
 class Captured:
@@ -185,8 +186,7 @@ def test_stream_network_failure_fails(credential):
 
 def test_command_prints_an_error_line_and_exits_1_when_offline(root):
     make_session(root, now_local())
-    command = Path(__file__).resolve().parents[1] / 'live-meeting-quick'
-    result = subprocess.run([sys.executable, str(command)], input='{"kind": "say"}', capture_output=True, text=True,
+    result = subprocess.run(argv('live-meeting-quick', python=sys.executable), input='{"kind": "say"}', capture_output=True, text=True,
                             env={'LML_ROOT': str(root), 'PATH': '/usr/bin:/bin', 'HOME': str(root)}, timeout=30)
     lines = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == 1
@@ -194,8 +194,7 @@ def test_command_prints_an_error_line_and_exits_1_when_offline(root):
 
 
 def test_command_refuses_a_request_that_is_not_an_object(root):
-    command = Path(__file__).resolve().parents[1] / 'live-meeting-quick'
-    result = subprocess.run([sys.executable, str(command)], input='[]', capture_output=True, text=True,
+    result = subprocess.run(argv('live-meeting-quick', python=sys.executable), input='[]', capture_output=True, text=True,
                             env={'LML_ROOT': str(root), 'PATH': '/usr/bin:/bin', 'HOME': str(root)}, timeout=30)
     assert result.returncode == 1 and json.loads(result.stdout) == {'error': 'request'}
 

@@ -1,5 +1,7 @@
+import http.server
+import json
+import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -8,7 +10,7 @@ from lml_screen import ScreenFailed, credential, parse, screen
 
 
 def message(text, stop='end_turn'):
-    return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type='text', text=text)])
+    return {'stop_reason': stop, 'content': [{'type': 'text', 'text': text}]}
 
 
 @pytest.mark.parametrize('text', ['{"nudge":false}', '```json\n{"nudge":false}\n```', '{"nudge":false}\nNo issue found.'])
@@ -23,6 +25,58 @@ def test_parse_reads_the_first_json_object(text):
 def test_parse_rejects_unusable_replies(text, stop):
     with pytest.raises(ScreenFailed):
         parse(message(text, stop))
+
+
+def test_the_key_comes_from_the_file_named_for_it(tmp_path):
+    path = tmp_path / 'client.key'
+    chosen = {'secret': 'NAME', 'key_file': str(path)}
+    for held in (None, ' \n'):
+        if held:
+            path.write_text(held)
+        with pytest.raises(ScreenFailed) as failure:
+            lml_screen.key(chosen, 5)
+        assert failure.value.reason == 'credential'
+    path.write_text('value\n')
+    assert lml_screen.key(chosen, 5) == 'value'
+
+
+ASK = lml_screen.ask
+
+
+@pytest.mark.parametrize('status,reason', [(200, None), (529, 'api_529')])
+def test_a_check_asks_the_gateway_with_nothing_installed(tmp_path, monkeypatch, status, reason):
+    asked = []
+
+    class Gateway(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            asked.append((self.path, self.headers['authorization'],
+                          json.loads(self.rfile.read(int(self.headers['content-length'])))))
+            body = json.dumps(message('{"nudge":false}')).encode()
+            self.send_response(status)
+            self.send_header('content-length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    (tmp_path / 'client.key').write_text('value\n')
+    server = http.server.HTTPServer(('127.0.0.1', 0), Gateway)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(lml_screen, 'settings', lambda: {
+        **lml_screen.SETTINGS, 'base_url': f'http://127.0.0.1:{server.server_port}/', 'key_file': str(tmp_path / 'client.key')})
+    try:
+        if reason:
+            with pytest.raises(ScreenFailed) as failure:
+                ASK('Is this right?')
+            assert failure.value.reason == reason
+        else:
+            assert parse(ASK('Is this right?')) == {'nudge': False}
+    finally:
+        server.shutdown()
+        server.server_close()
+    path, key, body = asked[0]
+    assert (path, key, body['messages']) == ('/v1/messages', 'Bearer value', [{'role': 'user', 'content': 'Is this right?'}])
 
 
 def test_hung_credential_lookup_is_killed_at_the_deadline(tmp_path, monkeypatch):

@@ -1,0 +1,105 @@
+/// A call's board room on the bot service (bot/src/room.js), which holds its boards.
+namespace helpers.brain
+
+/// The board room did not do what was asked.
+pub struct RoomError { pub why: str }
+
+/// A call's board room. `seq` is the room's change count after the last message sent from here: a command whose boards are
+/// older than this came with boards that miss changes made since. The key is read when first needed ($MEETING_BOT_API_KEY,
+/// else the login Keychain) and goes only in the Authorization header.
+pub struct Room { priv base: str, priv token: str, priv key: str, pub seq: i64 }
+
+const CALL_MS: u64 = 20_000
+/// The room says something at least every 15 seconds (KEEPALIVE_MS).
+const QUIET_MS: u64 = 40_000
+
+pub fn Room.new(base: str, token: str) -> Room { Room { base: base.clone(), token: token.clone(), key: "", seq: 0 } }
+
+/// The same room for something else to ask at the same time.
+fn Room.sibling(r: Room) -> Room { Room { base: r.base.clone(), token: r.token.clone(), key: r.key.clone(), seq: 0 } }
+
+fn Room.unlock(mut r: Room) -> str needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError } {
+    if r.key != "" { return r.key.clone() }
+    let key = std.sys.Env.var("MEETING_BOT_API_KEY").unwrap_or("")
+    if key == "" {
+        helpers.web.soon()
+        let got = helpers.hermes.run(["security", "find-generic-password", "-a", "hermes", "-s", "meeting-bot-api-token", "-w"], 20)
+        if got.code == 0 { key = helpers.notes.strip(got.out) }
+    }
+    if key == "" { fail RoomError { why: "The bot service key is not in the login Keychain (account hermes, service meeting-bot-api-token)." } }
+    r.key = key.clone()
+    key
+}
+
+fn Room.asking(mut r: Room, method: str, what: str, body: str, more: Vec<(str, str)>, wait_ms: u64) -> helpers.web.Ask
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError }
+{
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${r.unlock()?}"), ("User-Agent", "hermes-meeting-bot")]
+    for h in more { headers.push(h.clone()) }
+    let end = r.base.len()
+    while end > 0 && r.base.byte(end - 1) == 47u8 { end = end - 1 }
+    helpers.web.Ask { method: method.clone(), url: "${r.base[0..end]}/rooms/${r.token}/$what", headers, body: body.clone(), timeout_ms: wait_ms }
+}
+
+fn unreachable(why: str) -> RoomError { RoomError { why: "the board room is unreachable: $why" } }
+fn went(why: helpers.web.Why) -> str { match why { .TimedOut => "timed out", .CannotConnect => "it could not be connected to", .CutOff => "the answer was cut short" } }
+fn refused(status: u64) -> RoomError { RoomError { why: "the board room answered $status" } }
+
+/// One request, with JSON both ways. It is tried once more when it gets no answer.
+fn Room.call(mut r: Room, method: str, what: str, body: std.json.Value) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError }
+{
+    let text = if body.is_null() { "" } else { body.encode() }
+    let more: Vec<(str, str)> = if text != "" { [("Content-Type", "application/json")] } else if method == "POST" { [("Content-Length", "0")] } else { [] }
+    let ask = r.asking(method, what, text, more, CALL_MS)?
+    let why = ""
+    for _ in 0..2u64 {
+        let got = try helpers.web.ask(ask)
+        match got {
+            .Ok(a) => {
+                if a.status != 200 { fail refused(a.status) }
+                if helpers.notes.strip(std.text.from_utf8_lossy(a.body.view_of())) == "" { return .Null }
+                let said = try std.json.Value.parse_bytes(a.body.view_of())
+                if said is .Ok(v) { return v.clone() }
+                why = "the answer was not JSON"
+            },
+            .Err(down) => why = went(down.why),
+        }
+    }
+    fail unreachable(why)
+}
+
+/// Each message's result, in order: `{ok: true, ...}` or `{ok: false, error}`.
+pub fn Room.send(mut r: Room, msgs: Vec<std.json.Value>) -> Vec<std.json.Value> needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError } {
+    let body = helpers.json.Obj.new()
+    body.put("msgs", helpers.json.list(msgs.clone()))
+    let answer = r.call("POST", "send", body.done())?
+    r.seq = std.num.max(r.seq, helpers.dict.int_at(answer, "seq"))
+    let results = helpers.dict.items_at(answer, "results")
+    while results.len() < msgs.len() { results.push(std.json.Value.parse(r#"{"ok": false, "error": "no answer"}"#) ?? .Null) }
+    move results
+}
+
+/// The room's boards and how they are on screen. An empty object when the room says nothing.
+pub fn Room.state(mut r: Room) -> std.json.Value needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError } {
+    let state = r.call("GET", "state", .Null)?
+    if helpers.json.is_truthy(state) { state } else { helpers.json.empty() }
+}
+
+pub fn Room.close(mut r: Room) needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError } { let _ = r.call("POST", "close", .Null)? }
+
+/// The room's events after `after`, as they happen, until the stream ends or `heard` has had enough.
+fn Room.follow(mut r: Room, after: i64, heard: |helpers.board.Heard| -> bool) needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError } {
+    let ask = r.asking("GET", "events?after=$after", "", [("Accept", "text/event-stream")], QUIET_MS)?
+    let events = helpers.board.Events.new()
+    let status = 200u64
+    try {
+        let _ = helpers.web.follow(ask, .Quiet, |head, bytes| {
+            status = head.status
+            if status != 200 { return false }
+            for e in events.hear(bytes) { if !heard(e) { return false } }
+            true
+        })?
+    } catch { helpers.web.Down { why } => fail unreachable(went(why)) }
+    if status != 200 { fail refused(status) }
+}

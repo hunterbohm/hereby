@@ -1,8 +1,9 @@
+import CryptoKit
 import Foundation
 
 /// Hereby's settings from `settings.toml`: where meetings sync and who the user is. The Mac and the mini read
 /// the same file, the mini through `mini/lml_settings.py`, and both accept the same keys. `hereby-import` compiles this
-/// file too, so it uses Foundation only.
+/// file too, so it uses Apple's frameworks only.
 public struct Settings: Sendable, Equatable {
     public static let defaultMeetingApps = ["us.zoom", "com.google.Chrome", "net.imput.helium", "company.thebrowser", "app.zen-browser",
                                             "com.apple.Safari", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "com.apple.FaceTime",
@@ -157,7 +158,12 @@ public struct Mini: Sendable, Equatable {
     public var root: String
     public init(host: String, root: String = Settings().storageRoot) { self.host = host; self.root = root }
     /// The multiplexed connection's socket name, one per host so a changed `ssh_host` never reuses the old host's connection.
-    public var controlName: String { "ssh-" + host.replacingOccurrences(of: "/", with: "_") }
+    /// A long host is hashed, because ssh fails when the socket's path is over 86 bytes on macOS: it adds 17 while it opens one.
+    /// The hash has 8 digits, so a host that keeps its name has at most 7 letters and can never match one.
+    public var controlName: String {
+        guard host.utf8.count > 7 else { return "ssh-" + host.replacingOccurrences(of: "/", with: "_") }
+        return "ssh-" + SHA256.hash(data: Data(host.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
     /// `root` for the mini's shell, with `~` as `$HOME`. Test sessions live in the `-test` folder beside it.
     public func shellRoot(test: Bool) -> String {
         var path = root.hasPrefix("~/") ? "$HOME/" + root.dropFirst(2) : root

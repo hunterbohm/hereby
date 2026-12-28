@@ -256,7 +256,7 @@ public struct AfterContent: Equatable, Sendable {
     public var summary: [String] = []
     public var moments: [PanelMoment]?
     public var pinned = false
-    /// Hereby holds this ended call until then in case it comes back, and files it after.
+    /// Until then this ended call continues here if it comes back. It is filed meanwhile.
     public var heldUntil: Date?
 
     init(_ row: PanelRecent, local: RecorderSnapshot) {

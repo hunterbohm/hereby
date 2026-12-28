@@ -1,0 +1,267 @@
+/// The meeting chat: which of its lines, and of the commands spoken in the call, are questions for Hermes, and what Hermes
+/// says there.
+namespace helpers.bot_chat
+
+/// The sender a spoken command is kept under. Nobody's name comes with it, so it goes wherever anyone's chat message could,
+/// and to the owner's question path only when asked straight to Hermes with chat replies on.
+pub const SPOKEN: str = "(spoken)"
+const ADDRESSED: str = "\\b(hermes|notetaker)\\b"
+const MAX_REPLIES: i64 = 20
+const REPLIES_PER_TICK: i64 = 2
+const REPLY_CHARS: u64 = 1500
+const QUESTION_CHARS: u64 = 500
+/// What Hermes posts in the meeting chat when it texts the owner an answer.
+const SENT_NOTE: str = "I texted you the answer."
+/// Near misses kept with one call's record, and the longest kept of one.
+const NEAR_KEPT: u64 = 100
+const NEAR_CHARS: u64 = 200
+
+/// The first `n` characters.
+pub fn first(s: str, n: u64) -> str {
+    let at = 0u64
+    let seen = 0u64
+    while at < s.len() && seen < n { at = at + std.text.decode_char(s, at).len; seen = seen + 1 }
+    s[0..at].clone()
+}
+
+/// A chat message, or a spoken command (`spoken`) that was said straight to Hermes (`direct`) or not.
+@derive(std.Eq)
+pub struct Message { id: std.json.Value, sender: str, text: str, at: std.json.Value, spoken: bool, direct: bool }
+
+fn holds(items: Vec<std.json.Value>, value: std.json.Value) -> bool { for i in items { if helpers.dict.same(i, value) { return true } }; false }
+
+/// The chat messages not seen before, now in the record's `chat_log`.
+pub fn new_chat(mut record: std.json.Value, status: std.json.Value) -> Vec<Message> {
+    let seen = helpers.dict.items_at(record, "seen_chat")
+    let log = helpers.dict.items_at(record, "chat_log")
+    let before = seen.clone()
+    let fresh: Vec<Message> = []
+    for m in helpers.dict.items_at(status, "chat") {
+        let id = helpers.json.at(m, "id")
+        if !helpers.json.is_truthy(id) || holds(before, id) { continue }
+        seen.push(id.clone())
+        let kept = helpers.json.Obj.new()
+        for key in ["id", "sender", "text", "at"] { kept.put(key, helpers.json.at(m, key)) }
+        log.push(kept.done())
+        fresh.push(Message { id, sender: helpers.dict.words_at(m, "sender"), text: helpers.dict.words_at(m, "text"), at: helpers.json.at(m, "at"), spoken: false, direct: false })
+    }
+    if fresh.len() > 0 {
+        helpers.dict.set(mut record, "seen_chat", helpers.json.list(move seen))
+        helpers.dict.set(mut record, "chat_log", helpers.json.list(move log))
+    }
+    move fresh
+}
+
+/// The spoken commands not heard before.
+pub fn new_heard(mut record: std.json.Value, status: std.json.Value) -> Vec<Message> {
+    let seen = helpers.dict.items_at(record, "seen_heard")
+    let fresh: Vec<Message> = []
+    for m in helpers.dict.items_at(status, "heard") {
+        let id = helpers.json.at(m, "id")
+        let said = helpers.dict.words_at(m, "text")
+        if !helpers.json.is_truthy(id) || holds(seen, id) || helpers.notes.strip(said) == "" { continue }
+        seen.push(id.clone())
+        fresh.push(Message { id, sender: SPOKEN, text: first(helpers.board.spoken(said), QUESTION_CHARS + 20), at: helpers.json.at(m, "at"), spoken: true, direct: helpers.json.is_on(m, "direct") })
+    }
+    helpers.dict.set(mut record, "seen_heard", helpers.json.list(move seen))
+    move fresh
+}
+
+/// What the bot heard that sounded like a board command with no name it knew, and the unnamed requests to start a board it
+/// took (`started`), kept in the call's record so the name rules can be tuned from real calls. The record is the only
+/// copy: it goes when the call is forgotten.
+pub fn keep_near_misses(mut record: std.json.Value, status: std.json.Value) {
+    let kept = helpers.dict.items_at(record, "near_misses")
+    let seen = [helpers.json.at(k, "id") for k in kept]
+    for m in helpers.dict.items_at(status, "near_misses") {
+        let id = helpers.json.at(m, "id")
+        let said = helpers.dict.words_at(m, "text")
+        if !helpers.json.is_truthy(id) || holds(seen, id) || helpers.notes.strip(said) == "" { continue }
+        seen.push(id.clone())
+        let o = helpers.json.Obj.new()
+        o.text("id", first(helpers.dict.words(id), 40))
+        o.text("text", first(said, NEAR_CHARS))
+        o.put("at", helpers.json.at(m, "at"))
+        if helpers.json.is_on(m, "started") { o.put("started", helpers.json.flag(true)) }
+        kept.push(o.done())
+    }
+    let from = if kept.len() > NEAR_KEPT { kept.len() - NEAR_KEPT } else { 0 }
+    helpers.dict.set(mut record, "near_misses", helpers.json.list(kept.slice(from, kept.len())))
+}
+
+fn said_by_hermes(record: std.json.Value) -> Vec<str> { [helpers.dict.words_at(m, "text") for m in helpers.dict.items_at(record, "said")] }
+
+/// The new messages without those that ask for something on the whiteboard. Anyone in the call may ask that: the board shows
+/// only what people say or type in the call, never the owner's notes. The call's whiteboard process has them from the board
+/// room already, so here they are only kept from being taken as questions.
+pub fn without_board(record: std.json.Value, fresh: Vec<Message>) -> Vec<Message> {
+    if fresh.len() == 0 { return [] }
+    let named = helpers.pattern.of(ADDRESSED, "i")
+    let said = said_by_hermes(record)
+    let has_boards = helpers.json.is_on(record, "boards")
+    let asked: Vec<Message> = []
+    for m in fresh {
+        if !said.contains(m.text) && named.is_in(m.text) && helpers.board.intent(m.text, has_boards || asked.len() > 0).is_some() { asked.push(m.clone()) }
+    }
+    [m.clone() for m in fresh if !asked.contains(m)]
+}
+
+/// The owner's name as Hereby knows it, or "" when the settings do not say.
+fn owner_name() -> str needs { std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let name = helpers.notes.strip(helpers.bot_store.settings()?.user_name)
+    if name == "the user" { "" } else { name }
+}
+
+/// What a typed message asks Hermes. Only the owner's own are answered: the answer draws on private notes, and everyone in
+/// the call sees the chat.
+fn typed_question(m: Message, me: str, said: Vec<str>, named: helpers.pattern.Pattern) -> Option<str> {
+    let sender = helpers.fold.text(m.sender)
+    let name = helpers.notes.strip(sender)
+    if me == "" || !(name == me || name.starts_with("$me ")) { return .None }
+    if sender.contains("notetaker") || sender.contains("hermes") || said.contains(m.text) || !named.is_in(m.text) { return .None }
+    let asked = helpers.board.bare(m.text)
+    if asked == "" { .None } else { .Some(asked) }
+}
+
+/// A question spoken straight to Hermes. Anyone may have said it, and the answer goes only to the owner by text. Only
+/// something said as a question counts, so a misheard command or a remark never makes the owner get a text, nor does
+/// frustration said like one ("what the f---?").
+fn spoken_question(m: Message) -> Option<str> {
+    if !m.direct { return .None }
+    let asked = helpers.board.question(m.text)?
+    if asked == "" || helpers.board.frustrated(asked) { .None } else { .Some(asked) }
+}
+
+/// The questions to answer now. The rest wait in the record's `pending`, so a burst is answered a couple per look.
+pub fn questions(mut record: std.json.Value, fresh: Vec<Message>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let all = [helpers.dict.words(q) for q in helpers.dict.items_at(record, "pending")]
+    let typed = [m.clone() for m in fresh if !m.spoken]
+    if typed.len() > 0 {
+        let me = helpers.fold.text(owner_name()?)
+        let named = helpers.pattern.of(ADDRESSED, "i")
+        let said = said_by_hermes(record)
+        for m in typed { if typed_question(m, me, said, named) is .Some(q) { all.push(q) } }
+    }
+    for m in fresh { if m.spoken && spoken_question(m) is .Some(q) { all.push(q) } }
+    let replies = helpers.dict.int_at(record, "replies")
+    let room = std.num.min(REPLIES_PER_TICK, std.num.max(0i64, MAX_REPLIES - replies)).to_u64()
+    let take = all.slice(0, std.num.min(room, all.len()))
+    let now = replies + take.len().to_i64()
+    helpers.dict.set(mut record, "pending", helpers.json.texts(if now < MAX_REPLIES { all.slice(take.len(), all.len()) } else { [] }))
+    helpers.dict.set_number(mut record, "replies", now)
+    take
+}
+
+/// `2026-10-13T15:00:30.000Z`, as the service writes a moment.
+pub fn utc_stamp() -> str needs { std.sys.Clock } {
+    let at = helpers.moment.Moment { us: helpers.moment.now().us, offset: 0 }
+    let part = "${(at.us - helpers.moment.floor_div(at.us, helpers.moment.SECOND) * helpers.moment.SECOND) / 1000 + 1000}"
+    "${std.time.format_civil(at.civil(), "%FT%T")}.${part[1..4]}Z"
+}
+
+fn keep_said(store: helpers.bot_store.Store, mut record: std.json.Value, text: str) needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let line = helpers.json.Obj.new()
+    line.text("at", utc_stamp())
+    line.text("text", text)
+    helpers.dict.push(mut record, "said", line.done())
+    store.put(record)?
+}
+
+/// Posts one line. One at a time per call: two sent at once can mix in the meeting's chat box.
+fn send_line(mut app: helpers.bot_client.App, bot_id: str, text: str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let mine = helpers.bot_store.hold(app.store.files(bot_id).lock("chat"))?
+    defer std.sys.Fs.close_quiet(move mine)
+    let body = helpers.json.Obj.new()
+    body.text("message", text)
+    let _ = app.service.call("POST", "/bots/$bot_id/chat", body.done())?
+}
+
+/// One line in the meeting chat, then kept in the record's `said`. It is sent without the state lock, so nothing else waits
+/// on the meeting chat: call it without the lock held.
+fn post(mut app: helpers.bot_client.App, bot_id: str, text: str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    send_line(mut app, bot_id, text)?
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = app.store.bot(bot_id)
+    keep_said(app.store, mut record, text)?
+}
+
+/// A line in the meeting chat from the whiteboard, only while chat replies are on (everyone in the call sees it). True when
+/// it was said.
+pub fn say_in_call(mut app: helpers.bot_client.App, bot_id: str, text: str) -> bool
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    // The line goes in `said` first, so the bot never takes its own line for a command, and is sent after the store is free
+    // again: the board's next step waits on the store, and must not wait on the meeting chat too.
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let record = app.store.bot(bot_id)
+        if helpers.bot_store.phase(record) != "in_call" || !helpers.bot_schedule.chat_enabled(app.store, record) { return false }
+        keep_said(app.store, mut record, text)?
+    }
+    let sent = try send_line(mut app, bot_id, text)
+    sent.is_ok()
+}
+
+/// `say TEXT [--event KEY]`: posts a line in the call's chat for the owner.
+pub fn say(mut app: helpers.bot_client.App, words: str, event: Option<str>) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let text = helpers.notes.squeeze(words)
+    if text == "" { fail helpers.bot_store.usage("There is nothing to say.") }
+    let bot_id = ""
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let record = helpers.bot_schedule.pick_record(app.store, event, ["in_call"])?
+        if !helpers.bot_schedule.chat_enabled(app.store, record) { fail helpers.bot_store.usage("Chat replies are off for this call.") }
+        bot_id = helpers.dict.words_at(record, "bot_id")
+    }
+    post(mut app, bot_id, text)?
+    let o = helpers.json.Obj.new()
+    o.text("bot_id", bot_id)
+    o.text("sent", text)
+    o.done()
+}
+
+/// One question to answer, and the call it was asked in.
+pub struct Question { pub bot_id: str, pub text: str }
+
+/// Answers what was asked, after checking again that Hermes may still speak, and gives the texts for the owner.
+///
+/// The answer draws on the owner's private notes, and Meet shows only a display name, which a guest can copy. So the answer
+/// goes to the owner by text, never into the meeting chat; the chat only gets a short note that it was sent. A guest using
+/// the owner's name can at most make the owner get a text.
+pub fn answer(mut app: helpers.bot_client.App, asked: Vec<Question>) -> Vec<str>
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    let texts: Vec<str> = []
+    for q in asked {
+        let reply = first(helpers.notes.squeeze(from_notes(q.text) ?? ""), REPLY_CHARS)
+        if reply == "" { continue }
+        let record: std.json.Value = .Null
+        {
+            let held = app.store.lock()?
+            defer std.sys.Fs.close_quiet(move held)
+            record = app.store.bot(q.bot_id)
+        }
+        if helpers.bot_store.phase(record) != "in_call" || !helpers.bot_schedule.chat_enabled(app.store, record) { continue }
+        texts.push("You asked Hermes in ${helpers.bot_store.label(record)}: ${q.text}\n$reply")
+        let said = try post(mut app, q.bot_id, SENT_NOTE)
+        // A chat that cannot be reached is no reason to keep the answer from the owner.
+        if said is .Err(why) && why.kind != helpers.bot_store.Kind.Service { fail helpers.bot_store.other(why.said) }
+    }
+    move texts
+}
+
+/// The answer to a question about any past meeting, from the owner's notes. None when there is none.
+fn from_notes(question: str) -> Option<str> needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+    let root = helpers.bot_store.meetings_root() ?? return .None
+    let reply: Option<str> = try helpers.past.answer(root, question)
+    reply
+}

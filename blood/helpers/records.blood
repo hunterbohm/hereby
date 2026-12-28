@@ -1,0 +1,40 @@
+/// The dated facts a brief holds, each a JSON object in its own fenced block.
+namespace helpers.records
+
+pub struct Record { pub source: str, pub date: str, pub text: str, pub kind: str, pub due: str }
+
+pub fn Record.json(r: Record) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("source", r.source)
+    o.text("date", r.date)
+    o.text("text", r.text)
+    o.text("kind", r.kind)
+    o.text("due", r.due)
+    o.done()
+}
+
+const HEAD: str = "```lml-record\n"
+
+/// The record as a brief holds it.
+pub fn Record.render(r: Record) -> str { "$HEAD${helpers.json.encode(r.json()).to_str() ?? ""}\n```" }
+
+/// Every record in a brief that reads as one.
+pub fn all(brief: str) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let at = 0u64
+    while true {
+        let from = (std.text.find_from(brief, HEAD, at) ?? break) + HEAD.len()
+        let end = std.text.find_from(brief, "\n```", from) ?? break
+        at = end + 4
+        let v = std.json.Value.parse(brief[from..end].clone()) ?? continue
+        let .Object { keys, .. } = v else { continue }
+        let known = true
+        for i in 0..keys.len() { let k = keys.get(i); if !(k == "source" || k == "date" || k == "text" || k == "kind" || k == "due") { known = false } }
+        if !known { continue }
+        let .Some(source) = helpers.json.str_at(v, "source") else { continue }
+        let .Some(date) = helpers.json.str_at(v, "date") else { continue }
+        let .Some(text) = helpers.json.str_at(v, "text") else { continue }
+        out.push(Record { source, date, text, kind: helpers.json.str_at(v, "kind") ?? "prior_meeting", due: helpers.json.str_at(v, "due") ?? "" })
+    }
+    move out
+}

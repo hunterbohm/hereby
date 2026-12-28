@@ -1,0 +1,428 @@
+/// What this machine sends the iPhone through Hereby Relay: the next 36 hours of meetings and the filed past ones.
+///
+/// Each record is sealed by `hereby phone push` under a key (`feed`, `meeting:<ref>`), so Relay stores only ciphertext. A
+/// hash per key in <root>/phone/pushed.json keeps a run to what changed, and a meeting that was removed or forgotten
+/// becomes a `gone` record under its old key so the phone drops it too.
+namespace helpers.phone_feed
+
+const DAY: i64 = 86_400
+const FEED: str = "feed"
+const FEED_WINDOW: i64 = 129_600_000_000
+const FEED_MAX: u64 = 40
+const PEOPLE_MAX: u64 = 30
+/// Relay keeps a drop 30 days, so older notes would only expire there.
+const WINDOW_DAYS: i64 = 30
+const MEETINGS_MAX: u64 = 400
+const BATCH: u64 = 25
+const LIST_MAX: u64 = 30
+const ITEM_CHARS: u64 = 280
+const LINE_CHARS: u64 = 2000
+const TRANSCRIPT_BYTES: u64 = 200_000
+/// Relay refuses a drop over 512 KiB.
+const DROP_BYTES: u64 = 480_000
+const PUSH_S: u64 = 180
+
+fn day_of(m: helpers.moment.Moment) -> str { std.time.format_civil(m.civil(), "%F") }
+
+/// The `feed` record: meetings that end after now and start within 36 hours, soonest first.
+fn build_feed(s: helpers.status.Sources) -> std.json.Value needs { std.sys.Fs } {
+    let slots: Vec<helpers.status.Slot> = []
+    let seen: Vec<str> = []
+    for event in helpers.status.schedule_events(s.root) {
+        let .Some(it) = helpers.status.slot(event) else { continue }
+        if it.end.us <= s.now.us || it.start.us >= s.now.us + FEED_WINDOW || seen.contains(it.key) || !is_whole(event) || !helpers.events.is_meeting(event) { continue }
+        seen.push(it.key.clone())
+        slots.push(move it)
+    }
+    slots.sort_by { (a: helpers.status.Slot, b: helpers.status.Slot) -> Ordering => if a.start.us == b.start.us { a.key.cmp(b.key) } else { a.start.us.cmp(b.start.us) } }
+    if slots.len() > FEED_MAX { slots.truncate(FEED_MAX) }
+    let upcoming: Vec<std.json.Value> = []
+    let tasks: Option<Vec<helpers.status.Task>> = .None
+    for it in slots {
+        let card = helpers.status.card(s, it, true, mut tasks)
+        let o = helpers.json.Obj.new()
+        for name in ["key", "title", "start", "end", "people", "brief", "owed"] { o.put(name, helpers.json.at(card, name)) }
+        o.put("people", upto(helpers.json.at(card, "people"), PEOPLE_MAX))
+        for name in ["ical_uid", "meeting_url"] { if helpers.json.str_at(card, name) is .Some(text) && text != "" { o.text(name, text) } }
+        upcoming.push(o.done())
+    }
+    let o = helpers.json.Obj.new()
+    o.text("type", "feed")
+    o.put("v", helpers.json.number(1))
+    o.text("at", std.time.format_civil(helpers.moment.Moment { us: s.now.us, offset: 0 }.civil(), "%FT%TZ"))
+    o.put("upcoming", helpers.json.list(move upcoming))
+    o.done()
+}
+
+/// Whether an event's guests are what they should be. One bad event is left out, not the whole feed.
+fn is_whole(event: std.json.Value) -> bool {
+    let people = helpers.json.at(event, "people")
+    if event.get_view("attendee_count") is .Some(n) && !(n is .Number { .. } || n is .Bool { .. }) { return false }
+    people is .List { .. } || people is .Str { .. } || !helpers.json.is_truthy(people)
+}
+
+fn upto(v: std.json.Value, n: u64) -> std.json.Value {
+    let .List { items } = v else { return v.clone() }
+    helpers.json.list([items.get(i).clone() for i in 0..items.len() if i < n])
+}
+
+/// A name for a filed note that stays the same while the note stays where it is.
+fn meeting_ref(stem: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(stem)))[0..16].clone() }
+
+/// The session of a listener's note id.
+fn sid_of(note_id: str) -> str { if note_id.starts_with("lm-") { note_id[3..note_id.len()].clone() } else { "" } }
+
+/// A filed meeting note and what this machine knows about it.
+struct Found { day: str, title: str, people: str, notes: str, transcript: str, front: str, key: str, sid: str, note_id: str }
+
+/// The session that the first `(session SID)` in a note names.
+fn marked_sid(text: str) -> str {
+    let from = 0u64
+    loop {
+        from = (std.text.find_from(text, "(session ", from) ?? return "") + 9
+        let end = std.text.find_from(text, ")", from) ?? return ""
+        let sid = text[from..end].clone()
+        if sid != "" && helpers.notes.squeeze(sid) == sid && !sid.contains(" ") { return sid }
+    }
+}
+
+fn read_note(path: str, day: str, stem: str) -> Option<Found> needs { std.sys.Fs } {
+    let text = helpers.notes.even(std.sys.Fs.read_text(path) ?? return .None)
+    let front = helpers.notes.front_matter(text)
+    let (cut, after) = helpers.past.transcript_at(front.body) ?? (front.body.len(), front.body.len())
+    let roster = if front.field("people") is .Some(v) { match v { .One(s) => s.clone(), .Many(all) => std.text.join(all, " ") } } else { "" }
+    .Some(Found {
+        day: day.clone(), title: helpers.status.note_title(stem), people: helpers.past.names(roster), notes: front.body[0..cut].clone(),
+        transcript: front.body[after..front.body.len()].clone(), front: helpers.notes.front_text(text), key: "meeting:${meeting_ref(stem)}", sid: "", note_id: "",
+    })
+}
+
+/// Every filed meeting note on or before today that says something, except those of a forgotten capture; and the keys of
+/// the notes that are there but were not read, or none when the folder could not be. A note from before `cutoff` that the
+/// phone never got is in neither, and is not opened: nothing is sent of it.
+fn scan(s: helpers.status.Sources, cutoff: str, hashes: Map<str, str>) -> (Vec<Found>, Option<Vec<str>>) needs { std.sys.Fs } {
+    let today = day_of(s.now)
+    let gone = [helpers.json.str_at(r, "sid") ?? "" for r in helpers.json.read_lines("${s.root}/forgotten.jsonl") if !helpers.json.is_on(r, "expired")]
+    let known: Map<str, str> = Map.new()
+    let reviewed: Map<str, str> = Map.new()
+    let filed = s.ledger.filed.keys()
+    for id in filed { known.insert(helpers.status.stem(s.ledger.filed.get_cloned(id).unwrap_or("")), id.clone()) }
+    for id in s.ledger.reviews.keys() {
+        if helpers.json.str_at(s.ledger.reviews.get_cloned(id).unwrap_or(.Null), "meeting") is .Some(name) { reviewed.insert(helpers.status.stem(name), id.clone()) }
+    }
+    let found: Vec<Found> = []
+    let entries = std.sys.Fs.list(s.meetings) ?? return (move found, .None)
+    let rows: Vec<(str, str)> = []
+    let unread: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".md") || entry.name == ".md" { continue }
+        let day = helpers.notes.first(entry.name, 10)
+        // Python goes on from a note under a day that is none, so its key stays.
+        rows.push((if day.len() == 10 && day.byte(4) == 45u8 && day.byte(7) == 45u8 && helpers.status.digits(std.text.replace(day, "-", ""), 0, 8) && day <= today { day } else { "" }, entry.name.clone()))
+    }
+    rows.sort_by { (a: (str, str), b: (str, str)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    for (day, name) in rows {
+        let stem = helpers.status.stem(name)
+        if day < cutoff && !hashes.contains("meeting:${meeting_ref(stem)}") { continue }
+        let note_id = known.get_cloned(stem).unwrap_or(reviewed.get_cloned(stem).unwrap_or(""))
+        let sid = sid_of(note_id)
+        let note = if day == "" { Option<Found>.None } else { read_note("${s.meetings}/$name", day, stem) }
+        let .Some(it) = note else { if sid == "" || !gone.contains(sid) { unread.push("meeting:${meeting_ref(stem)}") }; continue }
+        if !helpers.past.has_text(it.notes) && helpers.notes.strip(it.transcript) == "" || helpers.moment.read(day).is_none() { continue }
+        if sid == "" { sid = marked_sid("${it.notes}${it.transcript}") }
+        if sid != "" && gone.contains(sid) { continue }
+        it.note_id = if note_id != "" { note_id } else if sid != "" { "lm-$sid" } else { "" }
+        it.sid = sid
+        found.push(move it)
+    }
+    (move found, .Some(move unread))
+}
+
+fn is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 }
+fn after_blanks(b: [u8], from: u64) -> u64 { let i = from; while i < b.len && is_blank(b[i]) { i = i + 1 }; i }
+
+/// What a checkbox line says, and whether it is ticked.
+fn checkbox(line: str) -> Option<(str, bool)> {
+    let b: [u8] = line
+    let i = after_blanks(b, 0)
+    if i >= b.len || !(b[i] == 45u8 || b[i] == 42u8 || b[i] == 43u8) { return .None }
+    let k = after_blanks(b, i + 1)
+    if k == i + 1 || k + 2 >= b.len || b[k] != 91u8 || !(b[k + 1] == 32u8 || b[k + 1] == 120u8 || b[k + 1] == 88u8) || b[k + 2] != 93u8 { return .None }
+    let at = after_blanks(b, k + 3)
+    if at == k + 3 || at == b.len { return .None }
+    .Some((line[at..line.len()].clone(), b[k + 1] != 32u8))
+}
+
+fn tasks(notes: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let day = helpers.pattern.of("\\b\\d{4}-\\d{2}-\\d{2}\\b", "")
+    for name in ["Action items", "Next steps"] {
+        for line in helpers.notes.lines(helpers.notes.section(notes, name)) {
+            let (text, done) = checkbox(line) ?? continue
+            let title = helpers.notes.clip(helpers.notes.plain(text), ITEM_CHARS)
+            if title == "" { continue }
+            let o = helpers.json.Obj.new()
+            o.text("title", title)
+            o.put("due", if day.find(text) is .Some(f) { helpers.json.text(f.text(text)) } else { .Null })
+            o.put("done", helpers.json.flag(done))
+            out.push(o.done())
+        }
+    }
+    if out.len() > LIST_MAX { out.truncate(LIST_MAX) }
+    helpers.json.list(move out)
+}
+
+struct Said { at: str, who: str, text: str }
+
+/// `[HH:MM:SS] Name: words`, when the line is that: the clock, the name and the words.
+fn spoken(line: str) -> Option<Said> {
+    if !line.starts_with("[") { return .None }
+    let shut = std.text.find(line, "]") ?? return .None
+    let parts = std.text.split(line[1..shut].clone(), ":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    for i in 0..parts.len() { if !(parts[i].len() == 2 || i == 0 && parts[i].len() == 1) || !helpers.status.digits(parts[i], 0, parts[i].len()) { return .None } }
+    let rest = line[shut + 1..line.len()].clone()
+    let colon = std.text.find(rest, ":") ?? return .None
+    let who = rest[after_blanks(rest, 0)..rest.len()].clone()
+    who = who[0..std.text.find(who, ":") ?? 0].clone()
+    if colon == 0 || std.text.char_count(who) > 80 { return .None }
+    let hour = if parts[0].len() == 1 { "0${parts[0]}" } else { parts[0].clone() }
+    .Some(Said { at: "$hour:${parts[1]}:${if parts.len() == 3 { parts[2].clone() } else { "00" }}", who: helpers.notes.strip(who), text: helpers.notes.strip(rest[colon + 1..rest.len()]) })
+}
+
+/// Each spoken line with when and who; a line without that lead continues the last one. Only the newest that fit in
+/// TRANSCRIPT_BYTES, still oldest first.
+fn transcript(text: str, day: str, offset: str) -> Vec<std.json.Value> {
+    let rows: Vec<Said> = []
+    for raw in helpers.notes.lines(text) {
+        let line = helpers.notes.strip(raw)
+        if line == "" { continue }
+        if spoken(line) is .Some(it) {
+            let at = "${day}T${it.at}"
+            rows.push(Said { at: if helpers.moment.parse("$at$offset") is .Some(m) { m.iso() } else { at }, who: it.who, text: it.text })
+        } else if rows.len() > 0 {
+            let last = rows.len() - 1
+            rows[last].text.push(" ")
+            rows[last].text.push(line)
+        } else { rows.push(Said { at: "${day}T00:00:00", who: "", text: line }) }
+    }
+    let kept: Vec<std.json.Value> = []
+    let used = 2u64
+    let i = rows.len()
+    while i > 0 {
+        i = i - 1
+        if rows[i].text == "" { continue }
+        let o = helpers.json.Obj.new()
+        o.text("at", rows[i].at)
+        o.text("who", rows[i].who)
+        o.text("text", helpers.notes.first(rows[i].text, LINE_CHARS))
+        let row = o.done()
+        used = used + helpers.json.encode(row).len() + 2
+        if used > TRANSCRIPT_BYTES { break }
+        kept.push(move row)
+    }
+    kept.reverse()
+    move kept
+}
+
+/// The moment's offset as `+HH:MM`.
+fn offset_text(m: helpers.moment.Moment) -> str {
+    let left = if m.offset < 0 { -m.offset } else { m.offset }
+    let hour = "${left / 3600 + 100}"
+    let minute = "${left % 3600 / 60 + 100}"
+    "${if m.offset < 0 { "-" } else { "+" }}${hour[1..3]}:${minute[1..3]}"
+}
+
+fn clipped(notes: str, name: str) -> std.json.Value {
+    helpers.json.texts([helpers.notes.clip(i, ITEM_CHARS) for i in helpers.notes.section_items(helpers.notes.section(notes, name))])
+}
+
+fn meeting_record(it: Found, session: Option<helpers.sessions.Session>, s: helpers.status.Sources) -> std.json.Value needs { std.sys.Fs } {
+    let midnight = s.zone.place((helpers.moment.read(it.day) ?? helpers.moment.Read { at: s.now, zoned: true }).at.us)
+    let (start, end) = helpers.notes.times(it.front, s.zone) ?? (midnight, midnight)
+    let o = helpers.json.Obj.new()
+    o.text("type", "meeting")
+    o.put("v", helpers.json.number(1))
+    o.text("ref", it.key[8..it.key.len()])
+    o.text("title", it.title)
+    o.text("start", s.zone.show(start).stamp())
+    o.text("end", s.zone.show(end).stamp())
+    o.put("people", upto(helpers.json.texts([p.clone() for p in std.text.split(it.people, ", ") if p != ""]), PEOPLE_MAX))
+    o.put("summary", upto(clipped(it.notes, "Summary"), LIST_MAX))
+    o.put("decisions", upto(clipped(it.notes, "Decisions"), LIST_MAX))
+    o.put("tasks", tasks(it.notes))
+    o.put("moments", if session is .Some(at) { upto(helpers.status.marked_moments(at, helpers.json.read_lines("${at.path}/marks.jsonl"), s.zone), LIST_MAX) } else { helpers.json.list([]) })
+    let rows = transcript(it.transcript, it.day, offset_text(start))
+    o.put("transcript", helpers.json.list([r.clone() for r in rows]))
+    if it.sid != "" { o.text("sid", it.sid) }
+    if session is .Some(at) && helpers.json.str_at(at.meta, "relay_id") is .Some(id) && id != "" { o.text("phone_id", id) }
+    let review = s.ledger.review_ids.get_cloned(it.note_id).unwrap_or("")
+    if review != "" { o.text("review_id", review) }
+    let record = o.done()
+    while rows.len() > 0 && helpers.json.encode(record).len() > DROP_BYTES {
+        rows = rows.slice(rows.len() / 4 + 1, rows.len())
+        let shorter = helpers.json.Obj.of(record)
+        shorter.put("transcript", helpers.json.list([r.clone() for r in rows]))
+        record = shorter.done()
+    }
+    record
+}
+
+fn gone_record(key: str) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("type", "gone")
+    o.put("v", helpers.json.number(1))
+    o.text("ref", key[8..key.len()])
+    o.done()
+}
+
+/// A record's content hash. The feed's `at` is when it was built, not what it says, so it is left out.
+fn fingerprint(record: std.json.Value) -> str {
+    let body = if (helpers.json.str_at(record, "type") ?? "") == FEED { helpers.json.sorted(helpers.json.Obj.but(record, ["at"]).done(), false) } else { helpers.json.sorted(record, false) }
+    std.enc.hex_str(std.crypto.sha256(body.view_of()))
+}
+
+/// The keys that a record landed under before, each with its hash. An empty one is still to be resent.
+fn pushed(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let .Object { keys, values } = helpers.json.at(helpers.json.read("$root/phone/pushed.json"), "hashes") else { return move out }
+    for i in 0..keys.len() { if values.get(i).as_str() is .Some(sha) { out.insert(keys.get(i).clone(), sha) } }
+    move out
+}
+
+/// Keeps all but the `dropped` ones.
+fn save(root: str, hashes: Map<str, str>, dropped: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = helpers.json.Obj.new()
+    for key in hashes.keys() { if !dropped.contains(key) { all.text(key, hashes.get_cloned(key).unwrap_or("")) } }
+    let o = helpers.json.Obj.new()
+    o.put("v", helpers.json.number(1))
+    o.put("hashes", all.done())
+    helpers.files.replace("$root/phone/pushed.json", helpers.json.encode(o.done()).view_of())?
+}
+
+/// The push command: `command` or $HEREBY_PHONE_PUSH_CMD (a shell-quoted line) when given, else `hereby-cli phone push`,
+/// which finds the Hereby CLI and keeps a path with spaces whole.
+fn push_words(command: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { helpers.health.BadWords } {
+    let line = if command != "" { command.clone() } else { helpers.child.env("HEREBY_PHONE_PUSH_CMD") ?? "" }
+    if line == "" { return [helpers.root.checkout("mini/hereby-cli"), "phone", "push"] }
+    helpers.words.split(line) ?? fail helpers.health.BadWords { }
+}
+
+/// Hands records to `hereby phone push` through /dev/stdin, so that a killed run leaves no meeting text in a file. Gives
+/// the keys that landed: every key when it exits 0, else those it printed (one `key<TAB>id<TAB>seq` line per stored
+/// record) before it failed or ran out of time.
+fn push(records: Vec<(str, std.json.Value)>, words: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Process } {
+    let text = std.bytes.Bytes.new()
+    for r in records {
+        let o = helpers.json.Obj.new()
+        o.text("key", r.0)
+        o.put("body", r.1.clone())
+        text.push_bytes(helpers.json.encode(o.done()).view_of())
+        text.push_byte(10u8)
+    }
+    let all = words.clone()
+    all.push("/dev/stdin")
+    let ask = helpers.child.ask(all, PUSH_S)
+    ask.input = .Some(text.to_str() ?? "")
+    let ran = helpers.child.run(ask)
+    if ran.is_ok() { return [r.0.clone() for r in records] }
+    let printed: Vec<str> = [line[0..std.text.find(line, "\t") ?? 0].clone() for line in helpers.notes.lines(ran.out) if line.contains("\t")]
+    [r.0.clone() for r in records if printed.contains(r.0)]
+}
+
+struct Summary { ok: bool, pushed: u64, pending: u64 }
+
+/// Pushes what changed since each record last landed. With `backfill`, everything again.
+fn sync(backfill: bool, command: str) -> Summary needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, helpers.settings.Wrong, helpers.health.BadWords }
+{
+    let root = helpers.root.path()?
+    let now = helpers.moment.now()
+    let words = push_words(command)?
+    let s = helpers.status.phone_sources(root, now)?
+    let held = helpers.files.lock("$root/phone/.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move held)
+    let hashes = pushed(root)
+    let known = hashes.keys()
+    let resending = backfill
+    for key in known { if hashes.get_cloned(key).unwrap_or("") == "" { resending = true } }
+    let cutoff = if resending { "" } else { day_of(now.add_s(-WINDOW_DAYS * DAY)) }
+    let (found, unread) = scan(s, cutoff, hashes)
+    let order: Vec<u64> = [i for i in 0..found.len() if found[i].day >= cutoff]
+    order.sort_by { (a: u64, b: u64) -> Ordering => if found[a].day == found[b].day { found[b].key.cmp(found[a].key) } else { found[b].day.cmp(found[a].day) } }
+    if !resending && order.len() > MEETINGS_MAX { order.truncate(MEETINGS_MAX) }
+    let sessions = helpers.sessions.load(root, now)
+    let wanted: Vec<(str, std.json.Value)> = [(FEED, build_feed(s))]
+    for i in order {
+        let session: Option<helpers.sessions.Session> = .None
+        for at in sessions { if at.sid == found[i].sid { session = .Some(at.clone()) } }
+        wanted.push((found[i].key.clone(), meeting_record(found[i], session, s)))
+    }
+    // A note that could not be read is not a note that was removed, so the phone keeps what it has.
+    let alive: Map<str, bool> = Map.new()
+    for f in found { alive.insert(f.key.clone(), true) }
+    for key in unread ?? known { alive.insert(key.clone(), true) }
+    let gone: Vec<str> = [key.clone() for key in known if key.starts_with("meeting:") && !alive.contains(key)]
+    gone.sort()
+    for key in gone { wanted.push((key.clone(), gone_record(key))) }
+
+    if backfill {
+        // Still to be resent: a cut resend goes on in the next run, all history included, and forgets no removal.
+        for key in known { hashes.insert(key.clone(), "") }
+        for w in wanted { hashes.insert(w.0.clone(), "") }
+        save(root, hashes, [])?
+    }
+    // The marks went with an expired session, so the phone keeps the record that still has them.
+    let ended = [helpers.json.str_at(r, "sid") ?? "" for r in helpers.json.read_lines("$root/forgotten.jsonl")]
+    let whole: Map<str, bool> = Map.new()
+    for f in found {
+        if f.sid != "" && hashes.get_cloned(f.key).unwrap_or("") != "" && (ended.contains(f.sid) || !helpers.files.is_dir("$root/sessions/${f.sid}")) { whole.insert(f.key.clone(), true) }
+    }
+    let todo: Vec<(str, std.json.Value, str)> = []
+    for w in wanted {
+        if whole.contains(w.0) { continue }
+        let sha = fingerprint(w.1)
+        if hashes.get_cloned(w.0) != .Some(sha.clone()) { todo.push((w.0.clone(), w.1.clone(), sha)) }
+    }
+    // Taking them out of the map would move the others in the file.
+    let dropped: Vec<str> = []
+    let done = 0u64
+    let from = 0u64
+    while from < todo.len() {
+        let to = std.num.min(from + BATCH, todo.len())
+        let landed = push([(todo[i].0.clone(), todo[i].1.clone()) for i in from..to], words)
+        for i in from..to {
+            if !landed.contains(todo[i].0) { continue }
+            if (helpers.json.str_at(todo[i].1, "type") ?? "") == "gone" { dropped.push(todo[i].0.clone()) } else { hashes.insert(todo[i].0.clone(), todo[i].2.clone()) }
+        }
+        if landed.len() > 0 { save(root, hashes, dropped)? }
+        done = done + landed.len()
+        if landed.len() < to - from { return Summary { ok: false, pushed: done, pending: todo.len() - done } }
+        from = to
+    }
+    let only_feed = true
+    for key in known { if key != FEED { only_feed = false } }
+    Summary { ok: unread.is_some() || only_feed, pushed: done, pending: 0 }
+}
+
+/// `live-meeting-phone-sync [--backfill] [--command COMMAND]`.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let me = helpers.args.Command {
+        name: "live-meeting-phone-sync", words: [], flags: ["backfill", "command COMMAND"],
+        about: "\nPush the iPhone feed and filed meetings.\n\noptions:\n  -h, --help         show this help message and exit\n  --backfill         forget what was pushed and push everything again\n  --command COMMAND  the push command (default: hereby phone push)\n",
+    }
+    let asked = match me.read(args, |_, _| .None) { .Ok(a) => a, .Err(code) => return code }
+    let failed = ""
+    let got = try { sync(asked.flags.len() > 0, asked.value("command") ?? "")? } catch {
+        std.sys.IoError { kind, .. } => { failed = "${helpers.child.exception(kind)}: ${helpers.child.reason(kind)}"; Summary { ok: false, pushed: 0, pending: 0 } },
+        helpers.settings.Wrong { message } => { failed = message; Summary { ok: false, pushed: 0, pending: 0 } },
+        helpers.health.BadWords { } => { failed = "ValueError: No closing quotation"; Summary { ok: false, pushed: 0, pending: 0 } },
+    }
+    if failed != "" { std.sys.Stdio.eprintln(failed); return 1 }
+    let o = helpers.json.Obj.new()
+    o.put("ok", helpers.json.flag(got.ok))
+    o.put("pushed", helpers.json.number(got.pushed.to_i64()))
+    o.put("pending", helpers.json.number(got.pending.to_i64()))
+    let _ = try std.sys.Stdio.write_out("${helpers.json.encode(o.done()).to_str() ?? ""}\n")
+    if got.ok { 0 } else { 1 }
+}

@@ -1,8 +1,12 @@
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
+import time
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -10,8 +14,11 @@ import pytest
 
 import phone_feed
 from conftest import event, make_session, part, row
-from lml_common import append_jsonl, atomic_write
+from live_meeting_brief import maintenance
+from lml_common import append_jsonl, atomic_write, read_jsonl
+from lml_hermes import forget
 from lml_status import Ledger, meeting_card, next_meeting
+from test_sync_commands import argv
 
 TZ = ZoneInfo('America/Chicago')
 MEETINGS = '06 - Contacts/Meetings'
@@ -71,6 +78,11 @@ def calls(env):
 def clear(env):
     for path in env.log.parent.glob('push.log*'):
         path.unlink()
+
+
+def start_with(command):
+    """The command under this Python, or the Blood program with HEREBY_HELPERS."""
+    return argv(command.name) if os.environ.get('HEREBY_HELPERS') else [sys.executable, str(command)]
 
 
 def run(env, now, **kwargs):
@@ -251,6 +263,80 @@ def test_a_removed_or_forgotten_meeting_is_pushed_gone_once(env, now):
     assert calls(env) == 0
 
 
+def expire(env, later, hermes):
+    maintenance(env.root, later, settings={'retention_days': 14}, runner=hermes)
+
+
+def test_a_meeting_whose_session_expired_stays_on_the_phone_with_its_marks(env, now, hermes):
+    session = capture(env, now, rows=[row('Alpha line', parts=[part('Alpha line', '2026-10-13T08:25:05-05:00', '2026-10-13T08:25:09-05:00')])])
+    atomic_write(session / 'marks.jsonl', json.dumps({'at': '2026-10-13T08:25:07-05:00', 'note': None}) + '\n')
+    write_note(env)
+    ledger_state(env)
+    run(env, now)
+    assert [body['moments'][0]['text'] for _, body in sent(env) if body['type'] == 'meeting'] == ['Alpha line']
+    clear(env)
+    later = now + timedelta(days=15)
+    expire(env, later, hermes)
+    assert not session.exists()
+    assert run(env, later) == {'ok': True, 'pushed': 0, 'pending': 0}
+    assert run(env, later, backfill=True)['ok']
+    assert [body['title'] for _, body in sent(env) if body['type'] == 'meeting'] == ['Kim call']
+
+
+def test_a_forgotten_meeting_stays_off_the_phone_after_retention_clears_the_list(env, now, hermes):
+    capture(env, now)
+    write_note(env)
+    ledger_state(env)
+    run(env, now)
+    # forget() stamps the real clock: day 3 for the owner's Forget, day 15 for the Mac's own retention.
+    lines = [{'sid': SID, 'at': (now + timedelta(days=3)).isoformat()},
+             {'sid': SID, 'at': (now + timedelta(days=15)).isoformat(), 'expired': True}]
+    forget(env.root, SID, runner=hermes)
+    clear(env)
+    for day in (3, 16, 18, 29, 45):
+        atomic_write(env.root / 'forgotten.jsonl', ''.join(json.dumps(line) + '\n' for line in lines))
+        maintenance(env.root, now + timedelta(days=day), settings={'retention_days': 14}, runner=hermes)
+        run(env, now + timedelta(days=day))
+        lines = read_jsonl(env.root / 'forgotten.jsonl')
+    assert [body['type'] for _, body in sent(env) if body['type'] != 'calendar'] == ['gone']
+    assert [line.get('expired') for line in lines] == [None]
+
+
+def test_a_sync_while_an_expired_session_is_still_being_deleted_keeps_the_marks(env, now, hermes):
+    session = capture(env, now, rows=[row('Alpha line', parts=[part('Alpha line', '2026-10-13T08:25:05-05:00', '2026-10-13T08:25:09-05:00')])])
+    atomic_write(session / 'marks.jsonl', json.dumps({'at': '2026-10-13T08:25:07-05:00', 'note': None}) + '\n')
+    write_note(env)
+    ledger_state(env)
+    run(env, now)
+    clear(env)
+    append_jsonl(env.root / 'forgotten.jsonl', {'sid': SID, 'at': now.isoformat(), 'expired': True})
+    assert session.exists() and run(env, now) == {'ok': True, 'pushed': 0, 'pending': 0}
+
+
+@pytest.mark.parametrize('forgotten', ['before it expired', 'after it expired', 'never'])
+def test_a_forgotten_meeting_leaves_the_phone_even_when_its_deletion_is_retried(env, now, hermes, forgotten):
+    def broken(argv, timeout):
+        return SimpleNamespace(returncode=1, stdout='', stderr='')
+    capture(env, now)
+    write_note(env)
+    ledger_state(env)
+    run(env, now)
+    clear(env)
+    later = now + timedelta(days=15)
+    if forgotten == 'before it expired':
+        with pytest.raises(Exception):
+            forget(env.root, SID, runner=broken)
+    for runner in (broken, hermes):
+        try:
+            expire(env, later, runner)
+        except Exception:
+            assert runner is broken
+    if forgotten == 'after it expired':
+        forget(env.root, SID, runner=hermes)
+    run(env, later)
+    assert [body['type'] for _, body in sent(env)] == ([] if forgotten == 'never' else ['gone'])
+
+
 def test_a_meeting_older_than_the_window_is_kept_not_tombstoned(env, now):
     write_note(env)
     run(env, now)
@@ -258,6 +344,48 @@ def test_a_meeting_older_than_the_window_is_kept_not_tombstoned(env, now):
     run(env, now + timedelta(days=45))
     assert sent(env) == []
     assert any(key.startswith('meeting:') for key in json.loads((env.root / 'phone' / 'pushed.json').read_text())['hashes'])
+
+
+def pushed(env):
+    return json.loads((env.root / 'phone' / 'pushed.json').read_text())['hashes']
+
+
+def test_a_notes_folder_that_is_away_removes_nothing_from_the_phone(env, now):
+    write_note(env)
+    run(env, now)
+    before, folder = pushed(env), env.vault / MEETINGS
+    folder.rename(folder.with_name('Away'))
+    clear(env)
+    assert run(env, now) == {'ok': False, 'pushed': 0, 'pending': 0}
+    assert sent(env) == [] and pushed(env) == before
+    folder.with_name('Away').rename(folder)
+    assert run(env, now) == {'ok': True, 'pushed': 0, 'pending': 0}
+
+
+def test_a_first_sync_needs_no_notes_folder(env, now):
+    for _ in range(2):
+        assert run(env, now)['ok'] is True
+    assert [key for key, _ in sent(env)] == ['feed']
+
+
+@pytest.mark.parametrize('broken', ['not utf-8', 'dead link'])
+def test_a_note_that_cannot_be_read_stays_on_the_phone_until_it_is_forgotten(env, now, broken):
+    write_note(env)
+    write_note(env, name='2026-10-12 0900 Other.md')
+    ledger_state(env)
+    run(env, now)
+    before, note = pushed(env), env.vault / MEETINGS / NOTE
+    note.unlink()
+    if broken == 'not utf-8':
+        note.write_bytes(b'## Summary\ncaf\xe9\n')
+    else:
+        note.symlink_to(env.vault / 'away.md')
+    clear(env)
+    assert run(env, now) == {'ok': True, 'pushed': 0, 'pending': 0}
+    assert sent(env) == [] and pushed(env) == before
+    append_jsonl(env.root / 'forgotten.jsonl', {'sid': SID})
+    run(env, now)
+    assert [(key, body['type']) for key, body in sent(env)] == [('meeting:' + phone_feed.meeting_ref(note), 'gone')]
 
 
 def test_backfill_pushes_everything_again(env, now):
@@ -323,6 +451,80 @@ def test_a_failed_push_leaves_pushed_json_alone_and_the_next_run_retries(env, no
     assert (env.root / 'phone' / 'pushed.json').read_text() == before
 
 
+# Stores and prints the first PUSH_LANDS records the way `hereby phone push` does, then fails, or hangs when told to.
+FLAKY_PUSH = '''import json, os, sys, time
+lands = int(os.environ['PUSH_LANDS'])
+with open(sys.argv[1]) as src, open(os.environ['PUSH_LOG'], 'a') as dst:
+    for index, line in enumerate(src):
+        if index == lands:
+            print('hereby: the relay did not answer', file=sys.stderr)
+            time.sleep(float(os.environ.get('PUSH_HANGS', '0')))
+            sys.exit(1)
+        dst.write(line)
+        dst.flush()
+        print(json.loads(line)['key'], 'drop-id', index + 1, sep='\\t', flush=True)
+'''
+
+
+@pytest.fixture
+def flaky(env, monkeypatch):
+    script = env.root.parent / 'flaky_push.py'
+    script.write_text(FLAKY_PUSH)
+    env.command = f'{sys.executable} {script}'
+    env.lands = lambda count: monkeypatch.setenv('PUSH_LANDS', str(count))
+    for number in range(4):
+        write_note(env, name=NOTE.replace('.md', f' {number}.md'))
+    return env
+
+
+@pytest.mark.parametrize('hangs', [False, True])
+def test_records_that_landed_before_a_drop_are_not_sent_again(flaky, now, monkeypatch, hangs):
+    if hangs:
+        monkeypatch.setenv('PUSH_HANGS', '30')
+        monkeypatch.setattr(phone_feed, 'PUSH_S', 3)
+    flaky.lands(3)
+    assert run(flaky, now) == {'ok': False, 'pushed': 3, 'pending': 2}
+    first = [key for key, _ in sent(flaky)]
+    clear(flaky)
+    flaky.lands(9)
+    assert run(flaky, now) == {'ok': True, 'pushed': 2, 'pending': 0}
+    rest = [key for key, _ in sent(flaky)]
+    assert len(first) == 3 and len(rest) == 2 and len({*first, *rest}) == 5
+    assert run(flaky, now)['pushed'] == 0
+
+
+OLD = '2026-01-0{} Weekly sync.md'  # older than the days a normal run covers
+
+
+@pytest.mark.parametrize('lands', [0, 2, 3])
+def test_a_resend_cut_every_time_goes_on_where_it_stopped(flaky, now, lands):
+    for day in range(1, 5):
+        write_note(flaky, name=OLD.format(day))
+    flaky.lands(lands)
+    assert run(flaky, now, backfill=True)['ok'] is False
+    if not lands:
+        flaky.lands(2)
+    for _ in range(9):
+        if run(flaky, now)['ok']:
+            break
+    keys = [key for key, _ in sent(flaky)]
+    assert len(keys) == len(set(keys)) == 9, 'the feed, 4 new and 4 old notes, each once'
+    assert run(flaky, now) == {'ok': True, 'pushed': 0, 'pending': 0}
+
+
+def test_a_note_deleted_after_a_cut_resend_still_leaves_the_phone(flaky, now):
+    write_note(flaky, name=OLD.format(1))
+    flaky.lands(9)
+    run(flaky, now, backfill=True)
+    flaky.lands(2)
+    assert run(flaky, now, backfill=True)['ok'] is False
+    (flaky.vault / MEETINGS / OLD.format(1)).unlink()
+    clear(flaky)
+    flaky.lands(9)
+    assert run(flaky, now)['ok'] is True
+    assert [record['type'] for _, record in sent(flaky)].count('gone') == 1
+
+
 def test_a_missing_push_command_is_a_failure_not_a_crash(env, now):
     write_note(env)
     result = phone_feed.sync(env.root, now, vault=env.vault, processing=env.processing, calendar=env.calendar,
@@ -330,26 +532,32 @@ def test_a_missing_push_command_is_a_failure_not_a_crash(env, now):
     assert result['ok'] is False and not (env.root / 'phone' / 'pushed.json').exists()
 
 
-def test_the_push_file_is_private_and_removed_afterwards(env, now, monkeypatch):
-    write_note(env)
-    seen = []
-    real = phone_feed.subprocess.run
-
-    def spy(argv, **kwargs):
-        seen.append((argv[-1], stat.S_IMODE(os.stat(argv[-1]).st_mode)))
-        return real(argv, **kwargs)
-    monkeypatch.setattr(phone_feed.subprocess, 'run', spy)
-    run(env, now)
-    assert seen and all(mode == 0o600 and not os.path.exists(path) for path, mode in seen)
+def test_a_run_killed_during_a_push_leaves_no_meeting_text_in_a_file(flaky, tmp_path):
+    temporary, command = tmp_path / 'temporary', Path(phone_feed.__file__).with_name('live-meeting-phone-sync')
+    temporary.mkdir()
+    # The job runner ends a run at its time limit this way: SIGKILL for the whole process group.
+    process = subprocess.Popen([*start_with(command), '--backfill', '--command', flaky.command], start_new_session=True,
+                               env={**os.environ, 'LML_ROOT': str(flaky.root), 'MEETING_VAULT': str(flaky.vault),
+                                    'MEETING_PROCESSING_STATE': str(flaky.processing), 'TMPDIR': str(temporary),
+                                    'CALENDAR_SYNC_STATE': str(flaky.calendar), 'PUSH_LANDS': '2', 'PUSH_HANGS': '60'})
+    try:
+        deadline = time.monotonic() + 30
+        while len(sent(flaky)) < 2:
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    assert 'Hello there.' in flaky.log.read_text()
+    assert list(temporary.iterdir()) == []
 
 
 def test_the_command_runs_from_a_shell_script_entrypoint(env, now):
-    import subprocess
-    from pathlib import Path
     write_note(env)
     command = Path(__file__).resolve().parents[1] / 'live-meeting-phone-sync'
     assert os.access(command, os.X_OK)
-    result = subprocess.run([sys.executable, str(command), '--command', env.command], capture_output=True, text=True,
+    result = subprocess.run([*start_with(command), '--command', env.command], capture_output=True, text=True,
                             env={**os.environ, 'LML_ROOT': str(env.root), 'MEETING_VAULT': str(env.vault),
                                  'MEETING_PROCESSING_STATE': str(env.processing), 'CALENDAR_SYNC_STATE': str(env.calendar),
                                  'XDG_CONFIG_HOME': str(env.root.parent / 'xdg')}, timeout=60)

@@ -1,0 +1,382 @@
+/// Which boards are on screen. A call can hold several boards, each a tab on the shared screen. Moving between them is said
+/// in words and done by rule, never by a model, so the screen changes within half a second: a board by its name, however
+/// loosely ("show the hiring board", "go back to pricing", "the launch one"), by its number, the next or previous one,
+/// all of them at once, two side by side, and back to one. The room keeps each move as an undo step.
+namespace helpers.board
+
+/// Anything that may be one of these, before the boards are known: `navigate` then decides with the boards there are.
+const VIEWS: helpers.pattern.Pattern = words([
+    r"\bside\s+by\s+side\b|\bsplit[\s-]*(?:the\s+)?(?:view|screen)\b|\bnext\s+to\s+each\s+other\b",
+    r"|^(?:(?:show|see|open|bring\s+up|pull\s+up|give\s+(?:us|me)|let'?s\s+see)\s+)?(?:me\s+|us\s+)?(?:all|every|each)\s+",
+    r"(?:of\s+)?(?:the\s+|our\s+)?(?:white\s*)?(?:boards?|tabs?)\b",
+    r"|^(?:(?:show|see|open)\s+(?:me\s+|us\s+)?)?(?:the\s+|an?\s+)?(?:white\s*)?(?:boards?\s+)?overview\b",
+    r"|\b(?:next|previous|prior)\s+(?:white\s*)?(?:board|tab|one)\b|^(?:next|previous)(?:\s+(?:one|please))?[.!]*$",
+    r"|^(?:(?:show|go\s+back\s+to|back\s+to)\s+)?(?:just|only)\s+",
+    r"|^(?:close|end|exit|stop|leave|undo)\s+(?:the\s+)?(?:split|side\s+by\s+side|overview)",
+    r"|^(?:(?:go\s+)?back\s+to\s+)?(?:one|a\s+single)\s+(?:white\s*)?board\b",
+    r"|^(?:let'?s\s+)?(?:call|name|rename|retitle|title)\s+(?:this|the|that)\s+(?:white\s*)?(?:board|tab|one)\b",
+    r"|^rename\s+(?:the\s+)?.{1,40}?\s+(?:white\s*)?(?:board|tab)\s+(?:to|as)\b",
+    r"|^(?:show|present|open|bring\s+up|pull\s+up|switch\s+(?:back\s+)?to|go\s+(?:back\s+)?to|back\s+to|jump\s+to|",
+    r"flip\s+(?:back\s+)?to|take\s+us\s+(?:back\s+)?to|let'?s\s+(?:go\s+(?:back\s+)?to|look\s+at|see|switch\s+to|open)|",
+    r"can\s+we\s+(?:see|look\s+at|go\s+back\s+to))\b",
+    r"|^(?:the\s+)?[\w'-]+(?:\s+[\w'-]+){0,3}\s+(?:one|board|tab|whiteboard)(?:\s+(?:again|please|now))?[.!]*$",
+])
+/// A request for a board of its own, never one to go back to.
+const CREATE: helpers.pattern.Pattern = words([
+    r"^(?:let'?s\s+)?(?:start|new|another|make|create|begin|set\s+up|draw|run)\b",
+    r"|\b(?:new|another|fresh|blank|separate)\s+(?:white\s*)?(?:board|tab|one)\b",
+])
+const END: str = r"(?:\s+(?:again|please|now|for\s+(?:a\s+)?(?:bit|second|moment)))*\s*[.!]*$"
+const BOARDISH: str = r"(?:white\s*)?(?:boards?|tabs?|ones?)"
+/// A name that says it is a board's.
+const NAMES_BOARD: helpers.pattern.Pattern = words([BOARDISH, r"\s*$"])
+const SPLIT: helpers.pattern.Pattern = words([r"\b(?:side\s+by\s+side|split[\s-]*(?:the\s+)?(?:view|screen)|next\s+to\s+each\s+other)\b"])
+/// What is said around the boards' names when two are asked for.
+const SPLIT_ASK: helpers.pattern.Pattern = words([
+    r"^\s*(?:please\s+)?(?:put|show|place|open|set|bring\s+up|let'?s\s+(?:see|put|have|do|go)|can\s+we\s+(?:see|have|do|put)|",
+    r"go\s+to|switch\s+to|make\s+it|turn\s+on|use|do|give\s+(?:us|me))\b",
+])
+/// "Put both boards side by side" / "show them side by side" asks for the two recent boards, not a board named "both".
+const BOTH: helpers.pattern.Pattern = words([
+    r"\s*(?:both|them|these|those|(?:the\s+|these\s+|those\s+)?(?:last\s+)?(?:two|2))",
+    r"(?:\s+of\s+(?:them|the|our|my))?(?:\s+(?:the|our|my))?(?:\s+", BOARDISH, r")?\s*",
+])
+const BETWEEN: helpers.pattern.Pattern = words([r"\s*(?:,|&|\band\b|\bwith\b|\bnext\s+to\b|\bbeside\b|\bvs\.?|\bversus\b)\s*"])
+const ALL: helpers.pattern.Pattern = words([
+    r"^(?:(?:show|see|open|bring\s+up|pull\s+up|give\s+(?:us|me)|let'?s\s+see|go\s+to)\s+)?(?:me\s+|us\s+)?",
+    r"(?:(?:all|every|each)\s+(?:of\s+)?(?:the\s+|our\s+)?", BOARDISH, r"(?:\s+at\s+once)?|",
+    r"(?:the\s+|an?\s+)?(?:white\s*)?(?:boards?\s+)?overview)", END,
+])
+const STEP: helpers.pattern.Pattern = words([
+    r"^(?:(?:go|switch|move|skip|jump|flip)\s+(?:on\s+|back\s+)?(?:to\s+)?|show\s+(?:me\s+|us\s+)?)?(?:the\s+)?",
+    r"(?P<way>next|previous|prior)(?:\s+", BOARDISH, r")?", END,
+])
+const ONE: helpers.pattern.Pattern = words([
+    r"^(?:(?:close|end|exit|stop|leave)\s+(?:the\s+)?(?:split(?:\s+(?:view|screen))?|side\s+by\s+side|overview)",
+    r"|(?:(?:go\s+)?back\s+to\s+)?(?:one|a\s+single)\s+(?:white\s*)?board(?:\s+at\s+a\s+time)?)", END,
+])
+const JUST: helpers.pattern.Pattern = words([
+    r"^(?:(?:show|go\s+back\s+to|back\s+to)\s+)?(?:just|only)\s+(?:show\s+)?(?P<name>.+?)",
+    r"(?:\s+(?:on\s+its\s+own|by\s+itself|alone|full\s*screen))?", END,
+])
+const RENAME: helpers.pattern.Pattern = words([
+    r"^(?:let'?s\s+)?(?:(?:call|name|rename|retitle|title)\s+(?P<this>this|the|that)\s+(?:white\s*)?(?:board|tab|one)",
+    r"|rename\s+(?:the\s+)?(?P<which>.{1,40}?)\s+(?:white\s*)?(?:board|tab))",
+    r"\s+(?:to\s+|as\s+)?(?P<to>.+?)\s*[.!]*$",
+])
+const GO: helpers.pattern.Pattern = words([
+    r"^(?:show|present|open|bring\s+up|pull\s+up|switch\s+(?:back\s+)?to|go\s+(?:back\s+)?to|back\s+to|jump\s+to|",
+    r"flip\s+(?:back\s+)?to|take\s+us\s+(?:back\s+)?to|let'?s\s+(?:go\s+(?:back\s+)?to|look\s+at|see|switch\s+to|open)|",
+    r"can\s+we\s+(?:see|look\s+at|go\s+back\s+to))\s+(?:me\s+|us\s+)?(?P<name>.+?)", END,
+])
+const THE_ONE: helpers.pattern.Pattern = words([
+    r"^(?P<name>(?:the\s+)?[\w'-]+(?:\s+[\w'-]+){0,3}\s+(?:one|board|tab|whiteboard))", END,
+])
+/// A name that asks for a new board, or is a question: never an old board's name.
+const NOT_A_NAME: helpers.pattern.Pattern = words([r"\b(?:new|another|fresh|blank|empty|second\s+(?:white\s*)?board|separate)\b|^(?:how|what|why|where|when|who)\b"])
+const BY_NUMBER: helpers.pattern.Pattern = words([
+    r"^(?:the\s+)?(?:(?:(?:white\s*)?board|tab)\s*(?:number\s+|#\s*)?|number\s+|#\s*)?",
+    r"(?P<n>\d{1,2}|one|two|three|four|five|six|seven|eight|nine)$",
+    r"|^(?:the\s+)?(?P<ord>first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|last)(?:\s+(?:white\s*)?(?:board|tab|one))?$",
+])
+const WORD: helpers.pattern.Pattern = helpers.pattern.of(r"[a-z0-9]+(?:'[a-z]+)?", "")
+/// "Add a risk to the hiring board", "on board 2": the board a change is for, when it names one.
+const ON_BOARD: helpers.pattern.Pattern = words([
+    r"\b(?:to|on|onto|in|into|for|from|under)\s+(?P<name>(?:the\s+|our\s+)?(?:[\w'-]+\s+){0,3}?)",
+    r"(?P<end>(?:white\s*)?board|tab)(?:\s*(?:number\s+|#\s*)?(?P<n>\d{1,2}|one|two|three|four|five|six|seven|eight|nine))?\b",
+])
+
+/// Most boards side by side: two. Three were tried and their blocks came out too narrow to read on a shared screen.
+const SIDE_BY_SIDE: u64 = 2
+
+/// Whether a word of a name is not the name: "the hiring board" is "hiring".
+fn is_filler(word: str) -> bool {
+    match word {
+        "the" | "a" | "an" | "our" | "my" | "your" | "this" | "that" | "board" | "boards" | "bored" | "whiteboard" | "whiteboards"
+        | "white" | "tab" | "tabs" | "one" | "ones" | "please" | "again" | "now" | "just" | "only" | "of" | "for" | "about" | "on"
+        | "up" | "back" | "to" | "me" | "us" | "screen" | "full" | "fullscreen" | "alone" | "itself" | "by" | "view" | "with" | "we"
+        | "were" | "was" | "had" | "did" | "have" | "it" => true,
+        _ => false,
+    }
+}
+
+/// The whole number a run of digits spells.
+fn whole_number(digits: str) -> Option<i64> { try { .Some(std.num.parse_i64(digits)?) } catch { _ => .None } }
+
+fn number_of(word: str) -> Option<i64> {
+    match word {
+        "one" | "first" => .Some(1), "two" | "second" => .Some(2), "three" | "third" => .Some(3), "four" | "fourth" => .Some(4),
+        "five" | "fifth" => .Some(5), "six" | "sixth" => .Some(6), "seven" | "seventh" => .Some(7), "eight" | "eighth" => .Some(8),
+        "nine" | "ninth" => .Some(9), _ => whole_number(word),
+    }
+}
+
+/// A board's name, as its tab shows it (bot/public/board/model.mjs boardName): its title, or while that is still the
+/// default, what its first block is called; "New board" while it holds nothing.
+pub fn board_name(board: std.json.Value) -> str {
+    let title = first(helpers.notes.squeeze(helpers.dict.words_at(board, "title")), 60)
+    if title != "" && title != UNNAMED { return title }
+    for block in helpers.dict.items_at(board, "blocks") {
+        let name = first(helpers.notes.squeeze(helpers.dict.words_at(block, "title")), 40)
+        if name != "" { return name }
+    }
+    "New board"
+}
+
+/// A word as its stem, so "hiring" finds "Hire" and "prices" finds "Pricing".
+fn stem(word: str) -> str {
+    let word = if word.ends_with("'s") { word[0..word.len() - 2].clone() } else { word.clone() }
+    for end in ["ings", "ing", "ies", "es", "ed", "s", "e"] {
+        if word.len() > end.len() + 2 && word.ends_with(end) { return "${word[0..word.len() - end.len()]}${if end == "ies" { "y" } else { "" }}" }
+    }
+    word
+}
+
+fn stems(text: str) -> Vec<str> {
+    let s = std.text.lower(text)
+    let out: Vec<str> = []
+    for f in WORD.all(s) { let word = f.text(s); if !is_filler(word) { out.push(stem(word)) } }
+    move out
+}
+
+fn threes(word: str) -> Vec<str> {
+    let s = " $word "
+    let out: Vec<str> = []
+    for i in 0..s.len() - 2 { let part = s[i..i + 3].clone(); if !out.contains(part) { out.push(part) } }
+    move out
+}
+
+/// How alike two stems are, 0 to 1: the same, one the start of the other, or near in spelling (a misheard name).
+fn alike(a: str, b: str) -> f64 {
+    if a == b { return 1.0 }
+    if a.len() >= 3 && b.len() >= 3 && (a.starts_with(b) || b.starts_with(a)) { return 0.85 }
+    let ours = threes(a)
+    let theirs = threes(b)
+    let both = 0u64
+    for part in ours { if theirs.contains(part) { both = both + 1 } }
+    let dice = (2 * both).to_f64() / (ours.len() + theirs.len()).to_f64()
+    if dice >= 0.5 { dice * 0.8 } else { 0.0 }
+}
+
+/// A board found: its number, and whether it is surely the one said.
+@derive(Copy)
+struct Found { n: i64, sure: bool }
+
+/// The board that `said` names. A board is found by its name first, then by its blocks' names; it is not sure when the
+/// best is a loose match or another board comes close to it, and the board the call was on most lately wins a tie.
+/// `loose`: the words may not be a name at all ("go back to …"), so only a match well ahead of the others counts.
+fn find_board(said: str, boards: Vec<std.json.Value>, recent: Vec<i64>, loose: bool) -> Option<Found> {
+    let words = stems(said)
+    if words.len() == 0 || boards.len() == 0 { return .None }
+    let best = (-1.0f64, 0i64, 0i64)
+    let second = 0.0f64
+    for i in 0..boards.len() {
+        let n = i.to_i64() + 1
+        let own = stems(board_name(boards[i]))
+        for s in stems(helpers.dict.words_at(boards[i], "title")) { own.push(s.clone()) }
+        let parts: Vec<str> = []
+        for block in helpers.dict.items_at(boards[i], "blocks") { for s in stems(helpers.dict.words_at(block, "title")) { parts.push(s.clone()) } }
+        let sum = 0.0f64
+        for w in words {
+            let top = 0.0f64
+            for o in own { top = std.f64.max(top, alike(w, o)) }
+            for p in parts { top = std.f64.max(top, 0.6 * alike(w, p)) }
+            sum = sum + top
+        }
+        let score = std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(sum / words.len().to_f64(), 3)) ?? 0.0
+        // How long ago it was on screen, counted down; one that was not comes after those that were, in order.
+        let ago = recent.len().to_i64() + n
+        for k in 0..recent.len() { if recent[k] == n { ago = k.to_i64() } }
+        let this = (score, -ago, n)
+        let ahead = score > best.0 || score == best.0 && (-ago > best.1 || -ago == best.1 && n > best.2)
+        if ahead { if i > 0 { second = best.0 }; best = this } else { second = std.f64.max(second, score) }
+    }
+    if best.0 < (if loose { 0.5 } else { 0.4 }) || loose && best.0 - second < 0.15 { return .None }
+    .Some(Found { n: best.2, sure: best.0 >= 0.75 && best.0 - second >= 0.2 })
+}
+
+/// Board n named by number ("board 2", "the third board", "the last one"). "Board 0" names none.
+fn board_number(name: str, count: i64) -> Option<i64> {
+    let s = helpers.notes.squeeze(std.text.lower(name))
+    let f = BY_NUMBER.starts(s)?
+    let word = BY_NUMBER.named(f, s, "n") ?? (BY_NUMBER.named(f, s, "ord") ?? "")
+    let n = if word == "last" { count } else { number_of(word) ?? 0 }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+fn clean_name(name: str) -> str { helpers.notes.squeeze(std.text.trim_matches(name, " .,!?:;\"“”'")) }
+
+/// A name as said, without "the" before it or "board" after it: "the marketing board" is "marketing".
+fn spoken_name(name: str) -> str {
+    let words = std.text.split_whitespace(clean_name(name))
+    let from = 0u64
+    let to = words.len()
+    while from < to && among(std.text.lower(words[from]), ["the", "our", "a", "an", "this", "that"]) { from = from + 1 }
+    while to > from && among(std.text.lower(words[to - 1]), ["board", "boards", "whiteboard", "tab", "one", "please", "again", "now"]) { to = to - 1 }
+    if from == to { clean_name(name) } else { std.text.join(words.slice(from, to), " ") }
+}
+
+/// Which boards to put on screen, with the words for the board's status bar.
+pub enum Move {
+    /// Board n alone.
+    Show { n: i64, detail: str },
+    /// Boards a and b side by side, the next change going to n.
+    Split { a: i64, b: i64, n: i64, detail: str },
+    /// Every board small at once.
+    All { n: i64, detail: str },
+    Rename { n: i64, title: str, detail: str },
+    /// A request about the screen that cannot be done, said so on the board.
+    No { why: str },
+}
+
+/// A board number said that the call does not have.
+@derive(Copy)
+struct NoBoard { n: i64 }
+
+struct Screen { boards: Vec<std.json.Value>, names: Vec<str>, count: i64, current: i64, recent: Vec<i64> }
+
+fn Screen.name(s: Screen, n: i64) -> str { s.names[(n - 1).to_u64()].clone() }
+fn Screen.one(s: Screen, n: i64) -> Move { .Show { n, detail: "Showing ${s.name(n)}" } }
+fn Screen.found(s: Screen, f: Found, said: str) -> Move {
+    .Show { n: f.n, detail: "Showing ${s.name(f.n)}${if f.sure { "" } else { ", the closest to “${spoken_name(said)}”" }}" }
+}
+fn Screen.unknown(s: Screen, said: str) -> Move { .No { why: "No board is called “${spoken_name(said)}”. Say one of: ${std.text.join(s.names, ", ")}." } }
+
+/// The board a name or number said means. `loose`: only a sure name counts.
+fn Screen.pick(s: Screen, said: str, loose: bool) -> Option<Found> fails { NoBoard } {
+    let said = clean_name(said)
+    if said == "" || NOT_A_NAME.is_in(said) || EDITS.starts(said).is_some() { return .None }
+    if board_number(said, s.count) is .Some(n) {
+        if n < 1 || n > s.count { fail NoBoard { n } }
+        return .Some(Found { n, sure: true })
+    }
+    find_board(said, s.boards, s.recent, loose)
+}
+
+/// The board on screen before the one there now.
+fn Screen.other(s: Screen) -> i64 {
+    for n in s.recent { if n != s.current && n >= 1 && n <= s.count { return n } }
+    if s.current > 1 { s.current - 1 } else { 2 }
+}
+
+/// Which boards to put on screen for `text`, given the call's boards, the one the next change goes to (`current`, 0 for
+/// none) and those on screen lately, latest first (`recent`). None when `text` is no such request.
+pub fn navigate(text: str, boards: Vec<std.json.Value>, current: i64, recent: Vec<i64>) -> Option<Move> {
+    let count = boards.len().to_i64()
+    let s = Screen {
+        boards: boards.clone(), names: [board_name(b) for b in boards], count, recent: recent.clone(),
+        current: if current >= 1 && current <= count { current } else { count },
+    }
+    try { moved(s, std.text.trim_matches(polite_off(bare(text)), " .!"))? } catch {
+        NoBoard { n } => .Some(.No { why: "There is no whiteboard $n in this call." }),
+    }
+}
+
+fn moved(s: Screen, command: str) -> Option<Move> fails { NoBoard } {
+    if command == "" || s.count == 0 { return .None }
+    if RENAME.starts(command) is .Some(f) {
+        let title = first(clean_name(RENAME.named(f, command, "to") ?? ""), 60)
+        let n = s.current
+        let which = RENAME.named(f, command, "which") ?? ""
+        if which != "" { if s.pick(which, false)? is .Some(got) { n = got.n } else { return .Some(s.unknown(which)) } }
+        if title == "" { return .None }
+        title = capital(title)
+        return .Some(.Rename { n, title: title.clone(), detail: "Named the board “$title”" })
+    }
+    if ONE.starts(command).is_some() { return .Some(s.one(s.current)) }
+    if SPLIT.is_in(command) { return s.split(SPLIT_ASK.swap_with(SPLIT.swap_with(command, " "), " "))? }
+    if ALL.starts(command).is_some() {
+        if s.count < 2 { return .Some(s.one(s.current)) }
+        return .Some(.All { n: s.current, detail: "Showing all ${s.count} boards. Say a name to open one" })
+    }
+    if STEP.starts(command) is .Some(f) {
+        let forward = std.text.lower(STEP.named(f, command, "way") ?? "") == "next"
+        let n = s.current + (if forward { 1 } else { -1 })
+        if n < 1 || n > s.count { return .Some(.No { why: "${s.name(s.current)} is the ${if forward { "last" } else { "first" }} board." }) }
+        return .Some(s.one(n))
+    }
+    if JUST.starts(command) is .Some(f) {
+        let name = JUST.named(f, command, "name") ?? ""
+        return if s.pick(name, !NAMES_BOARD.is_in(name))? is .Some(got) { .Some(s.found(got, name)) } else { .None }
+    }
+    if GO.starts(command) is .Some(f) {
+        let name = GO.named(f, command, "name") ?? ""
+        // "show the hiring board" names a board whatever its words; "go back to pricing" may be about something else
+        // ("show how the refund works"), so it counts only when it plainly names one.
+        let explicit = NAMES_BOARD.is_in(name)
+        if stems(name).len() == 0 && board_number(clean_name(name), s.count).is_none() {
+            // "go back to the whiteboard": the board on screen, or last on screen.
+            return if explicit { .Some(s.one(s.current)) } else { .None }
+        }
+        if s.pick(name, !explicit)? is .Some(got) { return .Some(s.found(got, name)) }
+        if explicit && !NOT_A_NAME.is_in(name) && EDITS.starts(clean_name(name)).is_none() { return .Some(s.unknown(name)) }
+        return .None
+    }
+    if THE_ONE.starts(command) is .Some(f) {
+        let name = THE_ONE.named(f, command, "name") ?? ""
+        return if s.pick(name, std.text.lower(name).ends_with("one"))? is .Some(got) { .Some(s.found(got, name)) } else { .None }
+    }
+    .None
+}
+
+/// Two boards side by side, for what is left of the request without the words that ask for that.
+fn Screen.split(s: Screen, said: str) -> Option<Move> fails { NoBoard } {
+    let rest = if BOTH.covers(said).is_some() { "" } else { said.clone() }
+    let named = false
+    let found: Vec<i64> = []
+    for piece in BETWEEN.cut(rest) {
+        let clean = clean_name(piece)
+        if !(clean != "" && stems(piece).len() > 0 || board_number(clean, s.count).is_some()) { continue }
+        named = true
+        if s.pick(piece, false)? is .Some(got) { if !found.contains(got.n) { found.push(got.n) } }
+    }
+    if named && found.len() == 0 { return .None }
+    if s.count < 2 { return .Some(.No { why: "There is only one board. Start another to see two side by side." }) }
+    if found.len() == 0 { found = [s.current, s.other()] }
+    if found.len() == 1 { found = if found[0] == s.current { [s.other(), s.current] } else { [s.current, found[0]] } }
+    let (a, b) = (found[0], found[1])
+    let more = if found.len() > SIDE_BY_SIDE { " (two fit at once)" } else { "" }
+    .Some(.Split { a, b, n: if s.current == a { a } else { b }, detail: "Showing ${s.name(a)} and ${s.name(b)} side by side$more" })
+}
+
+/// The board a change names ("add a risk to the hiring board", "on board 2").
+fn board_for(text: str, boards: Vec<std.json.Value>, recent: Vec<i64>) -> Option<i64> {
+    let command = bare(text)
+    for f in ON_BOARD.all(command) {
+        if ON_BOARD.named(f, command, "n") is .Some(said) {
+            let n = number_of(std.text.lower(said)) ?? 0
+            if n >= 1 && n <= boards.len().to_i64() { return .Some(n) }
+            continue
+        }
+        let name = clean_name(ON_BOARD.named(f, command, "name") ?? "")
+        if stems(name).len() == 0 || NOT_A_NAME.is_in(name) { continue }
+        if find_board(name, boards, recent, false) is .Some(got) { return .Some(got.n) }
+    }
+    .None
+}
+
+/// Where a change goes: board `n` (0 for none), `show` when it must first come on screen, alone, to be changed there, and
+/// `at`, its name for the status bar, when it is one of two side by side, which stay as they are.
+pub struct Target { pub n: i64, pub show: bool, pub at: str }
+
+/// The list of board numbers at `key`.
+pub fn numbers(v: std.json.Value, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for item in helpers.dict.items_at(v, key) { if item.as_i64() is .Some(n) { out.push(n) } }
+    move out
+}
+
+/// Which board a change goes to, for the call's boards as they are (`state`) and the board of the change before it
+/// (`last`, 0 for none). It goes to the board `text` names, else, for a correction ("that's not a circle"), to the board
+/// of the change it is about, else to the one on screen (of two side by side, the one changed last; after "stop
+/// sharing", the one last shown).
+pub fn board_to_change(text: str, state: std.json.Value, last: i64) -> Target {
+    let boards = helpers.dict.items_at(state, "boards")
+    let current = helpers.dict.int_at(state, "current")
+    let shown = if current != 0 { current } else { helpers.dict.int_at(state, "last") }
+    let view = helpers.json.at(state, "view")
+    let mode = helpers.dict.words_at(view, "mode")
+    let n = board_for(text, boards, numbers(state, "recent")) ?? (if correction(text) && last >= 1 && last <= boards.len().to_i64() { last } else { shown })
+    if mode == "split" && numbers(view, "boards").contains(n) { return Target { n, show: false, at: board_name(boards[(n - 1).to_u64()]) } }
+    Target { n, show: n != current || mode == "all", at: "" }
+}

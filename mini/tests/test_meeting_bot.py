@@ -1,11 +1,16 @@
 """The meeting bot against a fake bot service (a loopback HTTP server) and a fake calendar. No real service or calendar."""
+import atexit
 import base64
+import functools
 import io
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from datetime import timedelta
@@ -16,6 +21,7 @@ from pathlib import Path
 import pytest
 
 import meeting_bot
+from auto_update import active_bot_count
 from lml_common import atomic_write, dt, read_json, read_jsonl, root_path
 from lml_hermes import forget
 from meeting_bot import App, Failure, Service, ServiceError, Store, Usage
@@ -40,6 +46,8 @@ class FakeService:
         self.whole_audio_only = False
         # GET /audio sends its answer in chunks, as the Worker streams it, but hangs up this many bytes before the end.
         self.cut_audio = 0
+        # Whether every chat line is refused, as when the call's chat box cannot be opened.
+        self.fail_chat = False
         # Called as each chat line is posted, to look around while it is in flight.
         self.on_chat = None
         # Called as each request arrives, with its method and path.
@@ -126,6 +134,8 @@ class FakeService:
         if (method, action) == ('POST', '/chat'):
             if self.on_chat:
                 self.on_chat()
+            if self.fail_chat:
+                return handler.reply(500, {'error': 'the chat did not open'})
             bot['posted'].append(body['message'])
             return handler.reply(200, {'ok': True})
         if (method, action) == ('POST', '/leave'):
@@ -417,14 +427,47 @@ def answers():
 def app(tmp_path, service, clock, calendar, spawned, brains, answers):
     def no_model(root):
         raise AssertionError('the whiteboard model was asked for in a test that has none')
+
+    def no_send(text):
+        raise AssertionError('the owner was sent a message in a test that expects none')
     return App(Store(meeting_bot.default_root()), Service(service.base, lambda: KEY), events=calendar,
                schedule=lambda: [e for e in calendar.events], answer=answers, owner='Dana', spawn=spawned.append,
-               spawn_brain=brains.append, model=no_model, now=clock,
+               spawn_brain=brains.append, start_tick=lambda: None, model=no_model, send=no_send, now=clock,
                receive=(sys.executable, str(MINI / 'live-meeting-receive')),
                done=(sys.executable, str(MINI / 'live-meeting-done')))
 
 
+# With HEREBY_HELPERS, the commands that need nothing a test fakes in Python run from that program instead (blood/helpers). Its
+# clock is the test's (blood/bench/clock.c, Linux). blood/bench/bot.py compares the other commands.
+PORTED = ('optin', 'optout', 'chat', 'join', 'say', 'leave', 'status', 'board-link')
+
+
+@functools.cache
+def clock_library():
+    folder = Path(tempfile.mkdtemp(prefix='hereby-clock-'))
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    subprocess.run(['cc', '-shared', '-fPIC', '-o', folder / 'clock.so', MINI.parent / 'blood/bench/clock.c', '-ldl'], check=True)
+    return str(folder / 'clock.so')
+
+
+def run_helpers(program, app, argv):
+    atomic_write(root_path() / 'schedule.json', {'events': app.schedule()})
+    at = app.now()
+    # What it would start is written here instead. launchctl is made up, so no real job is ever run.
+    started = Path(clock_library()).with_name('started')
+    started.write_text('')
+    result = subprocess.run([program, 'bot', *argv], capture_output=True, text=True, timeout=30, env={
+        **os.environ, 'MEETING_BOT_ROOT': str(app.store.root), 'MEETING_BOT_URL': app.service.base, 'MEETING_BOT_API_KEY': KEY,
+        'LD_PRELOAD': clock_library(), 'BENCH_NOW': str(int(at.timestamp() * 1_000_000)), 'TZ': 'America/Chicago',
+        'LML_LAUNCHCTL': '/made-up/launchctl', 'BENCH_STARTED': str(started)})
+    if 'kickstart' in started.read_text():
+        app.start_tick()
+    return result.returncode, result.stdout, result.stderr
+
+
 def run(app, *argv):
+    if os.environ.get('HEREBY_HELPERS') and argv and (argv[0] in PORTED or argv[0] not in meeting_bot.HANDLERS):
+        return run_helpers(os.environ['HEREBY_HELPERS'], app, argv)
     out, err = io.StringIO(), io.StringIO()
     code = meeting_bot.main(list(argv), app=app, out=out, err=err)
     return code, out.getvalue(), err.getvalue()
@@ -509,6 +552,9 @@ def test_optin_reads_the_schedule_the_panel_was_shown(app, calendar):
     assert optin(app, 'from-schedule')['key'] == 'from-schedule'
     assert optin(app, 'evt-1')['key'] == 'from-schedule'
     code, _, err = run(app, 'optin', 'only-in-the-calendar')
+    assert code == 2 and 'No upcoming calendar event' in err
+    app.schedule = lambda: [event(key='no-event-id', event_id=None)]
+    code, _, err = run(app, 'optin', '')
     assert code == 2 and 'No upcoming calendar event' in err
 
 
@@ -632,6 +678,24 @@ def test_join_starts_a_bot_and_refuses_a_second_on_the_same_meeting(app, service
     assert code == 1 and 'already on that meeting' in err
 
 
+def test_join_leaves_the_state_lock_free_while_the_bot_starts_and_a_second_join_waits_for_it(app, service):
+    free, waited, second = [], [], []
+    joining = threading.Thread(target=lambda: second.append(run(app, 'join', MEET)))
+
+    def look(method, path):
+        service.on_call = None
+        with meeting_bot.try_lock(app.store.root / 'lock') as got:
+            free.append(got)
+        joining.start()
+        joining.join(0.2)
+        waited.append(joining.is_alive())
+    service.on_call = look
+    bot_id = ok(app, 'join', MEET)['bot_id']
+    joining.join()
+    assert free == [True] and waited == [True]
+    assert second == [(1, '', f'The notetaker is already on that meeting (bot {bot_id}).\n')] and service.only() == bot_id
+
+
 def test_say_posts_only_when_chat_is_on_and_the_bot_is_in_the_call(app, service, clock):
     bot_id = start_call(app, service, clock)
     code, _, err = run(app, 'say', 'Hello everyone', '--event', KEYED)
@@ -706,20 +770,71 @@ class Follow:
 
     def run(self):
         assert meeting_bot.cmd_follow(self.app, None) == ''
-        return meeting_bot.take_outbox(self.app)
+        told = []
+        self.app.send = lambda text: not told.append(text)
+        meeting_bot.send_outbox(self.app)
+        return '\n'.join(told)
 
 
-def test_the_tick_hands_on_the_outbox_and_starts_the_follower_without_waiting(app):
-    started = []
+def test_the_tick_sends_the_outbox_and_starts_the_follower_without_waiting(app):
+    started, sent = [], []
     app.spawn_follower = lambda: started.append(True)
+    app.send = lambda text: not sent.append(text)
     meeting_bot.post(app, 'The notetaker is waiting to be admitted to Budget review.')
     meeting_bot.post(app, 'Second.')
-    assert run(app, 'tick') == (0, 'The notetaker is waiting to be admitted to Budget review.\nSecond.\n', '')
+    assert run(app, 'tick') == (0, '', '')
+    assert sent == ['The notetaker is waiting to be admitted to Budget review.\nSecond.']
     assert started == [True] and run(app, 'tick') == (0, '', '')
     # A follower still running is left alone.
     with meeting_bot.try_lock(meeting_bot.follow_lock(app)) as got:
         assert got and run(app, 'tick') == (0, '', '')
-    assert started == [True, True]
+    assert started == [True, True] and len(sent) == 1
+
+
+def test_a_call_sent_for_while_it_runs_is_watched_at_once(app, clock):
+    asked = []
+    app.start_tick = lambda: asked.append(True)
+    clock.to(START - timedelta(minutes=10))
+    optin(app)
+    assert asked == [], 'the bot of a call minutes away is sent by a later tick'
+    ok(app, 'optout', KEYED)
+    clock.to(START + timedelta(minutes=5))
+    optin(app)
+    assert asked == [True]
+    ok(app, 'join', 'https://zoom.us/j/12345678901')
+    assert asked == [True, True]
+    # A follower already running sees it on its next look.
+    with meeting_bot.try_lock(meeting_bot.follow_lock(app)) as got:
+        assert got and ok(app, 'join', 'https://zoom.us/j/12345678902')
+    assert asked == [True, True]
+
+
+def test_a_message_that_could_not_be_sent_goes_with_a_later_tick_once(app):
+    started, tried = [], []
+    app.spawn_follower = lambda: started.append(True)
+
+    def fails(text):
+        tried.append(text)
+        meeting_bot.post(app, 'Added during the send.')
+        return False
+    app.send = fails
+    meeting_bot.post(app, 'The notetaker is waiting to be admitted to Budget review.')
+    assert run(app, 'tick') == (2, '', 'a message for you could not be sent\n')
+    assert started == [True], 'the calls are still looked after'
+
+    def works(text):
+        tried.append(text)
+        # A second tick at the same moment sends nothing, and what the follower adds now is not lost.
+        meeting_bot.send_outbox(app)
+        meeting_bot.post(app, 'Added during the second send.')
+        return True
+    app.send = works
+    assert run(app, 'tick')[0] == 0
+    app.send = lambda text: not tried.append(text)
+    assert run(app, 'tick')[0] == 0 and run(app, 'tick')[0] == 0
+    assert tried == ['The notetaker is waiting to be admitted to Budget review.',
+                     'The notetaker is waiting to be admitted to Budget review.\nAdded during the send.',
+                     'Added during the second send.']
 
 
 def test_the_follower_checks_once_and_stops_with_nothing_to_watch(app, clock):
@@ -867,6 +982,29 @@ def test_start_failures_are_retried_and_told_once_after_three(app, service, cloc
     assert meeting_bot.hermes_states()[KEYED] == {'state': 'joining', 'chat': False, 'error': None}
 
 
+def lose_key(app, monkeypatch):
+    """The key is gone from the Keychain, and the process that had read it has stopped."""
+    monkeypatch.delenv('MEETING_BOT_API_KEY')
+    monkeypatch.setattr(meeting_bot.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=44, stdout=''))
+    app.service = Service(app.service.base)
+
+
+def test_a_key_that_goes_missing_mid_call_is_told_once_and_the_call_goes_on_when_it_is_back(app, service, clock, spawned,
+                                                                                            monkeypatch):
+    bot_id = start_call(app, service, clock)
+    lose_key(app, monkeypatch)
+    assert tick(app) == ('The meeting notetaker check hit a problem: Budget review: The bot service key is not in the '
+                         'login Keychain (account hermes, service meeting-bot-api-token).')
+    assert meeting_bot.look(app) == '' and tick(app) == ''
+    assert app.store.bot(bot_id)['phase'] == 'in_call'
+    monkeypatch.setenv('MEETING_BOT_API_KEY', KEY)
+    service.bots[bot_id]['audio'] += b'p' * 500
+    assert tick(app) == ''
+    assert (app.store.root / 'audio' / bot_id / 'call.ogg').read_bytes() == b'o' * 9000 + b'p' * 500
+    end_call(app, service, clock, bot_id, spawned)
+    assert spawned == [bot_id]
+
+
 def test_a_service_error_while_polling_is_told_once(app, service, clock):
     bot_id = start_call(app, service, clock)
     real = app.service
@@ -875,6 +1013,58 @@ def test_a_service_error_while_polling_is_told_once(app, service, clock):
     assert tick(app) == ''
     app.service = real
     assert tick(app) == '' and app.store.bot(bot_id)['phase'] == 'in_call'
+
+
+class Down(Service):
+    """The bot service answering every request with 503."""
+
+    def _open(self, request, timeout):
+        raise ServiceError(503, 'the container is starting')
+
+
+class Stalled(Service):
+    """The bot service sending its headers and then nothing."""
+
+    def _open(self, request, timeout):
+        response = super()._open(request, timeout)
+        response.read = lambda *size: (_ for _ in ()).throw(TimeoutError('timed out'))
+        return response
+
+
+@pytest.mark.parametrize('broken', [lambda base: Service(base, lambda: 'changed'), lambda base: Down(base, lambda: KEY),
+                                    lambda base: Service('http://127.0.0.1:9', lambda: KEY), lambda base: Stalled(base, lambda: KEY)],
+                         ids=['401', '503', 'unreachable', 'stalled'])
+def test_a_call_whose_service_never_answers_again_ends_after_the_longest_a_bot_can_last(
+        app, service, clock, spawned, broken):
+    bot_id = start_call(app, service, clock)
+    began = dt(app.store.bot(bot_id)['created_at'])
+    app.service = broken(service.base)
+    clock.to(began + meeting_bot.ROOM_LIFETIME - timedelta(seconds=1))
+    assert 'The meeting notetaker check hit a problem: Budget review: ' in tick(app)
+    assert app.store.bot(bot_id)['phase'] == 'in_call' and active_bot_count(app.store.root) == 1
+    clock.to(began + meeting_bot.ROOM_LIFETIME)
+    assert tick(app) == ('The notetaker stopped early in Budget review: the bot stopped unexpectedly, so the last few '
+                         'seconds may be missing. Filing what it heard.')
+    assert spawned == [bot_id] and active_bot_count(app.store.root) == 0 and meeting_bot.watching(app) is None
+    assert (app.store.root / 'audio' / bot_id / 'call.ogg').read_bytes() == b'o' * 9000
+
+
+def test_the_audio_copied_here_is_filed_when_the_service_never_answers_again(app, service, clock, spawned):
+    fake_transcribe(app, [])
+    heard = keep_converted(app)
+    bot_id = start_call(app, service, clock)
+    app.service, app.sleep = Down(service.base, lambda: KEY), lambda seconds: None
+    clock.to(START + meeting_bot.ROOM_LIFETIME)
+    tick(app)
+    assert ok(app, 'file', bot_id)['filing'] == 'filed' and heard == [b'o' * 9000]
+
+
+def test_a_bot_still_joining_when_its_service_stops_answering_is_failed_in_the_end(app, service, clock):
+    ok(app, 'join', MEET)
+    app.service = Down(service.base, lambda: KEY)
+    clock.to(clock() + meeting_bot.ROOM_LIFETIME)
+    assert tick(app) == 'The notetaker could not record the call: the bot service lost it.'
+    assert active_bot_count(app.store.root) == 0
 
 
 # Calendar changes.
@@ -1151,7 +1341,7 @@ def test_a_finished_call_is_handed_to_a_filer_and_filed_with_its_calendar_key(ap
     assert spawned == [bot_id] and app.store.bot(bot_id)['phase'] == 'ended'
     assert meeting_bot.hermes_states()[KEYED]['state'] == 'done'
     assert ok(app, 'file', bot_id) == {'bot_id': bot_id, 'filing': 'filed'}
-    assert calls == [('call.wav', dt('2026-10-13T15:00:30Z'))]
+    assert calls == [('converted.wav', dt('2026-10-13T15:00:30Z'))]
     root = Path(tmp_path / 'live-meeting-test')
     meta = json.loads((root / 'sessions' / SID / 'meta.json').read_text())
     assert meta['cal_keys'] == [KEYED] and meta['title'] == 'Budget review' and meta['bot_id'] == bot_id
@@ -1168,6 +1358,17 @@ def test_a_finished_call_is_handed_to_a_filer_and_filed_with_its_calendar_key(ap
     assert meeting_bot.hermes_states()[KEYED]['state'] == 'done'
 
 
+@pytest.mark.parametrize('url, name', [(MEET, 'google_meet'), (ZOOM, 'us.zoom.xos')])
+def test_a_filed_call_names_the_app_it_was_on(app, service, clock, calendar, spawned, tmp_path, url, name):
+    fake_transcribe(app, [])
+    calendar.events = [event(url=url)]
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    ok(app, 'file', bot_id)
+    meta = read_json(tmp_path / 'live-meeting-test' / 'sessions' / SID / 'meta.json')
+    assert meta['apps'] == [name] and meta['meeting_url'] == url
+
+
 def test_the_audio_is_dated_from_when_the_notice_went_out_not_from_when_the_bot_got_in(app, service, clock, spawned):
     calls = []
     fake_transcribe(app, calls)
@@ -1176,7 +1377,7 @@ def test_the_audio_is_dated_from_when_the_notice_went_out_not_from_when_the_bot_
     tick(app)
     end_call(app, service, clock, bot_id, spawned)
     ok(app, 'file', bot_id)
-    assert calls == [('call.wav', dt('2026-10-13T15:00:43.250Z'))]
+    assert calls == [('converted.wav', dt('2026-10-13T15:00:43.250Z'))]
 
 
 # The audio is copied here as the call goes, so a bot lost in the middle still leaves the call's notes.
@@ -1236,6 +1437,40 @@ def test_a_bot_that_sends_only_its_whole_audio_is_still_filed_whole(app, service
     assert heard == [b'o' * 9000 + b'p' * 3000]
 
 
+@pytest.mark.parametrize('stopped_by', [Failure('ffmpeg could not convert the call audio'), KeyboardInterrupt()],
+                         ids=['failed', 'killed'])
+def test_a_conversion_that_was_stopped_is_made_again_from_the_whole_audio(app, service, clock, spawned, stopped_by):
+    fake_transcribe(app, [])
+    transcribed, transcribe = [], app.transcribe
+    app.transcribe = lambda audio, *rest: (transcribed.append(Path(audio).read_bytes()), transcribe(audio, *rest))[1]
+    whole = app.convert
+
+    def stops(source, destination):
+        Path(destination).write_bytes(Path(source).read_bytes()[:4000])
+        raise stopped_by
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    app.convert = stops
+    if isinstance(stopped_by, Failure):
+        assert run(app, 'file', bot_id)[0] == 2
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run(app, 'file', bot_id)
+    app.convert = whole
+    assert ok(app, 'file', bot_id)['filing'] == 'filed'
+    assert transcribed == [b'o' * 9000]
+
+
+def test_a_finished_conversion_is_not_made_twice(app, service, clock, spawned):
+    fake_transcribe(app, [], fail='hereby-import failed: speech assets not installed')
+    heard = keep_converted(app)
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    for _ in range(2):
+        assert run(app, 'file', bot_id)[0] == 2
+    assert heard == [b'o' * 9000]
+
+
 def test_the_owner_is_told_once_when_the_recording_stops_but_the_bot_stays(app, service, clock):
     bot_id = start_call(app, service, clock)
     service.bots[bot_id].update(recording='stopped', recording_error='the recorder exited (1)',
@@ -1268,9 +1503,18 @@ def test_the_done_signal_runs_the_recorders_done_command(app, service, clock, sp
     assert marker.read_text() == str(Path(tmp_path / 'live-meeting-test' / 'sessions' / SID))
 
 
-def mac_session(tmp_path, key=KEYED, **meta):
+def said(minute, ch='them'):
+    """One transcript line of a Mac session, five seconds long, this many minutes into the call."""
+    at = START + timedelta(minutes=minute)
+    return {'seq': 1, 'ch': ch, 'ts0': at.isoformat(), 'ts1': (at + timedelta(seconds=5)).isoformat(), 'text': 'Yes.'}
+
+
+def mac_session(tmp_path, key=KEYED, rows=(said(1), said(2, 'me')), **meta):
+    """A session of Hereby's Mac app, by default one that recorded the whole of start_call's and end_call's call."""
     folder = tmp_path / 'live-meeting-test' / 'sessions' / '20261013-095900-aaaa'
+    atomic_write(folder / 'transcript.jsonl', ''.join(json.dumps(row) + '\n' for row in rows))
     atomic_write(folder / 'meta.json', {'sid': folder.name, 'state': 'closed', 'started_at': START.isoformat(),
+                                        'ended_at': (START + timedelta(minutes=30)).isoformat(),
                                         'cal_keys': [key], 'source': 'listener', **meta})
     return folder
 
@@ -1300,6 +1544,113 @@ def test_sessions_that_do_not_count_as_hereby_having_recorded_it(app, service, c
     bot_id = start_call(app, service, clock)
     end_call(app, service, clock, bot_id, spawned)
     assert ok(app, 'file', bot_id)['filing'] == 'filed' and len(calls) == 1
+
+
+def minutes_in(minutes):
+    return (START + timedelta(minutes=minutes)).isoformat()
+
+
+# The notetaker's recording runs from half a minute into the call to 30 minutes into it.
+@pytest.mark.parametrize('session', [
+    # Two calendar meetings at once: the owner was in the other one.
+    {'cal_keys': ['another-event', KEYED]},
+    # Another call, on no calendar, that began before this one and outlasted it.
+    {'started_at': minutes_in(-60), 'ended_at': minutes_in(90)},
+    # The Mac recorded a room, not the call.
+    {'kind': 'in_person'},
+    {'state': 'crashed', 'ended_at': minutes_in(3)},
+    {'state': 'failed'},
+    # A stub, and a call the owner left early or joined late.
+    {'started_at': minutes_in(1), 'ended_at': minutes_in(1.3)},
+    {'ended_at': minutes_in(20)},
+    {'started_at': minutes_in(10)},
+    # The owner left and came back within the 7 minutes the Mac still continues a session.
+    {'rows': [said(1), said(12), said(18), said(29)]},
+    # The Mac heard only the owner, or nothing.
+    {'rows': [said(1, 'me')]},
+    {'rows': [said(1, 'me'), {**said(1), 'text': ' '}]},
+    {'rows': []},
+    {'ended_at': None},
+    {'started_at': 'soon'},
+], ids=['two-events', 'longer-call', 'in-person', 'crashed', 'failed', 'stub', 'left-early', 'joined-late', 'came-back',
+        'one-side', 'blank-words', 'no-words', 'no-end', 'unreadable-start'])
+def test_the_notetakers_recording_is_filed_when_the_mac_may_not_have_heard_the_whole_call(
+        app, service, clock, spawned, tmp_path, monkeypatch, session):
+    monkeypatch.setenv('LML_DONE_CMD', 'true')
+    calls = []
+    fake_transcribe(app, calls)
+    session = {'rows': [said(minute) for minute in range(1, 30)], **session}
+    folder = mac_session(tmp_path, **session)
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    assert ok(app, 'file', bot_id)['filing'] == 'filed' and len(calls) == 1
+    assert (tmp_path / 'live-meeting-test' / 'sessions' / SID / 'done.json').exists()
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == before, "the Mac's own session is left alone"
+    assert tick(app) == 'Notes for Budget review are being filed.'
+
+
+@pytest.mark.parametrize('late, early, filing', [(120, 180, 'mac'), (121, 0, 'filed'), (0, 181, 'filed')])
+def test_a_mac_session_may_start_two_minutes_late_and_end_three_early(app, service, clock, spawned, tmp_path, late, early, filing):
+    fake_transcribe(app, [])
+    mac_session(tmp_path, rows=[said(minute) for minute in range(3, 28)],
+                started_at=(START + timedelta(seconds=30 + late)).isoformat(),
+                ended_at=(START + timedelta(minutes=30) - timedelta(seconds=early)).isoformat())
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    assert ok(app, 'file', bot_id)['filing'] == filing
+
+
+def test_a_mac_stub_in_the_middle_of_a_short_call_is_not_the_call(app, service, clock, spawned, tmp_path):
+    fake_transcribe(app, [])
+    mac_session(tmp_path, rows=[said(2.4)], started_at=minutes_in(2.35), ended_at=minutes_in(2.65))
+    bot_id = start_call(app, service, clock)
+    service.move(bot_id, 'ended', at='2026-10-13T15:04:30.000Z')
+    clock.to(START + timedelta(minutes=5))
+    tick(app)
+    assert ok(app, 'file', bot_id)['filing'] == 'filed'
+
+
+@pytest.mark.parametrize('until, filing', [(39, 'mac'), (30, 'filed')])
+def test_a_lost_bots_recording_counts_as_ending_when_it_was_found_lost(app, service, clock, spawned, tmp_path, until, filing):
+    fake_transcribe(app, [])
+    mac_session(tmp_path, rows=[said(minute) for minute in range(1, until)], ended_at=minutes_in(until))
+    bot_id = start_call(app, service, clock)
+    del service.bots[bot_id]
+    clock.to(START + timedelta(minutes=40))
+    tick(app)
+    assert ok(app, 'file', bot_id)['filing'] == filing
+
+
+@pytest.mark.parametrize('closes, filing', [(True, 'mac'), (False, 'filed')])
+def test_a_mac_session_still_open_after_the_call_is_waited_for(app, service, clock, spawned, tmp_path, closes, filing):
+    calls = []
+    fake_transcribe(app, calls)
+    mac_session(tmp_path, state='active', ended_at=None)
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    ended = START + timedelta(minutes=30)
+    clock.to(ended + timedelta(seconds=5))
+
+    def sleep(seconds):
+        assert bot_id in service.bots and calls == [], 'nothing is deleted or filed while it waits'
+        clock.to(clock() + timedelta(seconds=seconds))
+        if closes and clock() >= ended + timedelta(minutes=5, seconds=30):
+            mac_session(tmp_path)
+    app.sleep = sleep
+    assert ok(app, 'file', bot_id)['filing'] == filing
+    waited = clock() - ended
+    assert waited < timedelta(minutes=6) if closes else timedelta(minutes=8) <= waited < timedelta(minutes=9)
+
+
+def test_a_mac_session_open_since_before_the_call_is_not_waited_for(app, service, clock, spawned, tmp_path):
+    fake_transcribe(app, [])
+    mac_session(tmp_path, state='active', started_at=minutes_in(-60), ended_at=None)
+    bot_id = start_call(app, service, clock)
+    end_call(app, service, clock, bot_id, spawned)
+    app.sleep = lambda seconds: pytest.fail('waited for another call')
+    clock.to(START + timedelta(minutes=30, seconds=5))
+    assert ok(app, 'file', bot_id)['filing'] == 'filed'
 
 
 def test_a_forgotten_hereby_session_does_not_count(app, service, clock, spawned, tmp_path):
@@ -1637,9 +1988,9 @@ def test_the_command_is_executable_and_install_links_it_and_schedules_the_tick()
     assert command.stat().st_mode & stat.S_IXUSR
     install = (MINI / 'install.sh').read_text()
     assert re.search(r'for command in [^;]*\bmeeting-bot\b', install)
-    assert "install_cron meeting-bot-tick meeting-bot-tick.sh hermes-meeting-bot-tick.sh '* * * * *'" in install
-    wrapper = MINI / 'hermes-meeting-bot-tick.sh'
-    assert wrapper.stat().st_mode & stat.S_IXUSR and 'meeting-bot" tick' in wrapper.read_text()
+    import hereby_jobs
+    tick = hereby_jobs.JOBS['meeting-bot-tick']
+    assert (tick.every, tick.cron, tick.speaks) == (60, '* * * * *', True)
 
 
 def test_the_filer_is_started_detached_through_the_command(app, monkeypatch):

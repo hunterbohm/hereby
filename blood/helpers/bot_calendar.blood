@@ -1,0 +1,19 @@
+/// The calendar, read again for the calls the user picked, through the user's own collector.
+namespace helpers.bot_calendar
+
+/// The calendar's events up to so many minutes from now.
+pub fn upcoming(minutes: i64) -> Vec<std.json.Value> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let settings = helpers.bot_store.settings()?
+    let .Some(collector) = settings.calendar_collector else {
+        fail helpers.bot_store.other("SettingsError: ${helpers.settings.file()}: calendar_collector must be set to read the calendar")
+    }
+    let read = try helpers.calendar.read(collector, settings.calendars, minutes)
+    let calendar = match move read { .Ok(c) => move c, .Err(e) => fail helpers.bot_store.failure(e.why) }
+    let whole = calendar.whole
+    let status = calendar.status.clone()
+    let events = try helpers.brief.events_of(calendar.entries, settings.emails)
+    calendar.close()
+    // A read that missed a calendar would show moves that did not happen; refuse it and let the tick try again.
+    if !whole { fail helpers.bot_store.failure(helpers.calendar.unread(status).why) }
+    match events { .Ok(found) => [e.value.clone() for e in found], .Err(e) => fail helpers.bot_store.other("${e.kind}: the calendar has an event that could not be read") }
+}

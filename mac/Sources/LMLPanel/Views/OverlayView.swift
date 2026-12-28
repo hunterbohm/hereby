@@ -343,7 +343,7 @@ private struct NudgeBanner: View {
         if let warning = content.latestWarning {
             VStack(alignment: .leading, spacing: 3) {
                 Text(warning.text).font(.system(size: 13, weight: .medium)).fixedSize(horizontal: false, vertical: true)
-                Text("Nudge \(warning.n) of 3 · also texted to your phone").font(Fonts.tag).foregroundStyle(Palette.warn.opacity(0.9))
+                Text("Nudge \(warning.n) of 3").font(Fonts.tag).foregroundStyle(Palette.warn.opacity(0.9))
             }
             .lineSpacing(1)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -3,7 +3,9 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+from pathlib import Path
 
 from lml_common import atomic_write, file_size, forgotten, locked, nonnegative_int, private_dir, root_path, safe_key
 from lml_hermes import meeting_lock
@@ -40,6 +42,17 @@ def session_file(name):
     raise argparse.ArgumentTypeError(f'not a session file: {name}')
 
 
+def check_nudges():
+    """New transcript lines are what a nudge is decided on, so their arrival starts the check. It runs on its own, with
+    none of this command's output, so the Mac's ssh call never waits for it; a check still running skips this one."""
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / 'hereby-job'), 'run', 'nudge'],
+                         start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('sid', type=safe_key)
@@ -58,6 +71,9 @@ def main():
         private_dir(root / 'sessions')
         with locked(root / 'locks' / f'{args.sid}.{args.file}.lock'):
             code, size = write(root / 'sessions' / args.sid / args.file, args.offset, data)
+    # A nudge needs the call's calendar brief, so a machine that keeps no schedule has nothing to check.
+    if args.file == 'transcript.jsonl' and code == 0 and data and (root / 'schedule.json').is_file():
+        check_nudges()
     print(json.dumps({'size': size}))
     return code
 

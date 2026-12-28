@@ -1,0 +1,113 @@
+/// Runs one chat with a time limit in a process of its own: `supervise SECONDS -- COMMAND...`. When whoever asked is killed,
+/// this one still holds the meeting's lock until the chat has ended, and still ends it in time, with all it started.
+namespace helpers.supervise
+
+const OUT_OF_TIME: u8 = 124
+const FAILED: u8 = 127
+/// How long a signal or the end of a chat that left something running may go unseen.
+const LOOK_NS: u64 = 20_000_000
+/// How long the last of what the chat said may take to arrive once it has ended.
+const LAST_WORDS_NS: u64 = 2_000_000_000
+
+/// Passes the chat's stderr on a line at a time. Its session id is noted the moment it is printed: whoever asked may be
+/// killed before reading it, and `forget` can only delete a chat it can name.
+struct Relay { map: str, id: helpers.pattern.Pattern, line: std.bytes.Bytes, after_cr: bool }
+
+fn Relay.end_line(mut r: Relay, end: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let text = std.text.from_utf8_lossy(r.line.view_of())
+    r.line = std.bytes.Bytes.new()
+    if r.map != "" && r.id.starts(text) is .Some(f) {
+        let o = helpers.json.Obj.new()
+        o.text("id", f.get(text, 1) ?? "")
+        o.text("at", helpers.moment.now().iso())
+        let _ = try helpers.files.append_line(r.map, o.done())
+    }
+    let _ = try std.sys.Stdio.write_err_bytes("$text$end")
+}
+
+fn Relay.take(mut r: Relay, bytes: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for c in bytes {
+        if c == 10u8 && r.after_cr { r.after_cr = false; continue }
+        r.after_cr = c == 13u8
+        if c == 10u8 || c == 13u8 { r.end_line("\n") } else { r.line.push_byte(c) }
+    }
+}
+
+fn left(until: u64) -> u64 needs { std.sys.Clock } { let now = std.sys.Clock.now(); if until > now { until - now } else { 0 } }
+
+/// Whether a signal to stop came, or the time is up.
+fn is_over(w: std.sys.SignalWatcher, until: u64) -> bool needs { std.sys.Clock, std.sys.Signals } {
+    left(until) == 0 || (std.sys.Signals.try_recv(w) ?? .None).is_some()
+}
+
+fn kill_group(pid: u32) needs { std.sys.ProcSys } { if pid > 0 { let _ = try std.sys.ProcSys.send_signal(-pid.to_i32(), 9) } }
+
+fn watch(w: std.sys.SignalWatcher, until: u64, command: Vec<str>, map: str) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let cmd = std.sys.Command { program: command[0].clone(), args: command.slice(1, command.len()), cwd: "", env: .None, stdout: .Inherit, stderr: .Capture, timeout_ns: 0 }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true })?
+    let pid = std.sys.IoChild.pid(child)
+    // Whoever asked is gone already: nobody wants the answer, and nobody else would end the chat.
+    let told = try std.sys.Stdio.write_err_bytes("lml_child_pid: $pid\n")
+    if told is .Err(e) { std.sys.IoChild.abort(move child); fail e }
+    let relay = Relay { map: map.clone(), id: helpers.pattern.of("Session:\\s*([\\w-]+)\\s*$", ""), line: std.bytes.Bytes.new(), after_cr: false }
+    let expired = false
+    let open = true
+    let ended: Option<std.sys.Exit> = .None
+    while ended.is_none() {
+        if !expired && is_over(w, until) { expired = true; kill_group(pid) }
+        let wait = std.num.min(LOOK_NS, if expired { LOOK_NS } else { left(until) })
+        if open {
+            let part = std.bytes.Bytes.new()
+            let n: Option<u64> = try { .Some(std.sys.IoChild.read_stderr_within(mut child, mut part, wait)?) } catch { _ => .None }
+            relay.take(part.view_of())
+            if n == .Some(0) { open = false }
+            ended = std.sys.IoChild.try_wait(mut child) ?? .None
+        } else { ended = helpers.child.ended(mut child, wait) ?? .None }
+    }
+    let last = std.sys.Clock.now() + LAST_WORDS_NS
+    while open && left(last) > 0 {
+        let part = std.bytes.Bytes.new()
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut part, left(last)) ?? 0
+        relay.take(part.view_of())
+        if n == 0 { open = false }
+    }
+    if relay.line.len() > 0 { relay.end_line("") }
+    // Whatever the chat left running goes with it.
+    std.sys.IoChild.abort(move child)
+    let code = if ended is .Some(e) { helpers.hermes.status_of(e) } else { 1 }
+    if expired { OUT_OF_TIME } else if code >= 0 { code.to_u8() } else { (128 - code).to_u8() }
+}
+
+fn supervise(w: std.sys.SignalWatcher, seconds: f64, command: Vec<str>) -> u8
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno }
+{
+    let until = std.sys.Clock.now() + helpers.chat.nanos(seconds)
+    let lock = std.num.parse_i64(std.sys.Env.var("LML_LOCK_FD").unwrap_or(""))?
+    // The chat goes on holding the lock, also when this is killed.
+    let _ = std.os.Libc.fcntl(lock.to_i32(), std.os.F_SETFD, 0)?
+    let pause = std.num.parse_f64(std.sys.Env.var("LML_SUPERVISE_PAUSE_SECONDS").unwrap_or("0"))?
+    if std.sys.Env.var("LML_SUPERVISE_READY_FILE") is .Some(ready) && ready != "" { std.sys.write_text(ready, "${std.sys.Process.pid()}")? }
+    let from = std.num.min(until, std.sys.Clock.now() + helpers.chat.nanos(pause))
+    while left(from) > 0 { if std.sys.Signals.wait(w, .Some(left(from)))?.is_some() { return OUT_OF_TIME } }
+    if is_over(w, until) { return OUT_OF_TIME }
+    watch(w, until, command, std.sys.Env.var("LML_HERMES_MAP").unwrap_or(""))?
+}
+
+pub fn run(args: Vec<str>) -> u8
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+{
+    let me = helpers.args.Command { name: "lml_supervise.py", words: ["deadline_s", "..."], flags: [], about: "\nRuns a command with a time limit while it holds a meeting's lock.\n" }
+    if args.len() == 0 { return me.refuse("the following arguments are required: deadline_s") }
+    let seconds = std.num.parse_f64(args[0]) ?? return me.refuse("argument deadline_s: invalid float value: '${args[0]}'")
+    let command = args.slice(if args.len() > 1 && args[1] == "--" { 2 } else { 1 }, args.len())
+    if !(seconds > 0.0) || command.len() == 0 { return me.refuse("A positive deadline and a command are required") }
+    let failed = "Meeting supervisor failed."
+    // Writing to a caller that was killed must not end this one ahead of the chat.
+    std.sys.Process.ignore_sigpipe()
+    let watcher = std.sys.Signals.open([std.sys.Signal.Term]) ?? { std.sys.Stdio.eprintln(failed); return FAILED }
+    let code = try { supervise(watcher, seconds, command)? } catch { _ => { std.sys.Stdio.eprintln(failed); FAILED } }
+    let _ = try std.sys.Signals.close(move watcher)
+    code
+}

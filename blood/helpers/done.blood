@@ -1,0 +1,98 @@
+/// Hands an ended meeting to the command that files it: `live-meeting-done SID TRANSCRIPT_BYTES`.
+namespace helpers.done
+
+/// A command that ends inside this time has its exit status judged. A longer one, which files the meeting itself, runs
+/// on by itself so that it does not hold the Mac's ssh call open.
+const GRACE_NS: u64 = 1_000_000_000
+
+const FAILED: u8 = 1
+/// Exit statuses the Mac acts on.
+const NOT_YET: u8 = 3
+const FORGOTTEN: u8 = 4
+
+fn say(line: str, code: u8) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line); code }
+
+/// The command's words, with the session's folder in place of `{session}`.
+fn command(session: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.settings.Wrong } {
+    let set = std.sys.Env.var("LML_DONE_CMD").unwrap_or("")
+    let line = if set != "" { Option.Some(set) } else { helpers.settings.load()?.done_command.clone() }
+    let .Some(text) = line else { return .Some([helpers.root.checkout("handoff/hereby-handoff.sh"), session.clone()]) }
+    let words = helpers.words.split(text) ?? return .None
+    if words.len() == 0 { return .None }
+    .Some([std.text.replace(w, "{session}", session) for w in words])
+}
+
+/// Starts the command and gives the status it ended with, or 0 when it is still running after the grace.
+fn start(words: Vec<str>, log: str) -> i32 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o600)?
+    }
+    let to: std.sys.Stream = .File { path: log.clone(), append: true }
+    let cmd = std.sys.Command { program: words[0].clone(), args: words.slice(1, words.len()), cwd: "", env: .None, stdout: to.clone(), stderr: to.clone(), timeout_ns: 0 }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: to.clone(), stderr: to.clone(), own_group: true, reset_sigpipe: true, detached: true })?
+    let ended = helpers.child.ended(mut child, GRACE_NS) ?? .None
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: kept, .. }) => std.sys.IoChild.abort(move kept),
+    }
+    match ended { .None => 0, .Some(e) => helpers.hermes.status_of(e) }
+}
+
+fn file(root: str, sid: str, size: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, helpers.settings.Wrong }
+{
+    let session = "$root/sessions/$sid"
+    let held = helpers.root.share(root, sid)?
+    defer std.sys.Fs.close_quiet(move held)
+    let mine = helpers.files.lock("$root/locks/$sid.done.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move mine)
+    if helpers.root.is_forgotten(root, sid) { return FORGOTTEN }
+    let meta = helpers.json.read("$session/meta.json")
+    let state = helpers.json.str_at(meta, "state") ?? ""
+    if state != "closed" && state != "failed" && state != "crashed" { return say("Session is missing or has not ended.", NOT_YET) }
+    let has = helpers.files.size("$session/transcript.jsonl")?
+    if has != size { return say("Transcript is $has bytes, expected $size.", NOT_YET) }
+    let done = "$session/done.json"
+    // A call that comes back after it was filed is filed again when it ends, even if nothing more was said.
+    let resumed = helpers.json.at(meta, "resumed").as_u64() ?? 0
+    let filed = helpers.json.read(done)
+    if helpers.json.at(filed, "transcript_bytes").as_u64() == .Some(size) && (helpers.json.at(filed, "resumed").as_u64() ?? 0) == resumed { return 0 }
+    let words = command(session)?
+    // Here before the command starts: one that files only calls with a done.json finds this one at its first look. It
+    // names no size until the command is under way, so a done signal cut off in between starts the command again.
+    let at = helpers.moment.now().iso()
+    let record = helpers.json.Obj.new()
+    record.text("at", at)
+    if resumed > 0 { record.put("resumed", std.json.Value.from_u64(resumed)) }
+    helpers.files.replace(done, helpers.json.encode(record.done()).view_of())?
+    let ended: Option<i32> = .None
+    if words is .Some(w) {
+        let ran = try start(w, "$session/handoff.log")
+        if ran is .Ok(code) { ended = .Some(code) }
+    }
+    let .Some(code) = ended else { helpers.files.remove(done)?; return say("Could not start meeting processing.", FAILED) }
+    if code != 0 { helpers.files.remove(done)?; return say("Meeting processing exited with status $code.", FAILED) }
+    let whole = helpers.json.Obj.new()
+    whole.text("at", at)
+    if resumed > 0 { whole.put("resumed", std.json.Value.from_u64(resumed)) }
+    whole.put("transcript_bytes", std.json.Value.from_u64(size))
+    helpers.files.replace(done, helpers.json.encode(whole.done()).view_of())?
+    0
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let me = helpers.args.Command {
+        name: "live-meeting-done", words: ["sid", "transcript_bytes"], flags: [],
+        about: "\npositional arguments:\n  sid\n  transcript_bytes\n\noptions:\n  -h, --help        show this help message and exit\n",
+    }
+    let asked = match me.read(args, |at, word| {
+        if at == 0 { if helpers.root.is_safe_key(word) { .None } else { .Some("invalid safe_key value: '$word'") } }
+        else if helpers.args.count(word).is_some() { .None } else { .Some("invalid nonnegative_int value: '$word'") }
+    }) { .Ok(a) => a, .Err(code) => return code }
+    try { file(helpers.root.path()?, asked.words[0], helpers.args.count(asked.words[1]) ?? 0)? } catch {
+        std.sys.IoError { kind, path } => say("live-meeting-done: $path: ${std.sys.IoKind.message(kind)}", FAILED),
+        helpers.settings.Wrong { message } => say(message, FAILED),
+    }
+}

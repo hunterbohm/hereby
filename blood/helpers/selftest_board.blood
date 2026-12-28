@@ -1,0 +1,142 @@
+/// `selftest` for the rows of bench/boards.py: what mini/meeting_board.py makes of a line, a board or a model's reply.
+namespace helpers.selftest
+
+fn wants(i: Option<helpers.board.Intent>) -> std.json.Value {
+    let .Some(i) = i else { return .Null }
+    helpers.json.list([helpers.json.text(i.kind), if i.number is .Some(n) { helpers.json.number(n) } else { .Null }])
+}
+
+fn heard(s: str) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("spoken", helpers.board.spoken(s))
+    o.text("bare", helpers.board.bare(s))
+    o.put("question", helpers.json.maybe(helpers.board.question(s)))
+    o.put("frustrated", helpers.json.flag(helpers.board.frustrated(s)))
+    o.put("visual", helpers.json.flag(helpers.board.visual_ask(s)))
+    o.put("correction", helpers.json.flag(helpers.board.correction(s)))
+    let intents: Vec<std.json.Value> = []
+    for up in [false, true] { for views in [true, false] { intents.push(wants(helpers.board.wanted(s, up, views))) } }
+    o.put("intents", helpers.json.list(intents))
+    o.text("subject", helpers.board.subject(s))
+    let made: Vec<std.json.Value> = []
+    for up in [false, true] { made.push(if helpers.board.template(s, up) is .Some(t) { helpers.json.list([t.board.clone(), helpers.json.flag(t.more)]) } else { .Null }) }
+    o.put("templates", helpers.json.list(made))
+    o.put("rebuild", helpers.json.flag(helpers.board.is_rebuild(s)))
+    o.put("chatter", helpers.json.flag(helpers.board.chatter(s)))
+    o.done()
+}
+
+fn numbers(list: Vec<i64>) -> std.json.Value { helpers.json.list([helpers.json.number(n) for n in list]) }
+
+fn moved(m: Option<helpers.board.Move>) -> std.json.Value {
+    let .Some(m) = m else { return .Null }
+    let o = helpers.json.Obj.new()
+    match m {
+        .Show { n, detail } => { o.put("show", helpers.json.number(n)); o.text("detail", detail) },
+        .Split { a, b, n, detail } => { o.put("split", numbers([a, b])); o.put("n", helpers.json.number(n)); o.text("detail", detail) },
+        .All { n, detail } => { o.put("all", helpers.json.flag(true)); o.put("n", helpers.json.number(n)); o.text("detail", detail) },
+        .Rename { n, title, detail } => { o.put("rename", helpers.json.number(n)); o.text("title", title); o.text("detail", detail) },
+        .No { why } => o.text("error", why),
+    }
+    o.done()
+}
+
+fn screens(given: Vec<std.json.Value>) -> std.json.Value {
+    let text = given[0].as_str() ?? ""
+    let row = helpers.json.Obj.new()
+    row.put("boards", given[1].clone())
+    row.put("recent", given[3].clone())
+    let current = given[2].as_i64() ?? 0
+    let last = given[4].as_i64() ?? 0
+    row.put("current", helpers.json.number(current))
+    row.put("last", helpers.json.number(last))
+    let view = helpers.json.Obj.new()
+    let mode = given[5].as_str() ?? ""
+    view.text("mode", mode)
+    if mode == "split" { view.put("boards", numbers([current, last])) }
+    row.put("view", view.done())
+    let state = row.done()
+    let boards = helpers.dict.items_at(state, "boards")
+    let recent = helpers.board.numbers(state, "recent")
+    let o = helpers.json.Obj.new()
+    o.put("move", moved(helpers.board.navigate(text, boards, current, recent)))
+    let shown = if current != 0 { current } else { last }
+    if shown > 0 {
+        let t = helpers.board.board_to_change(text, state, last)
+        o.put("target", helpers.json.list([helpers.json.number(t.n), helpers.json.flag(t.show), if t.at == "" { .Null } else { helpers.json.text(t.at) }]))
+    } else { o.put("target", .Null) }
+    o.put("spare", if helpers.board.spare_board(boards, current, text, "Hiring") is .Some(n) { helpers.json.number(n) } else { .Null })
+    o.put("names", helpers.json.texts([helpers.board.board_name(b) for b in boards]))
+    o.done()
+}
+
+fn did(d: std.json.Value) -> helpers.board.Done {
+    helpers.board.Done { what: helpers.dict.words_at(d, "what"), added: helpers.dict.words_at(d, "added"), block: helpers.dict.words_at(d, "block"), joined: helpers.json.is_on(d, "joined") }
+}
+
+fn edit(e: helpers.board.Edit) -> std.json.Value { helpers.json.list([helpers.json.text(e.name), e.given.clone()]) }
+fn stopped(why: str) -> std.json.Value { let o = helpers.json.Obj.new(); o.text("stopped", why); o.done() }
+
+/// A streamed reply given in pieces: a byte is a character of Latin-1.
+fn reply(pieces: Vec<std.json.Value>) -> std.json.Value {
+    let heard = helpers.board.Events.new()
+    let made = helpers.board.Reply.new()
+    let edits: Vec<std.json.Value> = []
+    let texts: Vec<std.json.Value> = []
+    let kept = 0i64
+    let over = false
+    for piece in pieces {
+        let raw = std.bytes.Bytes.new()
+        for c in std.text.chars(piece.as_str() ?? "") { raw.push_byte(c.to_u8()) }
+        for h in heard.hear(raw.view_of()) {
+            let .Event { of } = h else { kept = kept + 1; continue }
+            if over { continue }
+            try { if made.hear(of)? is .Some(e) { edits.push(edit(e)) } } catch { helpers.board.Stopped { why } => { edits.push(stopped(why)); over = true } }
+            if helpers.dict.words_at(helpers.json.at(of, "delta"), "type") == "text_delta" || over {
+                try { texts.push(helpers.json.text(helpers.board.text_delta(of)?)) } catch { helpers.board.Stopped { why } => texts.push(stopped(why)) }
+            }
+        }
+    }
+    let o = helpers.json.Obj.new()
+    o.put("edits", helpers.json.list(edits))
+    o.put("text", helpers.json.list(texts))
+    o.put("kept", helpers.json.number(kept))
+    o.done()
+}
+
+fn svg(s: str) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.put("start", helpers.json.maybe(helpers.board.svg_start(s)))
+    o.put("of", helpers.json.maybe(helpers.board.svg_of(s)))
+    o.put("draws", helpers.json.flag(helpers.board.draws_something(s)))
+    o.text("id", helpers.board.ident(s))
+    o.text("words", helpers.board.short(s, 40))
+    o.done()
+}
+
+fn word(all: Vec<std.json.Value>, i: u64) -> str { if i < all.len() { helpers.dict.words(all[i]) } else { "" } }
+/// The day a row was made for, which comes last in it.
+fn today(all: Vec<std.json.Value>) -> helpers.moment.Moment { helpers.moment.parse(word(all, all.len() - 1)) ?? helpers.moment.Moment { us: 0, offset: 0 } }
+
+fn of_board(kind: str, given: std.json.Value) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    if given is .List { items } { for i in 0..items.len() { all.push(items.get(i).clone()) } }
+    match kind {
+        "heard" => heard(given.as_str() ?? ""),
+        "screens" => screens(all),
+        "corners" => helpers.board.corners(all[0], word(all, 1)),
+        "sentence" => {
+            let of = helpers.json.Obj.new()
+            of.put("done", all[0].clone())
+            helpers.json.text(helpers.board.sentence([did(d) for d in helpers.dict.items_at(of.done(), "done")], all[1].as_str(), all[2].as_u64() ?? 0))
+        },
+        "text" => helpers.board.board_text(given),
+        "request" => helpers.board.request(all[0], word(all, 1), word(all, 2), today(all)),
+        "prompt" => helpers.json.text(helpers.board.fallback_prompt(all[0], word(all, 1), today(all))),
+        "draw" => helpers.board.sketch_request(word(all, 0), word(all, 1), word(all, 2), word(all, 3), word(all, 4)),
+        "reply" => reply(all),
+        "svg" => svg(given.as_str() ?? ""),
+        "fallback" => helpers.json.list([edit(e) for e in helpers.board.fallback_edits(given.as_str() ?? "")]),
+        _ => .Null,
+    }
+}

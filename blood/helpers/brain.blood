@@ -1,0 +1,294 @@
+/// Hermes's side of a call's live whiteboard, as mini/board_brain.py has it. One process per call, started by the tick when
+/// the bot gets into the call, keeps a stream open to the call's board room and takes each board command the moment the room
+/// has it. For each it asks the model for small edits, streamed (brain_model.blood), and sends every edit to the room as soon
+/// as the model has finished it (brain_change.blood), so the board on the call's screen grows a block or an item at a time.
+/// The slow work after a command runs beside the next one (brain_jobs.blood).
+namespace helpers.brain
+
+pub struct Unkept { pub why: str }
+
+/// What the whiteboard needs of the meeting bot. `meeting-bot` provides it for the call it is about.
+pub service Call {
+    /// Exports board `n` and keeps its picture and file. `why` is `describe(exc)`.
+    fn keep(n: i64) fails { Unkept }
+    /// Says a line in the meeting chat, only with chat replies on. True when it was said.
+    fn say(text: str) -> bool
+    /// Asks through Hermes's own chat (`ask_once`, 60 seconds), for a mini without board-model.json. An `Other` failure.
+    fn ask(text: str) -> str fails { Trouble }
+}
+
+/// A command the room kept from before this process started is still carried out if it is this recent.
+const STALE_S: f64 = 90.0
+/// Board commands one call may make, so a runaway chat or a stuck speaker cannot run up the model.
+const MAX_COMMANDS: i64 = 60
+const GOT_IT_CHARS: u64 = 200
+/// The meeting chat line with the board link, said once per call and only with chat replies on.
+const LINK_LINE: str = "Open the whiteboard to follow along or change it: "
+
+/// The call's record; null when there is none.
+fn record(root: str, bot_id: str) -> std.json.Value needs { std.sys.Fs } {
+    if !helpers.root.is_safe_key(bot_id) { return .Null }
+    let found = helpers.json.read("$root/bots/$bot_id.json")
+    if found.is_object() && found.len() > 0 { found } else { .Null }
+}
+
+/// Changes the call's record while holding the bot's lock. `become` says whether there is anything to write.
+fn update(root: str, bot_id: str, become: |mut std.json.Value| -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = helpers.files.lock("$root/lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move held)
+    let now = record(root, bot_id)
+    if now.is_null() || !become(mut now) { return }
+    helpers.files.replace("$root/bots/$bot_id.json", helpers.json.encode(now).view_of())?
+}
+
+/// Records in the call's bot record that its room has been written up to `seq` (`room_written`, which only goes up), after a
+/// board command from the call or from the owner's texts: the call's whiteboard process reads it to know its next command's
+/// boards are out of date.
+pub fn note_room_written(root: str, bot_id: str, seq: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    update(root, bot_id, |mut r| { helpers.dict.set_number(mut r, "room_written", std.num.max(helpers.dict.int_at(r, "room_written"), seq)); true })?
+}
+
+/// An undo put boards back: a board it took away is no longer kept in the call's record. Gives those to keep again.
+pub fn after_undo(root: str, bot_id: str, changed: std.json.Value, count: i64) -> Vec<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    update(root, bot_id, |mut r| {
+        let boards = helpers.dict.items_at(r, "boards")
+        let left = [b.clone() for b in boards if helpers.dict.int_at(b, "n") <= count]
+        if left.len() == boards.len() { return false }
+        helpers.dict.set(mut r, "board", if left.len() > 0 { helpers.json.at(left[left.len() - 1], "n") } else { .Null })
+        helpers.dict.set(mut r, "boards", helpers.json.list(left))
+        true
+    })?
+    let list = helpers.json.Obj.new()
+    list.put("n", changed.clone())
+    helpers.board.numbers(list.done(), "n").filter { n => n >= 1 && n <= count }
+}
+
+/// Board n's picture and file, kept for the notes, one at a time per call. A failure goes in the call's record as
+/// `board_failed`.
+pub fn keep_board(root: str, bot_id: str, n: i64) needs { Call, std.sys.Fs } fails { std.sys.IoError } {
+    let mine = helpers.files.lock("$root/locks/export-$bot_id.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let kept = try Call.keep(n)
+    if kept is .Err(e) { update(root, bot_id, |mut r| { helpers.dict.set_text(mut r, "board_failed", "the board picture was not kept (${e.why})."); true })? }
+}
+
+/// The board link in the meeting chat, once per call, when chat replies are on.
+pub fn post_link(root: str, bot_id: str, mut room: Room) needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let now = record(root, bot_id)
+    let url = helpers.dict.words_at(now, "board_url")
+    if url == "" || helpers.json.is_on(now, "board_link_posted") || !Call.say("$LINK_LINE$url") { return }
+    update(root, bot_id, |mut r| { helpers.dict.set_flag(mut r, "board_link_posted", true); true })?
+    // The link is the room's to know now, so the shared screen shows it too, as a short link and a QR code.
+    let _ = try room.send([std.json.Value.parse(r#"{"t": "link"}"#) ?? .Null])
+}
+
+/// One call's board, driven by its room's events. `root` is the meeting bot's folder, `words` those of `Jobs`. `changed` has
+/// the words of each recent command that changed a board, by its id: a phrase the bot took as carrying one on ("due Friday",
+/// `continues`) goes with that command.
+pub struct Brain { priv root: str, priv bot_id: str, priv room: Room, priv model: Model, priv words: Vec<str>, priv changed: std.json.Value, priv last: Option<Last> }
+
+pub fn Brain.new(root: str, bot_id: str, move room: Room, move model: Model, words: Vec<str>) -> Brain {
+    Brain { root: root.clone(), bot_id: bot_id.clone(), room, model, words: words.clone(), changed: helpers.json.empty(), last: .None }
+}
+
+fn Brain.record(b: Brain) -> std.json.Value needs { std.sys.Fs } { helpers.brain.record(b.root, b.bot_id) }
+
+/// Sets one member of the call's record.
+fn Brain.set(b: Brain, key: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    update(b.root, b.bot_id, |mut r| { helpers.dict.set(mut r, key, value.clone()); true })?
+}
+
+fn Brain.is_live(b: Brain) -> bool needs { std.sys.Fs } {
+    let now = b.record()
+    helpers.dict.words_at(now, "phase") == "in_call" && !helpers.json.is_on(now, "cancel") && helpers.json.is_on(now, "board_token")
+}
+
+/// Waits before opening the room's stream again after it drops, in seconds.
+fn wait_s(failures: u64) -> i64 { match failures { 0 => 1, 1 => 2, 2 => 5, 3 => 10, _ => 20 } }
+
+/// Follows the room until the call is over, and says so: "call over". What is still under way then is dropped. Boards still
+/// waiting to be kept are left to the filer, which keeps what the bot drew of them as it left.
+pub fn Brain.run(mut b: Brain) -> str
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let jobs = Jobs.new(b.words)
+    let failures = 0u64
+    let over = false
+    while !over && b.is_live() {
+        let line = b.room.sibling()
+        // A room that cannot be reached, and a record that cannot be written, are both tried again after a while.
+        let _ = try line.follow(helpers.dict.int_at(b.record(), "room_seq"), |heard| {
+            failures = 0
+            if !b.is_live() { over = true; return false }
+            if heard is .Event { of } { (try b.receive(of, mut jobs)).is_ok() } else { true }
+        })
+        if over { break }
+        std.time.sleep(std.time.seconds(wait_s(failures)))
+        failures = failures + 1
+    }
+    jobs.stop()
+    "call over"
+}
+
+fn Brain.receive(mut b: Brain, event: std.json.Value, mut jobs: Jobs)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+{
+    let t = helpers.dict.words_at(event, "t")
+    let by_person = helpers.dict.words_at(event, "by") == "person"
+    let n = helpers.dict.int_at(event, "n")
+    match t {
+        "presenting" => update(b.root, b.bot_id, |mut r| {
+            helpers.dict.set_flag(mut r, "presenting", helpers.json.is_on(event, "on"))
+            helpers.dict.set(mut r, "board_error", helpers.json.at(event, "error"))
+            true
+        })?,
+        "board" => if by_person { jobs.keep_soon(n) } else if helpers.json.is_on(event, "recap") && helpers.json.is_on(event, "auto") {
+            // The bot is leaving the call and put up the recap: it goes into the notes, and in the chat with chat replies on, while
+            // the bot is still there to say it.
+            jobs.say(helpers.dict.words_at(event, "text"))
+            jobs.keep(n)
+        },
+        "undone" => if by_person {
+            for back in after_undo(b.root, b.bot_id, helpers.json.at(event, "changed"), helpers.dict.items_at(event, "boards").len().to_i64())? { jobs.keep_soon(back) }
+        },
+        "command" => {
+            let seq = helpers.dict.int_at(event, "seq")
+            if seq <= helpers.dict.int_at(b.record(), "room_seq") { return }
+            // The command counts as done here only once it is handled: a process that stops part way is sent it again when it
+            // starts over. One the room marks `finished` was done before then; the room makes no second board for it. (An
+            // error moves the cursor on too, so one command can never stop the process over and over.)
+            let done = try b.command(event, mut jobs)
+            b.set("room_seq", helpers.json.number(seq))?
+            done?
+        },
+        _ => (),
+    }
+}
+
+fn Brain.command(mut b: Brain, event: std.json.Value, mut jobs: Jobs)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+{
+    if helpers.json.is_on(event, "finished") { return }
+    let said = helpers.dict.words_at(event, "text")
+    let text = if helpers.dict.words_at(event, "source") == "voice" { helpers.board.spoken(said) } else { said }
+    if helpers.moment.at(event, "at") is .Some(at) && helpers.moment.seconds(helpers.moment.now(), at) > STALE_S { b.missed(event, text); return }
+    b.handle(event, text, mut jobs)?
+}
+
+/// A board command too old to carry out now (the process was away): the board's caption says so, so nobody takes it for
+/// done.
+fn Brain.missed(mut b: Brain, event: std.json.Value, text: str) needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if helpers.board.intent(text, true).is_none() { return }
+    let said = caption("failed", "text", helpers.board.bare(text), helpers.json.at(event, "id"))
+    helpers.dict.set_text(mut said, "detail", "Missed while Hermes was away. Say it again.")
+    let _ = try b.room.send([said])
+}
+
+/// With a board up, anything said straight to Hermes is for the board unless it is a question (the owner gets those by text)
+/// or small talk: "Hey Hermes, our goal is …", "Hey Hermes, the beta is done". The model makes the change it asks for, or
+/// none, and the board says so ("Say it again"), so a misheard command is said again rather than taken for done.
+fn is_said_to_board(event: std.json.Value, text: str, has_board: bool) -> bool {
+    helpers.dict.words_at(event, "source") == "voice" && helpers.json.is_on(event, "direct") && has_board && helpers.board.request_in(text) != ""
+        && helpers.board.question(text).is_none() && !helpers.board.chatter(text)
+}
+
+/// Whether the boards that came with a command are out of date. One said while the last was still being drawn came with the
+/// boards from before that change, and one replayed after a reconnect comes with none: both start from the boards as they
+/// are now.
+fn Brain.is_stale(b: Brain, event: std.json.Value) -> bool needs { std.sys.Fs } {
+    !helpers.dict.has(event, "boards") || std.num.max(b.room.seq, helpers.dict.int_at(b.record(), "room_written")) > helpers.dict.int_at(event, "seq")
+}
+
+/// One command from the room. Not every command is for the board; the tick answers questions.
+fn Brain.handle(mut b: Brain, event: std.json.Value, text: str, mut jobs: Jobs)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+{
+    let now = b.record()
+    if now.is_null() { return }
+    let id = helpers.json.at(event, "id")
+    let source = helpers.dict.words_at(event, "source")
+    let carried = helpers.dict.words_at(event, "continues")
+    let context = ""
+    if carried != "" {
+        // Said right after a command that changed a board, and carrying it on: it is not a command of its own (it has no "Hermes"
+        // and may be no sentence), and it changes the item that command made, not a new one.
+        let before = helpers.dict.words_at(b.changed, carried)
+        if before == "" { before = helpers.dict.words_at(helpers.json.at(now, "board_changed"), carried) }
+        if before == "" { return }
+        context = "(this goes with the change just made for \"$before\": change that same item or board, add no new one)"
+    } else {
+        if helpers.board.frustrated(text) {
+            // Frustration with nothing asked ("what the f---?"): nothing changes and nothing is said. The status bar, which shows
+            // what the bot heard, goes back to what it showed before.
+            if source == "voice" {
+                let idle = message("caption", 0, id)
+                helpers.dict.set_text(mut idle, "state", "idle")
+                let _ = try b.room.send([idle])
+            }
+            return
+        }
+        let has_board = helpers.json.is_on(event, "boards") || helpers.json.is_on(now, "boards") || b.is_stale(event)
+        if helpers.board.intent(text, has_board).is_none() && !is_said_to_board(event, text, has_board) { return }
+    }
+    // The bot's own chat lines (said by Hermes) are never commands.
+    let own = helpers.dict.items_at(now, "said").filter { m => helpers.json.str_at(m, "text") == .Some(text.clone()) }
+    if source == "chat" && own.len() > 0 { return }
+    let made = helpers.dict.int_at(now, "board_commands")
+    if made >= MAX_COMMANDS { return }
+    b.set("board_commands", helpers.json.number(made + 1))?
+    let bare = helpers.board.bare(text)
+    if source == "voice" { jobs.say("Got it: ${helpers.board.first(bare, GOT_IT_CHARS)}") }
+    let before = b.room.seq
+    let done = b.carry_out(event, Command { text: text.clone(), cmd: id.clone(), context, last: b.last.clone() }, mut jobs)?
+    if done is .Err(t) {
+        let why = match t { .Other { .. } => t.describe(), _ => t.why() }
+        b.set("board_failed", helpers.json.text(ended_with_stop(why)))?
+        let _ = Call.say("Sorry, I couldn't change the whiteboard.")
+        // Edits made before the failure stay on the board, so its picture is kept for the notes all the same.
+        if b.room.seq > before {
+            let state = try b.room.state()
+            if state is .Ok(s) && helpers.dict.int_at(s, "last") != 0 { jobs.keep(helpers.dict.int_at(s, "last")) }
+        }
+        return
+    }
+    let .Ok(.Some(result)) = done else { return }
+    let kind = helpers.dict.words_at(result, "kind")
+    let board = helpers.dict.int_at(result, "board")
+    let short = helpers.board.first(bare, 200)
+    if kind == "new" || kind == "edit" {
+        if carried == "" {
+            if b.changed.len() == 0 { helpers.dict.update(mut b.changed, helpers.json.at(now, "board_changed")) }
+            helpers.dict.set_text(mut b.changed, helpers.dict.words(id), short)
+            while b.changed.len() > 20 { helpers.dict.drop(mut b.changed, helpers.dict.keys_of(b.changed)[0]) }
+            b.set("board_changed", b.changed)?
+        }
+        let blocks = [helpers.dict.words(v) for v in helpers.dict.items_at(result, "blocks")]
+        if blocks.len() > 0 { b.last = .Some(Last { board, blocks, text: short }) }
+    }
+    if kind == "undo" {
+        b.last = .None
+        for n in after_undo(b.root, b.bot_id, helpers.json.at(result, "changed"), helpers.dict.int_at(result, "count"))? { jobs.keep(n) }
+    } else if kind == "stop" { b.set("presenting", helpers.json.flag(false))? } else if board != 0 {
+        if kind == "recap" && helpers.json.is_on(result, "text") { jobs.say(helpers.dict.words_at(result, "text")) }
+        // Putting a board on screen changes no board: nothing new to keep, and the shared screen is not asked to draw a board
+        // for the notes while it is moving between boards.
+        if kind != "show" && kind != "view" { jobs.keep(board) }
+        if !helpers.json.is_on(b.record(), "board_link_posted") { jobs.post_link() }
+    }
+}
+
+/// Carries out a command while no other one for this call is.
+fn Brain.carry_out(mut b: Brain, event: std.json.Value, said: Command, mut jobs: Jobs) -> Result<Option<std.json.Value>, Trouble>
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError }
+{
+    let mine = helpers.files.lock("${b.root}/locks/board-${b.bot_id}.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let state = event.clone()
+    if b.is_stale(event) {
+        let read = try b.room.state()
+        match read { .Ok(s) => state = s.clone(), .Err(e) => return .Err(.Room { why: e.why.clone() }) }
+    }
+    let done = try run_command(mut b.room, b.model, state, said, mut jobs)
+    note_room_written(b.root, b.bot_id, b.room.seq)?
+    done
+}

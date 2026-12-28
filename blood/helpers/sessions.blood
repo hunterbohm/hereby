@@ -1,0 +1,121 @@
+/// The recorded meetings under the root.
+namespace helpers.sessions
+
+const LIVE_S: f64 = 90.0
+
+pub struct Session {
+    pub sid: str,
+    pub path: str,
+    pub meta: std.json.Value,
+    pub live: bool,
+    pub started: Option<helpers.moment.Moment>,
+    pub ended: helpers.moment.Moment,
+}
+
+pub fn Session.state(s: Session) -> str { helpers.json.str_at(s.meta, "state") ?? "" }
+pub fn Session.has_ended(s: Session) -> bool { let t = s.state(); t == "closed" || t == "failed" || t == "crashed" }
+
+/// Whether `at` was under 90 seconds before `now`.
+fn is_fresh(now: helpers.moment.Moment, at: helpers.moment.Moment) -> bool {
+    let s = helpers.moment.seconds(now, at)
+    s >= 0.0 && s < LIVE_S
+}
+
+/// Every session here that was not deleted, and says when it was last heard from. `tests` is for those that are tests.
+fn found(root: str, now: helpers.moment.Moment, tests: bool) -> Vec<Session> needs { std.sys.Fs } {
+    let found: Vec<Session> = []
+    let entries = std.sys.Fs.list("$root/sessions") ?? return move found
+    let gone: Vec<str> = [helpers.json.str_at(r, "sid") ?? "" for r in helpers.json.read_lines("$root/forgotten.jsonl")]
+    let beat = helpers.json.read("$root/heartbeat.json")
+    for entry in entries {
+        let path = "$root/sessions/${entry.name}"
+        if gone.contains(entry.name) || !helpers.files.is_dir(path) { continue }
+        let meta = helpers.json.read("$path/meta.json")
+        if !meta.is_object() || helpers.json.is_on(meta, "test") != tests { continue }
+        let .Some(pushed) = helpers.moment.at(meta, "heartbeat_at") else { continue }
+        let ended: Option<helpers.moment.Moment> = if helpers.json.is_on(meta, "ended_at") { helpers.moment.at(meta, "ended_at") } else { .Some(pushed) }
+        let .Some(end) = ended else { continue }
+        // Active, and its last push or a Mac heartbeat naming it came under 90 seconds ago.
+        let live = false
+        if (helpers.json.str_at(meta, "state") ?? "") == "active" {
+            live = is_fresh(now, pushed)
+            if !live && helpers.moment.at(beat, "received_at") is .Some(at) {
+                let state = helpers.json.str_at(beat, "state") ?? ""
+                live = is_fresh(now, at) && (state == "recording" || state == "paused") && (helpers.json.str_at(beat, "sid") ?? "") == entry.name
+            }
+        }
+        let started = helpers.moment.at(meta, "started_at")
+        found.push(Session { sid: entry.name.clone(), path, meta, live, started, ended: end })
+    }
+    move found
+}
+
+/// Every session here that was not deleted, is not a test, and says when it was last heard from.
+pub fn load(root: str, now: helpers.moment.Moment) -> Vec<Session> needs { std.sys.Fs } { found(root, now, false) }
+
+/// The same with the tests, in a folder that is for them.
+pub fn load_with_tests(root: str, now: helpers.moment.Moment) -> Vec<Session> needs { std.sys.Env, std.sys.Fs } fails { helpers.settings.Wrong } {
+    let all = load(root, now)
+    let tests = found(root, now, true)
+    if tests.len() > 0 && helpers.root.is_for_tests(root)? { for s in tests { all.push(s.clone()) } }
+    all.sort_by { (a: Session, b: Session) -> Ordering => a.sid.cmp(b.sid) }
+    move all
+}
+
+const RECENT_S: f64 = 1800.0
+
+/// The call under way, else the last one that ended in the last half hour.
+pub fn pick(root: str, now: helpers.moment.Moment) -> Option<Session> needs { std.sys.Env, std.sys.Fs }
+    fails { helpers.settings.Wrong, helpers.json.Broken }
+{
+    let all = load_with_tests(root, now)?
+    if newest(all)? is .Some(s) { return .Some(s.clone()) }
+    let best: Option<Session> = .None
+    for s in all {
+        let ago = helpers.moment.seconds(now, s.ended)
+        if ago < 0.0 || ago >= RECENT_S { continue }
+        if if best is .Some(b) { s.ended.us > b.ended.us } else { true } { best = .Some(s.clone()) }
+    }
+    move best
+}
+
+/// The live one that started last.
+pub fn newest(all: Vec<Session>) -> Option<Session> fails { helpers.json.Broken } {
+    let best: Option<(i64, Session)> = .None
+    for s in all {
+        if !s.live { continue }
+        let at = helpers.moment.need(s.meta, "started_at")?.us
+        if if best is .Some(b) { at > b.0 } else { true } { best = .Some((at, s.clone())) }
+    }
+    if best is .Some(b) { .Some(b.1.clone()) } else { .None }
+}
+
+/// Where the session was recorded.
+pub fn Session.source(s: Session) -> str {
+    let named = helpers.json.str_at(s.meta, "source") ?? ""
+    if named == "phone" || named == "file" || named == "bot" { named } else { "listener" }
+}
+
+/// What is being said right now, as the Mac last sent it.
+pub fn Session.said_now(s: Session) -> std.json.Value needs { std.sys.Fs } {
+    let v = helpers.json.read("${s.path}/live.json")
+    if v.is_object() { move v } else { helpers.json.empty() }
+}
+
+/// The transcript rows that ended in the 15 minutes before now, or before the end of a call that is over, and then the
+/// lines still being transcribed.
+pub fn Session.rows(s: Session, now: helpers.moment.Moment, said_now: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs } fails { helpers.json.Broken } {
+    let since = (if s.live { now } else { s.ended }).add_s(-900)
+    let rows: Vec<std.json.Value> = []
+    for row in helpers.json.read_lines("${s.path}/transcript.jsonl") {
+        if helpers.moment.at(row, "ts1") is .Some(at) && at.us >= since.us { rows.push(helpers.json.with(row, "partial", helpers.json.flag(false))) }
+    }
+    if said_now.get_view("partials").is_none() { return move rows }
+    let .Object { keys, values } = helpers.json.at(said_now, "partials") else { fail helpers.json.Broken { kind: "AttributeError" } }
+    for i in 0..keys.len() {
+        if !helpers.json.is_truthy(values.get(i)) { continue }
+        if !values.get(i).is_object() { fail helpers.json.Broken { kind: "TypeError" } }
+        rows.push(helpers.json.with(helpers.json.with(values.get(i), "ch", helpers.json.text(keys.get(i))), "partial", helpers.json.flag(true)))
+    }
+    move rows
+}

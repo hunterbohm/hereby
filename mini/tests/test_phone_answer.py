@@ -13,6 +13,7 @@ import phone_feed
 from conftest import make_session
 from lml_common import atomic_write
 from lml_hermes import CallFailed, TimedOut
+from test_sync_commands import argv
 
 BIN = Path(__file__).resolve().parents[1] / 'live-meeting-phone'
 LINES = [{'speaker': 'them', 'text': 'Can you do twenty seats?', 'at': '2026-10-13T10:14:40-05:00'}]
@@ -158,7 +159,7 @@ def test_unknown_kind_is_refused(request_):
 
 def command(root, text):
     env = {'LML_ROOT': str(root), 'PATH': '/usr/bin:/bin', 'HOME': str(root), 'XDG_CONFIG_HOME': str(root / 'xdg')}
-    return subprocess.run([sys.executable, str(BIN)], input=text, capture_output=True, text=True, env=env, timeout=30)
+    return subprocess.run(argv('live-meeting-phone', python=sys.executable), input=text, capture_output=True, text=True, env=env, timeout=30)
 
 
 def test_command_refuses_an_unknown_kind_with_one_error_line_and_exit_1(root):

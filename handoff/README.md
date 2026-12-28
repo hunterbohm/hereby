@@ -1,6 +1,6 @@
 # Handing a finished meeting to your agent
 
-When a meeting ends, Hereby runs `handoff/hereby-handoff.sh <session folder>`. It needs no Hermes and no network. It prints one line, the path of that meeting's transcript, and it prints it once per meeting. Hereby logs the line. Point your agent at the path.
+When a meeting ends, Hereby runs `handoff/hereby-handoff.sh <session folder>`. It needs no Hermes and no network. It prints one line, the path of that meeting's transcript, and it prints it once per meeting. A call that drops and comes back within 7 minutes stays one meeting: its path is printed again when it ends for good, and `resumed` in its `meta.json` says it came back. Hereby logs the line. Point your agent at the path.
 
 Your agent reads the transcript, writes a review file, and runs the one command:
 

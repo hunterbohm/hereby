@@ -9,9 +9,10 @@ from lml_hermes import forget
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('sid')
+    parser.add_argument('--expired', action='store_true')
     args = parser.parse_args()
     try:
-        remaining, waiting = forget(root_path(), args.sid)
+        remaining, waiting = forget(root_path(), args.sid, expired=args.expired)
         if waiting:
             print('Forget incomplete. Meeting lock timed out or local files remain.', file=sys.stderr)
         if remaining or waiting:

@@ -25,7 +25,9 @@ def env(tmp_path):
 
 
 def sync(env, stdin, directory=MINI):
-    return subprocess.run([str(directory / COMMAND)], input=stdin, capture_output=True, env=env, timeout=20)
+    # With HEREBY_HELPERS, the Blood program answers instead of Python.
+    helpers = os.environ.get('HEREBY_HELPERS')
+    return subprocess.run([helpers, 'sync-status'] if helpers else [str(directory / COMMAND)], input=stdin, capture_output=True, env=env, timeout=20)
 
 
 def test_valid_heartbeat_is_stored_and_answered_with_schedule_and_status(env):

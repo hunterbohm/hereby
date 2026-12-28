@@ -1,0 +1,66 @@
+/// `hereby-cli`: runs the Hereby CLI with these arguments: $HEREBY_BIN, else `hereby` on PATH, else hereby-review's built
+/// cli.js under node. `--which` prints the command it would run and exits 1 when there is none. `--ready` exits 0 when the
+/// iPhone features are set up on this machine (a CLI to run, a relay address, and this machine's sign-in to it) and says
+/// what is missing otherwise; the installer schedules the iPhone jobs only then.
+namespace helpers.cli
+
+/// What the system says of a file that is no program, on Linux and macOS.
+const ENOEXEC: i32 = 8
+
+fn review_cli() -> str needs { std.sys.Env } {
+    "${helpers.child.env("HEREBY_REVIEW_REPO") ?? "${std.sys.home_dir() ?? ""}/code/products/hereby-review"}/dist/src/cli.js"
+}
+
+/// The words that start the CLI.
+fn find() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, helpers.child.Unix } {
+    if helpers.child.env("HEREBY_BIN") is .Some(set) && helpers.child.may_run(set) { return .Some([set]) }
+    if std.sys.which("hereby", .BinaryOnly) is .Some(found) { return .Some([found]) }
+    let node = std.sys.which("node", .BinaryOnly)?
+    if helpers.files.is_file(review_cli()) { .Some([node, review_cli()]) } else { .None }
+}
+
+/// Becomes the program. The status is for one that would not start.
+fn become(words: Vec<str>) -> u8 needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    let failed = try { std.sys.exec_replace(words[0], words, std.sys.Env.snapshot())?; 0 } catch { std.os.Errno { code } => code }
+    if failed == ENOEXEC {
+        // A script with no #! line, which a shell runs itself.
+        let shell: Vec<str> = ["/bin/sh"]
+        for w in words { shell.push(w.clone()) }
+        let _ = try std.sys.exec_replace("/bin/sh", shell, std.sys.Env.snapshot())
+    }
+    std.sys.Stdio.eprintln("hereby-cli: ${words[0]} could not be started")
+    if failed == std.os.ENOENT { 127 } else { 126 }
+}
+
+/// What `--ready` answers once the phone settings are in the environment.
+pub fn ready() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, helpers.child.Unix } {
+    if find().is_none() { std.sys.Stdio.eprintln("the Hereby CLI is not installed (no `hereby` on PATH or at ${review_cli()})"); return 1 }
+    let relay = std.sys.Env.var("HEREBY_RELAY_URL").unwrap_or("")
+    while relay.ends_with("/") { relay = relay[0..relay.len() - 1].clone() }
+    if relay == "" { std.sys.Stdio.eprintln("HEREBY_RELAY_URL is not set"); return 1 }
+    // The Hereby CLI keeps its sign-in in the macOS Keychain, under the relay's address. This asks only whether the item
+    // is there; it never reads the secret.
+    let security = helpers.child.env("LML_SECURITY") ?? "/usr/bin/security"
+    let asked: Vec<str> = [security.clone(), "find-generic-password", "-s", helpers.child.env("HEREBY_KEYCHAIN_SERVICE") ?? "hereby-relay", "-a", relay]
+    if !helpers.child.may_run(security) || !helpers.child.run(helpers.child.ask(asked, 0)).is_ok() {
+        std.sys.Stdio.eprintln("this machine is not signed in to Hereby Relay (run `hereby login`)")
+        return 1
+    }
+    0
+}
+
+/// `hereby-cli [ARGS...]`.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Stdio, helpers.child.Unix } {
+    helpers.child.set_env("PATH", helpers.child.usual_path())
+    if args.len() == 1 && args[0] == "--ready" {
+        let settings = helpers.child.env("HEREBY_PHONE_ENV") ?? "${std.sys.home_dir() ?? ""}/.config/hereby/phone.env"
+        if !helpers.child.may_read(settings) { return ready() }
+        // The phone settings are a shell file, so a shell reads them and hands them back to this program.
+        let script = "set -eu; phone_env=$$1 program=$$2; shift 2; set -a; . \"$$phone_env\"; set +a; exec \"$$program\" cli-ready"
+        return become(["/bin/sh", "-c", script, "hereby-cli", settings, std.sys.Process.self_path() ?? ""])
+    }
+    let words = find() ?? { std.sys.Stdio.eprintln("hereby-cli: hereby CLI not found on PATH or at ${review_cli()}"); return 1 }
+    if args.len() == 1 && args[0] == "--which" { let _ = try std.sys.Stdio.write_out("${std.text.join(words, " ")}\n"); return 0 }
+    for a in args { words.push(a.clone()) }
+    become(words)
+}

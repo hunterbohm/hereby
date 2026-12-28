@@ -332,7 +332,7 @@ def recent_entry(session, now, ledger, vault, tz, meetings=None):
 
 
 def live_session(root, sessions, now, tz):
-    """The session recording now and the warnings texted during it (or printed, in dry-run mode)."""
+    """The session recording now and the nudges raised during it, which the live call window shows."""
     current = [s for s in sessions if s.is_live(now)]
     if not current:
         return None

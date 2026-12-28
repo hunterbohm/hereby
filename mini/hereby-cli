@@ -1,14 +1,26 @@
 #!/bin/sh
 # Runs the Hereby CLI with these arguments: $HEREBY_BIN, else `hereby` on PATH, else hereby-review's built cli.js under
 # node. Every path stays one argument, so a folder with spaces works. `hereby-cli --which` prints the command it would
-# run and exits 1 when there is none.
+# run and exits 1 when there is none. `hereby-cli --ready` exits 0 when the iPhone features are set up on this machine
+# (a CLI to run, a relay address, and this machine's sign-in to it) and says what is missing otherwise; the installer
+# schedules the iPhone jobs only then.
 set -eu
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$HOME/.npm-global/bin:${PATH:-}"
 export PATH
-which=0
+which=0 ready=0
 if [ "$#" -eq 1 ] && [ "$1" = --which ]; then
     which=1
     shift
+elif [ "$#" -eq 1 ] && [ "$1" = --ready ]; then
+    which=1 ready=1
+    shift
+    phone_env="${HEREBY_PHONE_ENV:-$HOME/.config/hereby/phone.env}"
+    if [ -r "$phone_env" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "$phone_env"
+        set +a
+    fi
 fi
 review_cli="${HEREBY_REVIEW_REPO:-$HOME/code/products/hereby-review}/dist/src/cli.js"
 if [ -n "${HEREBY_BIN:-}" ] && [ -x "$HEREBY_BIN" ]; then
@@ -18,8 +30,29 @@ elif command -v hereby >/dev/null 2>&1; then
 elif command -v node >/dev/null 2>&1 && [ -f "$review_cli" ]; then
     set -- "$(command -v node)" "$review_cli" "$@"
 else
-    echo "hereby-cli: hereby CLI not found on PATH or at $review_cli" >&2
+    if [ "$ready" = 1 ]; then
+        echo "the Hereby CLI is not installed (no \`hereby\` on PATH or at $review_cli)" >&2
+    else
+        echo "hereby-cli: hereby CLI not found on PATH or at $review_cli" >&2
+    fi
     exit 1
+fi
+if [ "$ready" = 1 ]; then
+    relay=${HEREBY_RELAY_URL:-}
+    while [ "${relay%/}" != "$relay" ]; do relay=${relay%/}; done
+    if [ -z "$relay" ]; then
+        echo "HEREBY_RELAY_URL is not set" >&2
+        exit 1
+    fi
+    # The Hereby CLI keeps its sign-in in the macOS Keychain, under the relay's address. This asks only whether the item
+    # is there; it never reads the secret.
+    security=${LML_SECURITY:-/usr/bin/security}
+    if ! [ -x "$security" ] ||
+        ! "$security" find-generic-password -s "${HEREBY_KEYCHAIN_SERVICE:-hereby-relay}" -a "$relay" >/dev/null 2>&1; then
+        echo "this machine is not signed in to Hereby Relay (run \`hereby login\`)" >&2
+        exit 1
+    fi
+    exit 0
 fi
 if [ "$which" = 1 ]; then
     printf '%s\n' "$*"

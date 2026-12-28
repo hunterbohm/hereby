@@ -1,0 +1,99 @@
+/// Forgetting finished calls: at once when their notes were forgotten, and after Hereby's retention_days.
+namespace helpers.bot_forget
+
+const DAY_S: i64 = 24 * 3600
+const USUAL_DAYS: i64 = 14
+
+/// How long a finished call is kept: as long as its notes' session files. A settings file that cannot be read keeps the
+/// usual days rather than stopping the tick.
+fn retention_days() -> i64 needs { std.sys.Env, std.sys.Fs } {
+    let read = try helpers.bot_store.settings()
+    match read { .Ok(s) => s.retention_days, .Err(_) => USUAL_DAYS }
+}
+
+/// Removes every copy of one finished call: its board room is emptied and its container stopped, then its files go. False,
+/// keeping the record so the next pass tries again, when the service cannot be reached. The service is asked without the
+/// state lock, and the files go under it, so call it without the lock held.
+fn forget_call(mut app: helpers.bot_client.App, record: std.json.Value) -> bool
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    if !helpers.bot_board.empty_room(app, record)? { return false }
+    let gone = try helpers.bot_schedule.delete_bot(mut app, record)
+    if gone is .Err(why) { if why.is_service() { return false }; fail why.clone() }
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    forget_files(app.store, helpers.dict.words_at(record, "bot_id"))?
+    true
+}
+
+/// Every file of one call, its voice-usage line and its calendar opt-in, under the state lock. The record goes last.
+fn forget_files(store: helpers.bot_store.Store, bot_id: str) needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let files = store.files(bot_id)
+    if !helpers.root.is_safe_key(bot_id) { fail helpers.bot_store.other("ValueError: Invalid storage key") }
+    // What will not go leaves the record, so the next pass tries again.
+    for path in files.all() { if helpers.files.is_dir(path) { helpers.bot_store.remove(path) } else { helpers.bot_store.remove_file(path)? } }
+    keep_voice_usage(store, |line| helpers.dict.words_at(line, "bot_id") != bot_id)?
+    // An opt-in keeps the event (title, link) with the bot it started; with the bot forgotten, it goes too, and no bot is
+    // started for it again.
+    let optins = store.optins()
+    let before = helpers.dict.keys_of(optins)
+    for key in before { if helpers.dict.words_at(helpers.json.at(optins, key), "bot_id") == bot_id { helpers.dict.drop(mut optins, key) } }
+    if helpers.dict.keys_of(optins).len() < before.len() { store.put_optins(optins)? }
+    helpers.bot_store.remove_file(files.record())?
+}
+
+/// Keeps the voice-usage lines that `stays` says yes to.
+fn keep_voice_usage(store: helpers.bot_store.Store, stays: |std.json.Value| -> bool) needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let path = "${store.root}/voice-usage.jsonl"
+    let lines = helpers.json.read_lines(path)
+    let kept = std.bytes.Bytes.new()
+    let count = 0u64
+    for line in lines {
+        if !stays(line) { continue }
+        kept.push_bytes(helpers.json.encode(line).view_of())
+        kept.push_byte(10u8)
+        count = count + 1
+    }
+    if count < lines.len() { helpers.bot_store.write(path, kept.view_of())? }
+}
+
+/// Calls whose notes were forgotten are forgotten here too. Hereby keeps each forgotten session's id for its
+/// retention_days, so a call still filing then goes once filed. A call that Hereby's own recording covered is named by that
+/// recording's session.
+pub fn forget_forgotten(mut app: helpers.bot_client.App)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let gone = [helpers.dict.words_at(row, "sid") for row in helpers.json.read_lines("${helpers.bot_store.meetings_root()?}/forgotten.jsonl")]
+    for record in app.store.bots() {
+        let sid = helpers.dict.words_at(record, "sid")
+        if helpers.bot_store.is_over(record) && sid != "" && gone.contains(sid) && !forget_call(mut app, record)? { return }
+    }
+}
+
+/// Finished calls older than the retention, with every copy of them; voice-usage lines and the logs from before each call
+/// had its own, by the same age. It stops at the first call the service cannot be reached for.
+pub fn prune(mut app: helpers.bot_client.App)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let cutoff = helpers.moment.now().add_s(-retention_days() * DAY_S).us
+    for record in app.store.bots() {
+        if helpers.bot_store.is_over(record) && helpers.bot_store.moment(record, "created_at")?.us < cutoff && !forget_call(mut app, record)? { break }
+    }
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        for line in helpers.json.read_lines("${app.store.root}/voice-usage.jsonl") {
+            if helpers.json.is_on(line, "ended_at") { let _ = helpers.bot_store.moment(line, "ended_at")? }
+        }
+        keep_voice_usage(app.store, |line| {
+            if !helpers.json.is_on(line, "ended_at") { return true }
+            let at = helpers.moment.at(line, "ended_at")
+            if at is .Some(m) { m.us >= cutoff } else { true }
+        })?
+    }
+    for name in ["brain.log", "filing.log"] {
+        let path = "${app.store.root}/$name"
+        let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if there is .Ok(st) && st.modified.ns / 1000 < cutoff { helpers.bot_store.remove(path) }
+    }
+}

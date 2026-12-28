@@ -1,0 +1,93 @@
+/// Which calendar event a call belongs to, and which of its lines were said during that event.
+namespace helpers.events
+
+const BOUNDARY: str = "(spans the meeting boundary)"
+const MINUTE: i64 = 60_000_000
+
+/// One event in schedule.json.
+pub struct Event { pub key: str, pub start: helpers.moment.Moment, pub end: helpers.moment.Moment, pub value: std.json.Value }
+
+pub fn read(v: std.json.Value) -> Event fails { helpers.json.Broken } {
+    Event { key: helpers.json.need_str(v, "key")?, start: helpers.moment.need(v, "start")?, end: helpers.moment.need(v, "end")?, value: v.clone() }
+}
+
+/// The events in schedule.json, and none when there is no such file.
+pub fn all(root: str) -> Vec<Event> needs { std.sys.Fs } fails { helpers.json.Broken } {
+    let schedule = helpers.json.read("$root/schedule.json")
+    if schedule.is_null() { return [] }
+    let found = helpers.json.seek(schedule, "events")?
+    if found.is_null() && schedule.get_view("events").is_none() { return [] }
+    let out: Vec<Event> = []
+    for v in helpers.json.items(found)? { out.push(read(v)?) }
+    move out
+}
+
+/// The event under way; `also` holds the others when several are, and then none of them is it.
+pub struct Choice { pub event: Option<Event>, pub several: Vec<Event> }
+
+/// The events whose notes belong to the call.
+pub fn Choice.events(c: Choice) -> Vec<Event> { if c.event is .Some(e) { [e.clone()] } else { c.several.clone() } }
+
+fn far(us: i64) -> i64 { if us < 0 { -us } else { us } }
+
+fn ahead(a: Event, b: Event, now: helpers.moment.Moment) -> bool {
+    let (x, y) = (helpers.json.is_on(a.value, "has_conference"), helpers.json.is_on(b.value, "has_conference"))
+    if x != y { return x }
+    let (p, q) = (far(a.start.us - now.us), far(b.start.us - now.us))
+    if p != q { p < q } else { a.key < b.key }
+}
+
+/// The event the user is in at `now`: from five minutes before its start to ten after its end.
+pub fn current(now: helpers.moment.Moment, events: Vec<Event>) -> Choice {
+    let distinct: Vec<Event> = []
+    for e in events {
+        let same = distinct.find_index { d => d.key == e.key }
+        if same is .Some(i) { distinct[i] = e.clone() } else { distinct.push(e.clone()) }
+    }
+    distinct.retain { e => e.start.us - 5 * MINUTE <= now.us && now.us <= e.end.us + 10 * MINUTE }
+    let active: Vec<Event> = [e.clone() for e in distinct if e.start.us <= now.us && now.us < e.end.us]
+    if active.len() > 1 {
+        active.sort_by { (a: Event, b: Event) -> Ordering => a.key.cmp(b.key) }
+        return Choice { event: .None, several: active }
+    }
+    if active.len() == 1 { return Choice { event: .Some(active[0].clone()), several: [] } }
+    let best: Option<Event> = .None
+    for e in distinct { if if best is .Some(b) { ahead(e, b, now) } else { true } { best = .Some(e.clone()) } }
+    Choice { event: best, several: [] }
+}
+
+pub fn is_meeting(event: std.json.Value) -> bool {
+    (helpers.json.at(event, "attendee_count").as_f64() ?? 0.0) >= 2.0 || helpers.json.is_on(event, "has_conference")
+}
+
+/// When an event's own lines begin: two minutes early, but not before the end of the event ahead of it.
+pub fn window_start(event: Event, events: Vec<Event>) -> helpers.moment.Moment fails { helpers.json.Broken } {
+    let early = event.start.add_s(-120)
+    let from = early
+    for e in events { if e.key != event.key && early.us < e.end.us && e.end.us <= event.start.us && e.end.us > from.us { from = e.end } }
+    if helpers.json.is_on(event.value, "window_start") {
+        let saved = helpers.moment.need(event.value, "window_start")?
+        if early.us <= saved.us && saved.us <= event.start.us && saved.us > from.us { from = saved }
+    }
+    from
+}
+
+/// The parts said during the event. One that runs over its start or end, or another's start, says so.
+pub fn owned(parts: Vec<helpers.attribute.Part>, event: Event, events: Vec<Event>) -> Vec<helpers.attribute.Part> fails { helpers.json.Broken } {
+    let start = window_start(event, events)?
+    let edges: Vec<i64> = []
+    for e in events { edges.push(window_start(e, events)?.us) }
+    let out: Vec<helpers.attribute.Part> = []
+    for p in parts {
+        if p.to.us <= start.us || p.from.us >= event.end.us { continue }
+        let across = p.from.us < event.end.us && event.end.us < p.to.us
+        for edge in edges { if p.from.us < edge && edge < p.to.us { across = true } }
+        let mine = p.clone()
+        mine.boundary = across
+        if across { mine.text = "$BOUNDARY ${p.text}" }
+        mine.value = helpers.json.with(mine.value, "boundary", helpers.json.flag(across))
+        mine.value = helpers.json.with(mine.value, "text", helpers.json.text(mine.text))
+        out.push(mine)
+    }
+    move out
+}

@@ -1,0 +1,116 @@
+/// The files every command shares with the Mac: written whole or not at all, readable by their owner only.
+///
+/// Writes are flushed `.Ordered`: after a crash a file is the old one or the new one. On macOS `.Stable` empties the
+/// drive's own cache as well, which Python's `os.fsync` never did, and that took longer than all of the rest.
+namespace helpers.files
+
+/// Makes `path` and its missing parents, as `mkdir -p` does.
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while at != "" && at != "/" && at != "." && !is_dir(at) {
+        missing.push(at.clone())
+        at = std.path.parent(at) ?? ""
+    }
+    missing.reverse()
+    for dir in missing {
+        try { std.sys.Fs.create_dir_mode(dir, 0o777)? } catch {
+            // Another command may have made it in the meantime.
+            e => if e.kind != std.sys.IoKind.Exists { fail e },
+        }
+    }
+}
+
+/// Makes `path` and its missing parents, and keeps `path` itself to its owner.
+pub fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_dir(path) {
+        make_dirs(std.path.parent(path) ?? "")?
+        try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch { e => if e.kind != std.sys.IoKind.Exists { fail e } }
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is std.sys.FileKind.Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is std.sys.FileKind.File
+}
+
+/// A file's size, and 0 when there is none.
+pub fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch {
+        e => if e.kind == std.sys.IoKind.NotFound { 0 } else { fail e },
+    }
+}
+
+/// Replaces `path` with `bytes`. A reader sees the old file or the new one, also after a power cut.
+pub fn replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(std.path.parent(path) ?? ".")?
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    let wrote = try std.sys.AtomicFile.write_all(file, bytes)
+    if wrote is .Err(e) { std.sys.AtomicFile.abort(move file); fail e }
+    // Not `commit_durable`: on macOS it empties the drive's cache for the folder whatever it is asked for, 3 ms each time.
+    let (new, fd) = std.sys.AtomicFile.into_parts(move file)
+    let flushed = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    try { flushed?; std.sys.Fs.rename_os(new, std.path.OsPath.from_str(path))? } catch {
+        e => { let _ = try std.sys.Fs.remove_os(new); fail std.sys.io(e.kind, path) },
+    }
+    let dir = std.sys.Fs.open(std.path.parent(path) ?? ".", .Read)?
+    defer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.sync(dir, if std.os.linux() { .Stable } else { .Ordered })?
+}
+
+/// Cuts `path` at `offset` and adds `bytes` there, so a part sent twice is kept once. Gives the size, and false when
+/// the file is shorter than `offset`: then nothing is written.
+pub fn append_at(path: str, offset: u64, bytes: [u8]) -> (bool, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = size(path)?
+    if now < offset { return (false, now) }
+    private_dir(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, offset)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    (true, offset + bytes.len())
+}
+
+/// Opens a lock file and waits for the lock. Closing the file gives it back.
+pub fn lock(path: str, how: std.os.FlockMode) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+    let got = try std.sys.Fs.lock(fd, how)
+    if got is .Err(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    move fd
+}
+
+/// Removes a file, if it is there.
+pub fn remove(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(path)? } catch { e => if e.kind != std.sys.IoKind.NotFound { fail e } }
+}
+
+/// The names in `dir` that begin with `start`, in order. None when the folder cannot be read.
+pub fn names(dir: str, start: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] { if entry.name.starts_with(start) { found.push(entry.name.clone()) } }
+    found.sort()
+    move found
+}
+
+/// Adds one line, whole, to a log that others add to as well.
+pub fn append_line(path: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(std.path.parent(path) ?? ".")?
+    let line = helpers.json.encode(value)
+    line.push_byte(10u8)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    std.sys.Fs.write_all(fd, line.view_of())?
+    std.sys.Fs.sync(fd, .Ordered)?
+}

@@ -168,4 +168,14 @@ import Testing
             #expect(DayStamp.date(bad, calendar: calendar) == nil)
         }
     }
+
+    @Test(arguments: [Calendar.Identifier.gregorian, .buddhist, .japanese, .islamicUmmAlQura])
+    func aDayStampIsGregorianWhicheverCalendarTheIPhoneShows(_ identifier: Calendar.Identifier) throws {
+        var calendar = Calendar(identifier: identifier)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Chicago"))
+        // Noon on 12 December 2026 in Chicago.
+        let picked = Date(timeIntervalSince1970: 1_797_098_400)
+        #expect(DayStamp.string(picked, calendar: calendar) == "2026-12-12")
+        #expect(DayStamp.date("2026-12-12", calendar: calendar) == picked)
+    }
 }

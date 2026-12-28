@@ -80,11 +80,9 @@ struct AfterView: View {
                 if content.note == nil && content.review == nil { InfoRow(symbol: "doc.text", text: "Notes written.") }
             case .filing:
                 InfoRow(symbol: "pencil.line", text: "Writing notes now.", detail: "Usually under 5 minutes")
+                if content.heldUntil != nil { comesBack }
             case .waiting:
-                if let until = content.heldUntil {
-                    InfoRow(symbol: "phone.arrow.down.left", text: "If this call comes back, recording continues here.",
-                            detail: "Otherwise it files at \(PanelText.clock(until, in: store.timeZone, locale: store.locale)).")
-                } else {
+                if content.heldUntil != nil { comesBack } else {
                     InfoRow(symbol: "arrow.up.circle", text: store.hasMini ? "The transcript is still syncing to the mini." : "The transcript is saved on this Mac.")
                 }
             case .skipped:
@@ -94,6 +92,10 @@ struct AfterView: View {
                         detail: "The mini tries again within the hour.", tint: Palette.record)
             }
         }
+    }
+
+    private var comesBack: some View {
+        InfoRow(symbol: "phone.arrow.down.left", text: "If this call comes back, recording continues here.")
     }
 
     @ViewBuilder private var moments: some View {

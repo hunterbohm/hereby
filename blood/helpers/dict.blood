@@ -1,0 +1,97 @@
+/// JSON kept in memory and changed in place, as Python changes a dict.
+namespace helpers.dict
+
+/// Sets a member. One that is there keeps its place.
+pub fn set(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let (keys, values) = match std.mem.replace(mut v, .Null) {
+        .Object { keys, values } => (move keys, move values),
+        _ => (std.buf.new<str>(), std.buf.new<std.json.Value>()),
+    }
+    let at = keys.len()
+    for i in 0..keys.len() { if keys.get(i) == key { at = i } }
+    if at < keys.len() { values.set(at, move value) } else { keys.push(key.clone()); values.push(move value) }
+    v = .Object { keys: move keys, values: move values }
+}
+
+pub fn set_text(mut v: std.json.Value, key: str, value: str) { set(mut v, key, helpers.json.text(value)) }
+pub fn set_flag(mut v: std.json.Value, key: str, value: bool) { set(mut v, key, helpers.json.flag(value)) }
+pub fn set_number(mut v: std.json.Value, key: str, value: i64) { set(mut v, key, helpers.json.number(value)) }
+
+/// Every member of `more`, set.
+pub fn update(mut v: std.json.Value, more: std.json.Value) {
+    if more is .Object { keys, values } { for i in 0..keys.len() { set(mut v, keys.get(i), values.get(i).clone()) } }
+}
+
+/// The object without a member.
+pub fn drop(mut v: std.json.Value, key: str) {
+    if v.get_view(key).is_none() { return }
+    let left = helpers.json.Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != key { left.put(keys.get(i), values.get(i).clone()) } } }
+    v = left.done()
+}
+
+/// Adds to the list at `key`, which starts empty.
+pub fn push(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let items = items_at(v, key)
+    items.push(move value)
+    set(mut v, key, helpers.json.list(move items))
+}
+
+pub fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    move out
+}
+
+/// What the list at `key` holds, and nothing when there is none.
+pub fn items_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(m) { if m is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } } }
+    move out
+}
+
+pub fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+/// `str(v.get(key) or '')`.
+pub fn words_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(m) { words(m) } else { "" } }
+
+/// `str(v or '')`, for text and numbers.
+pub fn words(v: std.json.Value) -> str {
+    if !helpers.json.is_truthy(v) { return "" }
+    match v { .Str { value } => value.clone(), .Number { value } => value.text.clone(), .Bool { .. } => "True", _ => v.encode() }
+}
+
+/// `int(v.get(key) or 0)`.
+pub fn int_at(v: std.json.Value, key: str) -> i64 {
+    let .Some(m) = v.get_view(key) else { return 0 }
+    match m {
+        .Number { .. } => m.as_i64() ?? (m.as_f64() ?? 0.0).to_i64(),
+        .Str { value } => std.num.parse_i64(helpers.notes.strip(value)) ?? 0,
+        .Bool { value } => if value { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Whether two values are the same whatever order their members are in, as Python compares dicts.
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same(values.get(i), other) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if !b.is_array() || a.len() != b.len() { return false }
+            for i in 0..items.len() {
+                let .Some(other) = b.at_view(i) else { return false }
+                if !same(items.get(i), other) { return false }
+            }
+            true
+        },
+        .Number { .. } => a == b || b.is_number() && a.as_f64() == b.as_f64(),
+        _ => a == b,
+    }
+}

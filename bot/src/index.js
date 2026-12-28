@@ -220,6 +220,7 @@ export default {
       }));
       if (!started.ok) {
         await roomRequest(env, made.token, '/close', 'hermes', { method: 'POST' }).catch(() => {});
+        await bot.end().catch(() => {});
         return json({ error: `bot did not start: ${started.status}` }, 502);
       }
       await bot.keepRoom(made.token);

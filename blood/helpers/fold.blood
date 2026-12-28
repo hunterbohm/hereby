@@ -1,0 +1,100 @@
+/// Python's `str.casefold`, which text is compared by: `ß` and `SS` are the same there, and a lower case is not enough.
+/// `bench/fold.py` checks every character.
+namespace helpers.fold
+
+/// The letters that fold to more than one, from CaseFolding.txt's `F` records.
+fn many(c: u32) -> str {
+    match c {
+        0xdfu32 | 0x1e9eu32 => "\u{73}\u{73}",
+        0x130u32 => "\u{69}\u{307}",
+        0x149u32 => "\u{2bc}\u{6e}",
+        0x1f0u32 => "\u{6a}\u{30c}",
+        0x390u32 | 0x1fd3u32 => "\u{3b9}\u{308}\u{301}",
+        0x3b0u32 | 0x1fe3u32 => "\u{3c5}\u{308}\u{301}",
+        0x587u32 => "\u{565}\u{582}",
+        0x1e96u32 => "\u{68}\u{331}",
+        0x1e97u32 => "\u{74}\u{308}",
+        0x1e98u32 => "\u{77}\u{30a}",
+        0x1e99u32 => "\u{79}\u{30a}",
+        0x1e9au32 => "\u{61}\u{2be}",
+        0x1f50u32 => "\u{3c5}\u{313}",
+        0x1f52u32 => "\u{3c5}\u{313}\u{300}",
+        0x1f54u32 => "\u{3c5}\u{313}\u{301}",
+        0x1f56u32 => "\u{3c5}\u{313}\u{342}",
+        0x1f80u32 | 0x1f88u32 => "\u{1f00}\u{3b9}",
+        0x1f81u32 | 0x1f89u32 => "\u{1f01}\u{3b9}",
+        0x1f82u32 | 0x1f8au32 => "\u{1f02}\u{3b9}",
+        0x1f83u32 | 0x1f8bu32 => "\u{1f03}\u{3b9}",
+        0x1f84u32 | 0x1f8cu32 => "\u{1f04}\u{3b9}",
+        0x1f85u32 | 0x1f8du32 => "\u{1f05}\u{3b9}",
+        0x1f86u32 | 0x1f8eu32 => "\u{1f06}\u{3b9}",
+        0x1f87u32 | 0x1f8fu32 => "\u{1f07}\u{3b9}",
+        0x1f90u32 | 0x1f98u32 => "\u{1f20}\u{3b9}",
+        0x1f91u32 | 0x1f99u32 => "\u{1f21}\u{3b9}",
+        0x1f92u32 | 0x1f9au32 => "\u{1f22}\u{3b9}",
+        0x1f93u32 | 0x1f9bu32 => "\u{1f23}\u{3b9}",
+        0x1f94u32 | 0x1f9cu32 => "\u{1f24}\u{3b9}",
+        0x1f95u32 | 0x1f9du32 => "\u{1f25}\u{3b9}",
+        0x1f96u32 | 0x1f9eu32 => "\u{1f26}\u{3b9}",
+        0x1f97u32 | 0x1f9fu32 => "\u{1f27}\u{3b9}",
+        0x1fa0u32 | 0x1fa8u32 => "\u{1f60}\u{3b9}",
+        0x1fa1u32 | 0x1fa9u32 => "\u{1f61}\u{3b9}",
+        0x1fa2u32 | 0x1faau32 => "\u{1f62}\u{3b9}",
+        0x1fa3u32 | 0x1fabu32 => "\u{1f63}\u{3b9}",
+        0x1fa4u32 | 0x1facu32 => "\u{1f64}\u{3b9}",
+        0x1fa5u32 | 0x1fadu32 => "\u{1f65}\u{3b9}",
+        0x1fa6u32 | 0x1faeu32 => "\u{1f66}\u{3b9}",
+        0x1fa7u32 | 0x1fafu32 => "\u{1f67}\u{3b9}",
+        0x1fb2u32 => "\u{1f70}\u{3b9}",
+        0x1fb3u32 | 0x1fbcu32 => "\u{3b1}\u{3b9}",
+        0x1fb4u32 => "\u{3ac}\u{3b9}",
+        0x1fb6u32 => "\u{3b1}\u{342}",
+        0x1fb7u32 => "\u{3b1}\u{342}\u{3b9}",
+        0x1fc2u32 => "\u{1f74}\u{3b9}",
+        0x1fc3u32 | 0x1fccu32 => "\u{3b7}\u{3b9}",
+        0x1fc4u32 => "\u{3ae}\u{3b9}",
+        0x1fc6u32 => "\u{3b7}\u{342}",
+        0x1fc7u32 => "\u{3b7}\u{342}\u{3b9}",
+        0x1fd2u32 => "\u{3b9}\u{308}\u{300}",
+        0x1fd6u32 => "\u{3b9}\u{342}",
+        0x1fd7u32 => "\u{3b9}\u{308}\u{342}",
+        0x1fe2u32 => "\u{3c5}\u{308}\u{300}",
+        0x1fe4u32 => "\u{3c1}\u{313}",
+        0x1fe6u32 => "\u{3c5}\u{342}",
+        0x1fe7u32 => "\u{3c5}\u{308}\u{342}",
+        0x1ff2u32 => "\u{1f7c}\u{3b9}",
+        0x1ff3u32 | 0x1ffcu32 => "\u{3c9}\u{3b9}",
+        0x1ff4u32 => "\u{3ce}\u{3b9}",
+        0x1ff6u32 => "\u{3c9}\u{342}",
+        0x1ff7u32 => "\u{3c9}\u{342}\u{3b9}",
+        0xfb00u32 => "\u{66}\u{66}",
+        0xfb01u32 => "\u{66}\u{69}",
+        0xfb02u32 => "\u{66}\u{6c}",
+        0xfb03u32 => "\u{66}\u{66}\u{69}",
+        0xfb04u32 => "\u{66}\u{66}\u{6c}",
+        0xfb05u32 | 0xfb06u32 => "\u{73}\u{74}",
+        0xfb13u32 => "\u{574}\u{576}",
+        0xfb14u32 => "\u{574}\u{565}",
+        0xfb15u32 => "\u{574}\u{56b}",
+        0xfb16u32 => "\u{57e}\u{576}",
+        0xfb17u32 => "\u{574}\u{56d}",
+        _ => "",
+    }
+}
+
+/// A text with its case folded away.
+pub fn text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        // Nearly all of a transcript is ASCII.
+        if c < 128u8 { out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }); i = i + 1; continue }
+        let d = std.text.decode_char(s, i)
+        let folded = many(d.c)
+        if folded == "" { out.push_scalar(std.text.fold_char(d.c)) } else { out.push_str(folded) }
+        i = i + d.len
+    }
+    out.to_str() ?? ""
+}

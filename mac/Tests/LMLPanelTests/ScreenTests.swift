@@ -172,7 +172,7 @@ struct ScreenTests {
         #expect(content.heldUntil == nil)
     }
 
-    @Test func aCallHeldInCaseItComesBackSaysWhenItFiles() {
+    @Test func aCallThatMayComeBackSaysItWouldContinue() {
         var snapshot = RecorderSnapshot(phase: .ended, sid: sid, title: "Sync with Dana", startedAt: at("15:00:26"),
                                         feed: FeedBuilder.feed(at: at("16:40")))
         snapshot.heldUntil = at("16:53")

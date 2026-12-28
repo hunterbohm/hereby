@@ -1,7 +1,9 @@
-# Standard CI (land-pr's ci-template). Branch protection, where the plan allows it, requires
-# ci-ok (this file's summary job) and sol-review (posted by review-pr on AGREE).
+# Standard CI (land-pr's ci-template) without its two helper jobs, `changes` and `ci-ok`. Each waited in line for a
+# machine of its own to do a few seconds of work: a quarter of the time to a green run, and more on a busy day. The
+# trigger's path filter does what `changes` did, and land-pr and Deploy Bot judge the whole run, so no gate read ci-ok.
+# If branch protection is ever turned on, require `mini` and `mac`.
 #
-# Runner: each Linux job here (changes, mini, ci-ok) asks the CI front door (homelab fleet/ci-dispatch) for a
+# Runner: the Linux job (mini) asks the CI front door (homelab fleet/ci-dispatch) for a
 # machine of its own, labelled with the run id and the job id, sized from that job's earlier runs. The label's
 # prefix is written in two pieces ('hun', 'ter') on purpose: mini/tests/test_no_personal.py bans the owner's name
 # in any tracked file, since this repo has a public copy. GitHub-hosted runners refuse jobs on private repos
@@ -12,11 +14,14 @@
 # MAC_RUNS_ON (a runner on the Mac mini registered to this repo only). Fork PRs never reach it:
 # the job skips them here, and since a fork can edit this file, the runner's own job-started hook
 # (guard-forks.sh in its folder on the mini, outside this repo) refuses any fork PR job too.
-# Checkout cleans the workspace, ignored build files included, so every run builds fresh.
+# Checkout cleans the workspace, ignored build files included, so every run compiles Hereby and its dependencies from
+# nothing. Only Apple's own compiled modules are kept between runs (see the mac job).
 name: CI
 
 on:
   pull_request:
+    # A pull request that changes only documentation gets no run. Every push to main does.
+    paths: ['**', '!**/*.md', '!docs/**', '!LICENSE*', '.github/**']
   push:
     branches: [main]
 
@@ -26,31 +31,9 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
-  changes:
-    runs-on: ${{ fromJSON((github.event.pull_request.head.repo.fork && '"ubuntu-latest"') || (github.event.repository.private && format('["self-hosted","{1}{2}-ci-{0}-changes"]', github.run_id, 'hun', 'ter')) || '"ubuntu-latest"') }}
-    timeout-minutes: 5
-    outputs:
-      code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
-        id: filter
-        with:
-          # A file counts as code unless it is documentation.
-          predicate-quantifier: every
-          filters: |
-            code:
-              - '**'
-              - '!**/*.md'
-              - '!docs/**'
-              - '!LICENSE*'
-
   mini:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON((github.event.pull_request.head.repo.fork && '"ubuntu-latest"') || (github.event.repository.private && format('["self-hosted","{1}{2}-ci-{0}-mini"]', github.run_id, 'hun', 'ter')) || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
@@ -64,13 +47,46 @@ jobs:
       - name: Bot tests (whiteboard edits, board room, layout, spoken commands, the bot's room link)
         run: node --test bot/test/*.test.mjs bot/container/*.test.mjs
 
+  # The helpers' Blood port (blood/) against the Python it is a port of: the same tests, then random comparisons.
+  blood:
+    runs-on: ${{ fromJSON((github.event.pull_request.head.repo.fork && '"ubuntu-latest"') || (github.event.repository.private && format('["self-hosted","{1}{2}-ci-{0}-blood"]', github.run_id, 'hun', 'ter')) || '"ubuntu-latest"') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - uses: ./.github/actions/setup-blood
+      - name: Build
+        run: blood/scripts/build
+      - name: Compare with Python
+        run: blood/scripts/compare
+
   mac:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && !github.event.pull_request.head.repo.fork && vars.MAC_RUNS_ON != ''
+    if: ${{ !github.event.pull_request.head.repo.fork && vars.MAC_RUNS_ON != '' }}
     runs-on: ${{ fromJSON(vars.MAC_RUNS_ON || '"macos-latest"') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2  # the iPhone step compares with the commit before
+      # The Command Line Tools ship no compiled copy of Apple's Swift, Foundation and SwiftUI modules, so a wiped checkout
+      # made every run compile them four times: for each package's manifest and again for its build. These folders hold only
+      # those, so they live outside the checkout and are linked in. The compiler rebuilds any that is missing or older than
+      # its source. A new toolchain or SDK starts an empty folder and drops the old one; so does passing 1 GB.
+      # To rule them out of a red run, rerun it with debug logging (gh run rerun RUN --debug): that empties them first.
+      - name: Keep Apple's compiled modules
+        run: |
+          kept="$RUNNER_TOOL_CACHE/hereby-apple-modules"
+          key="$({ swift --version; cat "$(xcode-select -p)"/SDKs/*/System/Library/CoreServices/SystemVersion.plist; } 2>/dev/null | shasum | cut -c1-12)"
+          mkdir -p "$kept"
+          if [[ -n "${RUNNER_DEBUG:-}" || "$(du -sm "$kept" | cut -f1)" -gt 1000 ]]; then rm -rf "$kept"; fi
+          mkdir -p "$kept/$key"
+          find "$kept" -mindepth 1 -maxdepth 1 ! -name "$key" -exec rm -rf {} +
+          for package in mac import ios/HerebyCore; do
+            mkdir -p "$kept/$key/$package/manifest" "$kept/$key/$package/build" "$package/.cache" "$package/.build/out"
+            ln -s "$kept/$key/$package/manifest" "$package/.cache/swift"
+            ln -s "$kept/$key/$package/build" "$package/.build/out/SDKExplicitPrecompiledModules"
+          done
+          du -sh "$kept/$key"/*/*
       # The Mac mini runs other work too, so tests yield to it.
       - name: Mac app tests
         env:
@@ -80,20 +96,16 @@ jobs:
         run: nice -n 10 mac/scripts/test.sh
       - name: iPhone importer tests
         run: nice -n 10 import/scripts/test.sh
+      # The part of the iPhone app that needs no iPhone. The app itself needs Xcode, which this Mac does not have.
+      - name: iPhone core tests
+        run: |
+          if git diff --quiet HEAD^ -- ios/HerebyCore mac/scripts/test.sh .github/workflows/ci.yml; then
+            echo "HerebyCore did not change; skipping."
+          else
+            PACKAGE_DIR="$PWD/ios/HerebyCore" nice -n 10 mac/scripts/test.sh
+          fi
       - name: Build script tests
         run: nice -n 10 sh mini/run_tests.sh mini/tests/test_build_app.py mini/tests/test_release.py mini/tests/test_migrate_names.py
-
-  ci-ok:
-    if: always()
-    needs: [changes, mini, mac]
-    runs-on: ${{ fromJSON((github.event.pull_request.head.repo.fork && '"ubuntu-latest"') || (github.event.repository.private && format('["self-hosted","{1}{2}-ci-{0}-ci-ok"]', github.run_id, 'hun', 'ter')) || '"ubuntu-latest"') }}
-    timeout-minutes: 2
-    steps:
-      # Passes when every job passed or was skipped by its filter; fails on failure or cancel.
-      - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "job results: $RESULTS"
-          for result in $RESULTS; do
-            case "$result" in success|skipped) ;; *) exit 1 ;; esac
-          done
+      # The mini has the pinned Blood already; its build stops on any other version.
+      - name: Blood helpers on macOS
+        run: nice -n 10 blood/scripts/build && nice -n 10 blood/scripts/compare mac

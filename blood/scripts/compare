@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Runs the ported commands' tests on the Blood program, then the random comparisons with Python, a few at a time. `mac` runs
+# the ones for what macOS does differently: processes, locks, signals and requests. Needs a build and uv.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+export HEREBY_HELPERS="$PWD/build/hereby-helpers"
+[ -x "$HEREBY_HELPERS" ] || { echo "scripts/compare: run scripts/build first" >&2; exit 1; }
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+# uv's own 3.12, since argparse words an error differently in older patch releases.
+py() { uv run -q --no-project --managed-python --python 3.12 python "$@"; }
+rows() { local name=$1; shift; py "bench/$name.py" "$@" > "$out/$name.jsonl" && "$HEREBY_HELPERS" selftest "$out/$name.jsonl"; }
+# note_cases needs a Python that reads 24:00.
+notes() { uv run -q --no-project --managed-python --python 3.14 python bench/note_cases.py 3000 > "$out/notes.jsonl" && "$HEREBY_HELPERS" selftest "$out/notes.jsonl"; }
+# A job looks for `hermes` and `hereby` in /usr/local/bin first, and jobs.py will not run beside real ones. Where there are any,
+# as on some CI machines, it runs with that folder empty, for itself only.
+jobs() {
+    if [ "$(uname)" = Linux ] && { [ -e /usr/local/bin/hermes ] || [ -e /usr/local/bin/hereby ]; }; then
+        sudo -n unshare -m sh -c 'mount -t tmpfs tmpfs /usr/local/bin && exec setpriv --reuid "$1" --regid "$2" --init-groups env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" uv run -q --no-project --managed-python --python 3.12 python bench/jobs.py parity 80' \
+            sh "$(id -u)" "$(id -g)" "$HOME" "$PATH" "${UV_CACHE_DIR:-$HOME/.cache/uv}"
+    else py bench/jobs.py parity 80; fi
+}
+# Everything Python is timed against its own limits, so few run at once.
+lane() {
+    local check name
+    for check in "$@"; do
+        name=${check//[^a-zA-Z0-9]/_}
+        if eval "$check" > "$out/$name.log" 2>&1; then echo "ok    $check: $(tail -n 1 "$out/$name.log" | cut -c1-160)"
+        else echo "WRONG $check"; tail -n 40 "$out/$name.log" | cut -c1-600; touch "$out/wrong"; fi
+    done
+}
+if [ "${1:-}" = mac ]; then
+    lane 'py bench/receive.py parity 60' 'py bench/meetings.py parity 80' 'py bench/web.py' &
+    lane 'py bench/supervise.py' 'py bench/answers.py parity 60' 'py bench/answers.py limits 0' 'py bench/brief.py parity 30' &
+else
+    lane 'sh ../mini/run_tests.sh' &
+    wait
+    lane 'py bench/receive.py parity 120' 'py bench/meetings.py parity 150' 'py bench/web.py' 'notes' 'rows patterns 40' 'rows boards 700' 'py bench/brief.py parity 60' &
+    lane 'py bench/answers.py parity 150' 'py bench/answers.py limits 0' 'py bench/supervise.py' 'py bench/phone_feed.py parity 80' 'py bench/brain.py commands 40' 'jobs' 'py bench/auto_update.py parity 60' 'py bench/bot.py parity 30' &
+fi
+wait
+[ ! -e "$out/wrong" ]

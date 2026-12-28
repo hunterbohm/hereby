@@ -137,10 +137,12 @@ jobs:
             exit 0
           fi
 
+          # Docs and tests never reach the Worker or its container, so changing only them deploys nothing.
+          shipped=(bot/ ':!bot/*.md' ':!bot/.gitignore' ':!bot/test/' ':!bot/*.test.mjs')
           if [ -n "$live_commit" ] && git cat-file -e "${live_commit}^{commit}" 2>/dev/null; then
-            changed=$(git diff --name-only "$live_commit".."$COMMIT" -- bot/ ':!bot/**/*.md' ':!bot/.gitignore')
+            changed=$(git diff --name-only "$live_commit".."$COMMIT" -- "${shipped[@]}")
           else
-            changed=$(git diff-tree --no-commit-id --name-only -r "$COMMIT" -- bot/ ':!bot/**/*.md' ':!bot/.gitignore')
+            changed=$(git diff-tree --no-commit-id --name-only -r "$COMMIT" -- "${shipped[@]}")
           fi
 
           if [ -z "$changed" ]; then

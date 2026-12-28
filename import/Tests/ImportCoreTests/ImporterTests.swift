@@ -286,4 +286,14 @@ struct ImporterTests {
         #expect(arguments.contains("BatchMode=yes"))
         #expect(arguments.contains("ControlPath=\"/tmp/x y/ssh-mini\""))
     }
+
+    @Test func aLongHostStillGetsASocketPathThatSshCanOpen() {
+        let root = "/Users/a-twenty-letter-name/Library/Application Support/Hereby/imports/"
+        let hosts = ["mini", "studio.tail0a1b2c.ts.net", "someone@studio-in-the-office.tail0a1b2c.ts.net", "someone@studio-in-the-office.tail0a1b2d.ts.net"]
+        let names = hosts.map { Mini(host: $0).controlName }
+        #expect(names.allSatisfy { (root + $0).utf8.count <= 86 })
+        #expect(names.first == "ssh-mini" && Set(names).count == hosts.count)
+        // A short host that looks like a hash never shares the socket of the host with that hash.
+        #expect(Mini(host: "1a2b3c4d").controlName != "ssh-1a2b3c4d")
+    }
 }

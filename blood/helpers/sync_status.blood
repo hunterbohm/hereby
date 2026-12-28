@@ -1,0 +1,42 @@
+/// `live-meeting-sync-status`: takes the Mac's heartbeat on stdin and answers with the schedule and the status feed.
+namespace helpers.sync_status
+
+/// The heartbeat's own fields, when it has the expected shape.
+fn heartbeat(bytes: [u8]) -> Option<helpers.json.Obj> {
+    let v = std.json.Value.parse_bytes(bytes) ?? return .None
+    let _ = helpers.moment.at(v, "at")?
+    let _ = helpers.json.str_at(v, "app_version")?
+    let state = helpers.json.str_at(v, "state")?
+    if !(state == "idle" || state == "armed" || state == "recording" || state == "paused") { return .None }
+    let sid = v.get_view("sid")?
+    if !(sid.is_null() || sid.is_str()) || !v.get_view("mic_ok")?.is_bool() || !v.get_view("audio_ok")?.is_bool() { return .None }
+    let o = helpers.json.Obj.new()
+    for key in ["at", "app_version", "state", "sid", "mic_ok", "audio_ok"] { o.put(key, helpers.json.at(v, key)) }
+    .Some(move o)
+}
+
+pub fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut bytes)? > 0 { }
+        let read = heartbeat(bytes.view_of())
+        let .Some(beat) = move read else { std.sys.Stdio.eprintln("Heartbeat is not JSON of the expected shape."); return 2 }
+        let root = helpers.root.path()?
+        let now = helpers.moment.now()
+        beat.text("received_at", now.stamp())
+        helpers.files.replace("$root/heartbeat.json", helpers.json.encode(beat.done()).view_of())?
+        let feed = helpers.status.feed(helpers.status.sources(root, now)?)
+        helpers.files.replace("$root/status.json", helpers.json.encode(feed).view_of())?
+        let schedule = helpers.json.read("$root/schedule.json")
+        let o = helpers.json.Obj.new()
+        o.put("schedule", if schedule.is_object() { move schedule } else { helpers.json.empty() })
+        o.put("status", feed)
+        let out = helpers.json.encode(o.done())
+        out.push_str("\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("live-meeting-sync-status: $path: ${std.sys.IoKind.message(kind)}"); 1 },
+        helpers.settings.Wrong { message } => { std.sys.Stdio.eprintln("live-meeting-sync-status: $message"); 1 },
+    }
+}

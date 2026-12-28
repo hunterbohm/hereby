@@ -1,0 +1,431 @@
+/// `live_meeting_brief.py`, which runs every few minutes: the schedule of the coming day, a brief for each meeting about to
+/// start, and the end of what is older than `retention_days`.
+namespace helpers.brief
+
+const MAX_BYTES: u64 = 12_000
+const LOOKAHEAD_MIN: i64 = 7 * 24 * 60
+const EMAILS: u64 = 8
+const EMAIL_DAYS: i64 = 14
+const SECOND: i64 = 1_000_000
+const DAY_US: i64 = 86_400_000_000
+/// The year 10000, which Python has no date for, in milliseconds.
+const TOO_LATE: i64 = 253_402_300_800_000
+/// How long before its start a meeting gets its brief, and how long after its end it stays in the schedule.
+const SOON_S: i64 = 600
+
+/// Days since 1970 where the moment was written.
+fn day_number(m: helpers.moment.Moment) -> i64 { helpers.moment.floor_div(m.us + m.offset * SECOND, DAY_US) }
+
+/// An event as the calendar has it now, with its member in schedule.json and its number for the collector.
+pub struct Event { invite: helpers.vault.Invite, pub value: std.json.Value, entry: u64 }
+
+/// A member as Python prints it.
+fn Event.shows(e: Event, key: str) -> str { helpers.json.python(helpers.json.at(e.value, key)) }
+
+fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+/// `str(value or '')`.
+fn text_or_empty(v: std.json.Value, key: str) -> str { if helpers.json.is_on(v, key) { helpers.json.python(helpers.json.at(v, key)) } else { "" } }
+
+/// Where the call is: the calendar's own link, else a video link of its conference, else a known one in its location.
+fn meeting_url(raw: std.json.Value) -> std.json.Value {
+    let hangout = text_or_empty(raw, "hangoutLink")
+    if is_web(hangout) { return helpers.json.text(hangout) }
+    if helpers.json.at(helpers.json.at(raw, "conferenceData"), "entryPoints") is .List { items } {
+        for i in 0..items.len() {
+            let uri = text_or_empty(items.get(i), "uri")
+            if is_web(uri) && helpers.json.str_at(items.get(i), "entryPointType") == .Some("video") { return helpers.json.text(uri) }
+        }
+    }
+    let place = text_or_empty(raw, "location")
+    let host = helpers.pattern.of("(?:^|\\.)(?:zoom\\.us|meet\\.google\\.com|teams\\.microsoft\\.com|teams\\.live\\.com)$$", "i")
+    for f in helpers.pattern.of("https?://([^/?#:\\s<>\"]+)[^\\s<>\"]*", "").all(place) {
+        if host.is_in(f.get(place, 1) ?? "") { return helpers.json.text(f.text(place)) }
+    }
+    .Null
+}
+
+/// How many are invited besides the user, rooms, and who declined: the voices the other side of the call should have.
+fn others(attendees: Vec<std.json.Value>, emails: Vec<str>) -> i64 {
+    let n = 0i64
+    for a in attendees {
+        let email = helpers.fold.text(text_or_empty(a, "email"))
+        let out = helpers.json.is_on(a, "self") || emails.contains(email) || email.ends_with("@resource.calendar.google.com")
+            || std.text.lower(text_or_empty(a, "response")) == "declined"
+        if !out { n = n + 1 }
+    }
+    n
+}
+
+/// The collector's key when it may name a file and is the event's own, else a digest of it.
+fn storage_key(key: str, has_id: bool) -> str {
+    if has_id && helpers.root.is_safe_key(key) { key.clone() } else { std.enc.hex_str(std.crypto.sha256(key)) }
+}
+
+/// The first of two members that says something, or the second.
+fn first_of(v: std.json.Value, a: str, b: str) -> std.json.Value { if helpers.json.is_on(v, a) { helpers.json.at(v, a) } else { v.get(b) ?? helpers.json.text("") } }
+
+/// The calendar's events, each once: two calendars may hold the same one.
+pub fn events_of(entries: Vec<helpers.calendar.Entry>, emails: Vec<str>) -> Vec<Event> fails { helpers.json.Broken } {
+    let seen: Vec<str> = []
+    let out: Vec<Event> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let name = if helpers.json.is_on(e.raw, "iCalUID") { helpers.json.at(e.raw, "iCalUID") } else { first_of(e.raw, "id", "summary") }
+        let same = "${e.start} ${helpers.json.encode(name).to_str() ?? ""}"
+        if seen.contains(same) { continue }
+        seen.push(same)
+        let title = first_of(e.raw, "summary", "title")
+        let has_id = helpers.json.is_on(e.raw, "id") || helpers.json.is_on(e.raw, "iCalUID")
+        let o = helpers.json.Obj.new()
+        o.text("key", storage_key(e.key, has_id))
+        o.text("start", e.start)
+        o.text("end", e.end)
+        o.put("has_conference", helpers.json.flag(helpers.json.is_on(e.raw, "hangoutLink") || helpers.json.is_on(e.raw, "conferenceData")))
+        o.put("attendee_count", helpers.json.number(e.attendees.len().to_i64()))
+        o.put("others", helpers.json.number(others(e.attendees, emails)))
+        o.put("title", title.clone())
+        o.put("meeting_url", meeting_url(e.raw))
+        o.put("event_id", if helpers.json.is_on(e.raw, "id") { helpers.json.at(e.raw, "id") } else { .Null })
+        let start = helpers.moment.of(helpers.json.text(e.start))?
+        out.push(Event { invite: helpers.vault.Invite { raw: e.raw.clone(), attendees: e.attendees.clone(), title, start }, value: o.done(), entry: i })
+    }
+    move out
+}
+
+/// The day a mail thread is from, as days since 1970. Gmail gives seconds or milliseconds.
+fn email_day(v: std.json.Value, now: helpers.moment.Moment) -> Option<(i64, str)> {
+    let said = helpers.json.python(v)
+    let n = std.num.parse_i64(said) ?? TOO_LATE
+    let at: Option<helpers.moment.Moment> = if helpers.pattern.of("\\d+", "").covers(said).is_some() && n < TOO_LATE {
+        .Some(helpers.moment.Moment { us: if n > 100_000_000_000 { n * 1000 } else { n * SECOND }, offset: now.offset })
+    } else { helpers.moment.parse(said) }
+    let m = if at is .Some(read) { read } else { helpers.moment.parse("${helpers.notes.first(said, 10)}T00:00:00+00:00")? }
+    .Some((day_number(m), m.day()))
+}
+
+fn need_text(v: std.json.Value, key: str) -> str fails { helpers.json.Broken } {
+    let found = helpers.json.seek(v, key)?
+    if found.is_null() && v.get_view(key).is_none() { return "" }
+    found.as_str() ?? fail helpers.json.Broken { kind: "TypeError" }
+}
+
+/// The bytes of these blocks with an empty line between them.
+fn size(blocks: Vec<str>) -> u64 {
+    let n = 0u64
+    for b in blocks { n = n + b.len() + 2 }
+    if n > 0 { n - 2 } else { 0 }
+}
+
+/// A brief written elsewhere for this event, in the folder that ~/.config/live-meeting/config.json may name.
+fn shared_brief(key: str) -> str needs { std.sys.Env, std.sys.Fs } fails { helpers.json.Broken } {
+    let set = helpers.json.at(helpers.json.read("${std.sys.home_dir() ?? "/"}/.config/live-meeting/config.json"), "shared_briefs_dir")
+    if !helpers.json.is_truthy(set) { return "" }
+    let dir = set.as_str() ?? fail helpers.json.Broken { kind: "TypeError" }
+    helpers.notes.read("${helpers.settings.expand_home(dir)}/$key.md")
+}
+
+/// The mail about the event from the last two weeks, each thread a dated record.
+fn emails(threads: Vec<std.json.Value>, now: helpers.moment.Moment) -> Vec<str> fails { helpers.json.Broken } {
+    let out: Vec<str> = []
+    for t in threads {
+        let .Some(found) = email_day(helpers.json.seek(t, "date")?, now) else { continue }
+        let (day, date) = found
+        let age = day_number(now) - day
+        if age < 0 || age > EMAIL_DAYS { continue }
+        let account = if t.get_view("account").is_some() { helpers.json.python(helpers.json.at(t, "account")) } else { "" }
+        let id = if t.get_view("id").is_some() { helpers.json.python(helpers.json.at(t, "id")) } else { "${out.len()}" }
+        out.push(helpers.records.Record { source: "email:$account:$id", date, text: "${need_text(t, "subject")?}\n${need_text(t, "snippet")?}", kind: "email", due: "" }.render())
+        if out.len() == EMAILS { break }
+    }
+    move out
+}
+
+fn build(event: Event, mut calendar: helpers.calendar.Calendar, now: helpers.moment.Moment, context: helpers.vault.Context) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { helpers.json.Broken, helpers.calendar.Unread }
+{
+    let who: Vec<str> = []
+    for a in event.invite.attendees { who.push("${need_text(a, "name")?} <${need_text(a, "email")?}>") }
+    let blocks: Vec<str> = ["# ${event.shows("title")}\n${event.shows("start")} to ${event.shows("end")}\n${std.text.join(who, "\n")}"]
+    for p in context.people { blocks.push(p.clone()) }
+    for p in context.projects { blocks.push(p.clone()) }
+    for r in context.records { blocks.push(r.render()) }
+    let shared = shared_brief(event.shows("key"))?
+    if shared != "" {
+        blocks.push(shared.clone())
+        let front = helpers.notes.front_matter(shared)
+        let date = helpers.notes.first(front.text("date"), 10)
+        let promised = helpers.notes.section_of(front.body, ["Commitments", "Your open commitments"])
+        if promised != "" && helpers.pattern.of("\\d{4}-\\d{2}-\\d{2}", "").covers(date).is_some() {
+            blocks.push(helpers.records.Record { source: "shared:commitments", date, text: promised, kind: "commitment", due: "" }.render())
+        }
+    }
+    let mail = emails(calendar.mail(event.entry)?, now)?
+    let own = blocks.len()
+    for m in mail { blocks.push(m.clone()) }
+    // The oldest finds go first, and the event itself never does.
+    while blocks.len() > own && size(blocks) > MAX_BYTES { let _ = try blocks.pop() }
+    while blocks.len() > 1 && size(blocks) > MAX_BYTES { let _ = try blocks.pop() }
+    let whole = std.text.join(blocks, "\n\n")
+    let end = std.num.min(whole.len(), MAX_BYTES)
+    while !whole.is_char_boundary(end) { end = end - 1 }
+    whole[0..end].clone()
+}
+
+/// Puts an event in the list, in the place of the one with its key.
+fn set(mut events: Vec<std.json.Value>, move v: std.json.Value) {
+    let key = helpers.json.str_at(v, "key")
+    let at = events.find_index { e => helpers.json.str_at(e, "key") == key }
+    if at is .Some(i) { events[i] = move v } else { events.push(move v) }
+}
+
+/// What every event in the schedule has.
+fn basics(v: std.json.Value) -> helpers.json.Obj fails { helpers.json.Broken } {
+    let o = helpers.json.Obj.new()
+    for k in ["key", "start", "end", "has_conference", "attendee_count"] { o.put(k, helpers.json.need(v, k)?) }
+    o
+}
+
+fn is_ahead(v: std.json.Value, now: helpers.moment.Moment) -> bool fails { helpers.json.Broken } {
+    helpers.events.is_meeting(v) && helpers.moment.need(v, "end")?.us > now.us
+}
+
+/// The first meeting after the coming day, for a schedule that has none.
+fn later(events: Vec<Event>, schedule: Vec<std.json.Value>, now: helpers.moment.Moment) -> Option<Event> fails { helpers.json.Broken } {
+    for v in schedule { if is_ahead(v, now)? { return .None } }
+    let best: Option<Event> = .None
+    for e in events {
+        if !is_ahead(e.value, now)? { continue }
+        let sooner = if best is .Some(b) { e.invite.start.us < b.invite.start.us || e.invite.start.us == b.invite.start.us && helpers.json.need_str(e.value, "key")? < helpers.json.need_str(b.value, "key")? } else { true }
+        if sooner { best = .Some(e.clone()) }
+    }
+    best
+}
+
+/// schedule.json when every calendar was read.
+fn payload(events: Vec<std.json.Value>, move next: Option<std.json.Value>, now: helpers.moment.Moment, days: i64) -> std.json.Value fails { helpers.json.Broken } {
+    let read: Vec<helpers.events.Event> = []
+    for v in events { read.push(helpers.events.read(v)?) }
+    let rows: Vec<std.json.Value> = []
+    for e in read {
+        let o = basics(e.value)?
+        for k in ["others", "title", "meeting_url", "event_id"] { o.put(k, helpers.json.at(e.value, k)) }
+        for k in ["vocabulary", "people"] { o.put(k, e.value.get(k) ?? helpers.json.list([])) }
+        o.text("window_start", helpers.events.window_start(e, read)?.iso())
+        rows.push(o.done())
+    }
+    let o = helpers.json.Obj.new()
+    o.put("v", helpers.json.number(1))
+    o.text("at", now.iso())
+    o.put("retention_days", helpers.json.number(days))
+    o.put("events", helpers.json.list(move rows))
+    if next is .Some(v) { o.put("next", v.clone()) }
+    o.done()
+}
+
+fn write(path: str, v: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } { helpers.files.replace(path, helpers.json.encode(v).view_of())? }
+
+/// A file's object, and an empty one when it cannot be read.
+fn object(path: str) -> std.json.Value needs { std.sys.Fs } fails { helpers.json.Broken } {
+    let v = helpers.json.read(path)
+    if v.is_null() { return helpers.json.empty() }
+    if !v.is_object() { fail helpers.json.Broken { kind: "AttributeError" } }
+    v
+}
+
+/// The schedule, then the briefs of the meetings that start in the next ten minutes.
+fn refresh(root: str, now: helpers.moment.Moment, settings: helpers.settings.Settings, mut calendar: helpers.calendar.Calendar)
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, helpers.json.Broken, helpers.calendar.Unread }
+{
+    let mine = settings.emails.clone()
+    for c in settings.calendars { mine.push(c.clone()) }
+    let events = events_of(calendar.entries, mine)?
+    let old = object("$root/schedule.json")?
+    let cached: Vec<std.json.Value> = if old.get_view("events").is_some() { helpers.json.items(helpers.json.at(old, "events"))? } else { [] }
+    let schedule: Vec<std.json.Value> = []
+    for v in cached {
+        let end = helpers.moment.need(v, "end")?
+        if end.us + SOON_S * SECOND >= now.us && (!calendar.whole || end.us <= now.us) { set(mut schedule, v.clone()) }
+    }
+    for e in mut events {
+        // An event under way keeps the start its lines were first told by.
+        if e.invite.start.us > now.us { continue }
+        let known: Option<std.json.Value> = .None
+        for v in cached { if helpers.json.str_at(v, "key") == helpers.json.str_at(e.value, "key") { known = .Some(v.clone()) } }
+        if known is .Some(v) && helpers.json.at(v, "start") == helpers.json.at(e.value, "start") && helpers.json.is_on(v, "window_start") {
+            e.value = helpers.json.with(e.value, "window_start", helpers.json.at(v, "window_start"))
+        }
+    }
+    let vault: Option<helpers.vault.Vault> = .None
+    if calendar.whole {
+        for e in mut events {
+            if e.invite.start.us > now.add_s(86_400).us { continue }
+            if vault.is_none() { vault = .Some(helpers.vault.load(settings)) }
+            let .Some(v) = vault else { continue }
+            e.value = helpers.json.with(e.value, "vocabulary", helpers.json.texts(helpers.vault.vocabulary(e.invite, v)?))
+            e.value = helpers.json.with(e.value, "people", helpers.vault.others(e.invite.attendees, v, mine, settings.domains)?)
+        }
+        for e in events { if e.invite.start.us <= now.add_s(86_400).us { set(mut schedule, e.value.clone()) } }
+        let next: Option<std.json.Value> = .None
+        if later(events, schedule, now)? is .Some(e) {
+            if vault.is_none() { vault = .Some(helpers.vault.load(settings)) }
+            let o = basics(e.value)?
+            for k in ["title", "meeting_url", "event_id"] { o.put(k, helpers.json.at(e.value, k)) }
+            if vault is .Some(v) { o.put("people", helpers.vault.others(e.invite.attendees, v, mine, settings.domains)?) }
+            next = .Some(o.done())
+        }
+        write("$root/schedule.json", payload(schedule, next, now, settings.retention_days)?)?
+    } else { write("$root/schedule.json", helpers.json.with(old, "events", helpers.json.list(move schedule)))? }
+    let prints = helpers.json.read("$root/briefs/.fingerprints.json")
+    if prints.is_null() { prints = helpers.json.empty() }
+    for e in events {
+        let left = e.invite.start.us - now.us
+        if left < 0 || left > SOON_S * SECOND || e.invite.attendees.len() < 2 { continue }
+        if !prints.is_object() { fail helpers.json.Broken { kind: "AttributeError" } }
+        let print = std.enc.hex_str(std.crypto.sha256(helpers.json.sorted(e.invite.raw, true).view_of()))
+        let key = helpers.json.need_str(e.value, "key")?
+        let path = "$root/briefs/$key.md"
+        if helpers.json.str_at(prints, key) == .Some(print.clone()) && is_there(path) { continue }
+        if vault.is_none() { vault = .Some(helpers.vault.load(settings)) }
+        let .Some(v) = vault else { continue }
+        helpers.files.replace(path, build(e, mut calendar, now, helpers.vault.context(e.invite, v)?)?)?
+        prints = helpers.json.with(prints, key, helpers.json.text(print))
+    }
+    write("$root/briefs/.fingerprints.json", prints)?
+}
+
+/// What deletes meetings, and which of them would not go: they are left for the next run and not tried twice.
+struct Sweep { root: str, stuck: Vec<str> }
+
+fn Sweep.delete(mut s: Sweep, sid: str, expired: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.stuck.contains(sid) { return }
+    let gone = helpers.root.is_safe_key(sid)
+    if gone {
+        try { let left = helpers.hermes.forget(s.root, sid, expired)?; gone = !left.waiting && left.ids.len() == 0 } catch {
+            std.sys.IoError { .. } => gone = false,
+            helpers.settings.Wrong { .. } => gone = false,
+            helpers.hermes.Failed { } => gone = false,
+        }
+    }
+    if !gone { s.stuck.push(sid.clone()) }
+}
+
+/// When a file was last written, following links.
+fn written(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    helpers.moment.floor_div(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.modified.ns, 1000)
+}
+fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+/// The names of the files in a folder that end so, without that.
+fn stems(dir: str, ending: str) -> Vec<str> needs { std.sys.Fs } {
+    [if n == ending { n.clone() } else { n[0..n.len() - ending.len()].clone() } for n in helpers.files.names(dir, "") if n.ends_with(ending)]
+}
+
+/// When a session ended, or it was last written when its meta.json does not say.
+fn ended(dir: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, helpers.json.Broken } {
+    let meta = object("$dir/meta.json")?
+    let said = helpers.json.at(meta, if helpers.json.is_on(meta, "ended_at") { "ended_at" } else { "started_at" })
+    if helpers.moment.parse(helpers.json.python(said)) is .Some(m) { m.us } else { written(dir)? }
+}
+
+/// Finishes the deletions that were begun, on every run; once a day also ends what is older than `retention_days`.
+fn maintain(root: str, now: helpers.moment.Moment, days: i64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, helpers.json.Broken }
+{
+    let today = day_number(now)
+    // Python's calendar begins 719162 days before 1970.
+    if days > today + 719_162 { fail helpers.json.Broken { kind: "OverflowError" } }
+    let cutoff = now.us - days * DAY_US
+    let state = helpers.json.read("$root/maintenance.json")
+    let sweep = Sweep { root: root.clone(), stuck: [] }
+    let theirs: Vec<str> = []
+    let gone: Vec<str> = []
+    for row in helpers.json.read_lines("$root/forgotten.jsonl") {
+        let sid = helpers.json.str_at(row, "sid") ?? ""
+        if sid == "" { continue }
+        if !gone.contains(sid) { gone.push(sid.clone()) }
+        if !helpers.json.is_on(row, "expired") && !theirs.contains(sid) { theirs.push(sid) }
+    }
+    let pending = stems("$root/deletions", ".json")
+    let begun = gone.clone()
+    for sid in pending { if !begun.contains(sid) { begun.push(sid.clone()) } }
+    begun.sort()
+    for sid in begun {
+        if !helpers.root.is_safe_key(sid) { fail helpers.json.Broken { kind: "ValueError" } }
+        if is_there("$root/sessions/$sid") || is_there("$root/hermes_map/$sid.jsonl") || pending.contains(sid) { sweep.delete(sid, gone.contains(sid) && !theirs.contains(sid)) }
+    }
+    if sweep.stuck.len() == 0 {
+        if !state.is_object() && !state.is_null() { fail helpers.json.Broken { kind: "AttributeError" } }
+        if helpers.json.str_at(state, "date") == .Some(now.day()) { return }
+    }
+    for sid in helpers.files.names("$root/sessions", "") { if ended("$root/sessions/$sid")? < cutoff { sweep.delete(sid, true) } }
+    for sid in stems("$root/hermes_map", ".jsonl") {
+        if is_there("$root/sessions/$sid") { continue }
+        let map = "$root/hermes_map/$sid.jsonl"
+        let latest: Option<i64> = .None
+        for row in helpers.json.read_lines(map) {
+            if !helpers.json.is_on(row, "at") { continue }
+            let at = helpers.moment.of(helpers.json.at(row, "at"))?.us
+            if if latest is .Some(l) { at > l } else { true } { latest = .Some(at) }
+        }
+        if (if latest is .Some(l) { l } else { written(map)? }) < cutoff { sweep.delete(sid, true) }
+    }
+    for part in ["briefs", "nudges", "queries"] {
+        for name in helpers.files.names("$root/$part", "") {
+            let path = "$root/$part/$name"
+            if helpers.files.is_file(path) && written(path)? < cutoff { std.sys.Fs.remove(path)? }
+        }
+    }
+    if sweep.stuck.len() > 0 { fail helpers.json.Broken { kind: "RuntimeError" } }
+    {
+        let held = helpers.files.lock("$root/.forgotten.lock", .Exclusive)?
+        defer std.sys.Fs.close_quiet(move held)
+        // What the user forgot stays listed for good: its note can still be filed, and would bring it back to the iPhone.
+        let kept = std.bytes.Bytes.new()
+        for row in helpers.json.read_lines("$root/forgotten.jsonl") {
+            if helpers.json.is_on(row, "expired") && helpers.moment.need(row, "at")?.us < cutoff { continue }
+            kept.push_bytes(helpers.json.ascii(row).view_of())
+            kept.push_byte(10u8)
+        }
+        helpers.files.replace("$root/forgotten.jsonl", kept.view_of())?
+    }
+    let o = helpers.json.Obj.new()
+    o.text("date", now.day())
+    write("$root/maintenance.json", o.done())?
+}
+
+/// Reads the calendar and writes what comes of it, and says what went wrong.
+fn tick(root: str, now: helpers.moment.Moment, settings: helpers.settings.Settings) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(collector) = settings.calendar_collector else { return .Some("${helpers.settings.file()}: calendar_collector must be set to read the calendar") }
+    let calendar = helpers.calendar.read(collector, settings.calendars, LOOKAHEAD_MIN) ?? return .Some(FAILED)
+    let done = true
+    try { refresh(root, now, settings, mut calendar)? } catch {
+        std.sys.IoError { .. } => done = false,
+        helpers.json.Broken { .. } => done = false,
+        helpers.calendar.Unread { .. } => done = false,
+    }
+    calendar.close()
+    if done { .None } else { .Some(FAILED) }
+}
+
+/// Nonzero, so the job counts as failing instead of "ok" while the schedule goes stale.
+const FAILED: str = "Meeting brief tick failed."
+
+pub fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let problem: Option<str> = .None
+    try {
+        let root = helpers.root.path()?
+        let now = helpers.moment.now()
+        let settings = helpers.settings.load()?
+        let held = helpers.files.lock("$root/.brief.lock", .Exclusive)?
+        defer std.sys.Fs.close_quiet(move held)
+        problem = tick(root, now, settings)
+        maintain(root, now, settings.retention_days)?
+    } catch {
+        helpers.settings.Wrong { message } => problem = .Some(message),
+        std.sys.IoError { .. } => problem = .Some(FAILED),
+        helpers.json.Broken { .. } => problem = .Some(FAILED),
+    }
+    let .Some(why) = problem else { return 0 }
+    std.sys.Stdio.eprintln(why)
+    1
+}

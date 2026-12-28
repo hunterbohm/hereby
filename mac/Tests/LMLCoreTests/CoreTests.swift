@@ -25,12 +25,27 @@ struct DetectorTests {
     @Test func testHangoverAndRejoin() {
         var d = Detector(ownPID: 100, clients: MeetingClients()); d.forceActive()
         #expect(d.update(snapshot(20, []), schedule: nil) == nil)
-        #expect(d.update(snapshot(139, []), schedule: nil) == nil)
-        #expect(d.update(snapshot(139.5, [browser]), schedule: nil) == nil)
-        #expect(d.update(snapshot(140, []), schedule: nil) == nil)
-        #expect(d.update(snapshot(260, []), schedule: nil) == .close)
+        #expect(d.update(snapshot(34, []), schedule: nil) == nil)
+        #expect(d.update(snapshot(34.5, [browser]), schedule: nil) == nil, "a headset reconnecting")
+        #expect(d.update(snapshot(35, []), schedule: nil) == nil)
+        #expect(d.update(snapshot(49.5, []), schedule: nil) == nil)
+        #expect(d.update(snapshot(50, []), schedule: nil) == .close(at(35)), "over since its audio stopped")
         d.reset()
         #expect(d.update(snapshot(261, [browser]), schedule: nil) == .arm)
+    }
+    @Test func anAppStillPlayingKeepsTheCallTwoMinutes() {
+        var d = Detector(ownPID: 100, clients: MeetingClients()); d.forceActive()
+        #expect(d.update(snapshot(0, [output]), schedule: nil) == nil, "muted, and the app let go of the mic")
+        #expect(d.update(snapshot(100, [output]), schedule: nil) == nil)
+        #expect(d.update(snapshot(105, []), schedule: nil) == nil)
+        #expect(d.update(snapshot(110, [output]), schedule: nil) == nil)
+        #expect(d.update(snapshot(119, [output]), schedule: nil) == nil)
+        #expect(d.update(snapshot(120, [output]), schedule: nil) == .close(at(120)))
+        d.forceActive()
+        #expect(d.update(snapshot(200, [output]), schedule: nil) == nil)
+        let music = ProcessRow(bundle: "com.spotify.client", output: true, pid: 8), own = ProcessRow(bundle: "us.zoom.xos", input: true, pid: 100)
+        #expect(d.update(snapshot(230, [music, own]), schedule: nil) == nil)
+        #expect(d.update(snapshot(245, [music, own]), schedule: nil) == .close(at(230)), "neither music nor Hereby itself is a call")
     }
     @Test func testCalendarOutputStartsAndHoldsExtendedMute() {
         let schedule = Schedule(generated_at: at(0), events: [CalendarEvent(key: "call", start: at(100), end: at(800))])
@@ -40,7 +55,7 @@ struct DetectorTests {
         #expect(d.update(snapshot(10, [output]), schedule: schedule) == .activate)
         #expect(d.update(snapshot(400, [output]), schedule: schedule) == nil)
         #expect(d.update(snapshot(801, [output]), schedule: schedule) == nil)
-        #expect(d.update(snapshot(921, [output]), schedule: schedule) == .close)
+        #expect(d.update(snapshot(921, [output]), schedule: schedule) == .close(at(921)))
     }
     @Test func testStaleCalendarSoloEventAndUnlistedOutputDoNotStart() {
         let stale = Schedule(generated_at: at(-901), events: [CalendarEvent(key: "call", start: at(0), end: at(100))])
@@ -301,10 +316,10 @@ struct LoopWatchTests {
 
 struct CallHoldTests {
     private let meet = "net.imput.helium.helper", zoom = "us.zoom.xos"
-    @Test func theHeldCallWaitsFiveMinutesFromWhenItEnded() {
+    @Test func theCallCanComeBackForSevenMinutes() {
         let hold = CallHold(endedAt: at(0), apps: [meet], calKeys: [])
-        #expect(!hold.expired(at: at(299)))
-        #expect(hold.expired(at: at(300)))
+        #expect(!hold.expired(at: at(419)))
+        #expect(hold.expired(at: at(420)))
     }
     @Test func theSameAppWithNoNewCalendarMeetingContinuesTheCall() {
         let adHoc = CallHold(endedAt: at(0), apps: [meet], calKeys: [])

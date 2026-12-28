@@ -1,0 +1,375 @@
+/// One pass over a call that is not over: what its bot's status means for the record, what the owner is told of it, and the
+/// start of the processes that draw its whiteboard and file its notes.
+namespace helpers.bot_call
+
+/// A finished call whose audio is smaller than this heard nothing (an Ogg header alone is a few hundred bytes).
+pub const MIN_AUDIO_BYTES: i64 = 4000
+const FILING_RESPAWNS: i64 = 6
+/// The whiteboard's own process for a call is started again at most this often if it stops.
+const BRAIN_RESTART_S: i64 = 30
+/// The bot's share error when the host lets only the host share (bot/container/zoom-ui.mjs HOST_ONLY).
+const SHARE_HOST_ONLY: str = "the host lets only the host share"
+
+/// Adds a text for the owner, once per call for each `tag`.
+fn tell(mut record: std.json.Value, tag: str, text: str, mut messages: Vec<str>) {
+    if was_told(record, tag) { return }
+    helpers.dict.push(mut record, "told", helpers.json.text(tag))
+    messages.push(text.clone())
+}
+fn was_told(record: std.json.Value, tag: str) -> bool { [helpers.dict.words(t) for t in helpers.dict.items_at(record, "told")].contains(tag) }
+
+fn said_or(v: std.json.Value, key: str, other: str) -> str { let said = helpers.dict.words_at(v, key); if said == "" { other.clone() } else { said } }
+
+// What this program starts of itself.
+
+/// Starts this program again as `bot ...`, on its own, with everything it prints in `log`.
+pub fn start(words: Vec<str>, log: str, fresh: bool) needs { std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    helpers.bot_store.empty_log(log, fresh)?
+    let me = std.sys.Process.self_path() ?? fail helpers.bot_store.other("OSError: this program cannot find itself")
+    let args: Vec<str> = ["bot"]
+    for w in words { args.push(w.clone()) }
+    let out: std.sys.Stream = .File { path: log.clone(), append: true }
+    let alone = std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: out.clone(), own_group: true, reset_sigpipe: true, detached: true }
+    let cmd = std.sys.Command { program: me.clone(), args, cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let started = try std.sys.spawn_io(cmd, alone)
+    let child = match move started { .Ok(c) => c, .Err(e) => fail helpers.bot_store.other("OSError: ${std.sys.IoKind.message(e.kind)}: '$me'") }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: kept, .. }) => std.sys.IoChild.abort(move kept),
+    }
+}
+
+/// Starts the call's whiteboard process if it is not running (it stops by itself when the call ends).
+fn drive_brain(store: helpers.bot_store.Store, mut record: std.json.Value) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let files = store.files(bot_id)
+    if !helpers.json.is_on(record, "board_token") || helpers.bot_store.is_held(files.lock("brain"))? { return }
+    let now = helpers.moment.now()
+    if helpers.json.is_on(record, "brain_started_at") && now.us < helpers.bot_store.moment(record, "brain_started_at")?.add_s(BRAIN_RESTART_S).us { return }
+    helpers.dict.set_text(mut record, "brain_started_at", now.iso())
+    start(["brain", bot_id.clone()], files.log("brain"), false)?
+}
+
+/// Starts the filer of a finished call, or tries one that failed or died again.
+fn drive_filing(store: helpers.bot_store.Store, mut record: std.json.Value) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let o = helpers.json.Obj.new()
+    for key in ["attempts", "spawned"] { o.put(key, helpers.json.number(0)) }
+    for key in ["next_at", "error"] { o.put(key, .Null) }
+    let filing = o.done()
+    helpers.dict.update(mut filing, helpers.json.at(record, "filing"))
+    helpers.dict.set(mut record, "filing", filing.clone())
+    if helpers.bot_store.is_held(store.files(bot_id).lock("filing"))? { return }
+    if helpers.json.is_on(filing, "next_at") && helpers.moment.now().us < helpers.bot_store.moment(filing, "next_at")?.us { return }
+    let spawned = helpers.dict.int_at(filing, "spawned")
+    if spawned >= FILING_RESPAWNS { fail_filing(store, mut record, said_or(filing, "error", "the filing process kept stopping"))?; return }
+    helpers.dict.set_number(mut filing, "spawned", spawned + 1)
+    helpers.dict.set(mut record, "filing", filing)
+    store.put(record)?
+    start(["file", bot_id.clone()], store.files(bot_id).log("filing"), false)?
+}
+
+/// Gives up on a call's notes. Its audio, when there is some, stays for another try by hand.
+pub fn fail_filing(store: helpers.bot_store.Store, mut record: std.json.Value, error: str) needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let audio = store.files(bot_id).audio()
+    let kept = if helpers.bot_store.exists(audio) { ". The audio is kept in $audio; `meeting-bot file $bot_id` retries." } else { "" }
+    helpers.dict.set_text(mut record, "phase", "failed")
+    helpers.dict.set_text(mut record, "error", "the notes could not be filed ($error)$kept")
+    store.put(record)?
+}
+
+// The bot's status.
+
+/// A running bot's status from the service, or null when the bot is gone. It is asked without the state lock, so the panel's
+/// commands and the whiteboard never wait on the service.
+fn fetch_status(mut app: helpers.bot_client.App, record: std.json.Value) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let got = try app.service.get("/bots/${helpers.dict.words_at(record, "bot_id")}/status")
+    match got {
+        .Ok(status) => if helpers.json.is_truthy(status) { status } else { helpers.json.empty() },
+        .Err(why) => if why.is_service() && is_gone(record, why)? { std.json.Value.Null } else { fail why },
+    }
+}
+
+/// Whether a failed request means the bot is gone: the service no longer knows it, or it is older than any bot can be. A bot
+/// leaves its call after 4 hours at most (MAX_CALL_MS, bot/container/driver.mjs), and its container then stops 20 minutes
+/// after the last request that reached it (sleepAfter, bot/src/index.js).
+pub fn is_gone(record: std.json.Value, why: helpers.bot_store.Trouble) -> bool needs { std.sys.Clock } fails { helpers.bot_store.Trouble } {
+    why.status == 404 || helpers.bot_board.is_past_lifetime(record)?
+}
+
+fn phase_of(state: str) -> Option<str> {
+    match state {
+        "signing_in" | "joining" => .Some("joining"),
+        "waiting_room" | "in_call" | "ended" | "failed" => .Some(state.clone()),
+        _ => .None,
+    }
+}
+
+/// What the status says that the owner should know at once: spoken commands, the recording or the notice in the chat stopped
+/// working.
+fn tell_status(mut record: std.json.Value, status: std.json.Value, mut messages: Vec<str>) needs { std.sys.Clock } fails { helpers.bot_store.Trouble } {
+    let name = helpers.bot_store.label(record)
+    let voice = helpers.json.at(status, "voice")
+    if voice.is_object() {
+        helpers.dict.set(mut record, "voice", voice.clone())
+        // Given up after drops, or at the per-call limit: either way spoken commands are over for this call.
+        let stopped = match helpers.dict.words_at(voice, "state") { "failed" => "stopped working", "capped" => "stopped", _ => "" }
+        if stopped != "" {
+            tell(mut record, "voice_failed", "Spoken commands $stopped in $name (${said_or(voice, "error", "no reason given")}). Typed ones in the meeting chat still work.", mut messages)
+        }
+    }
+    if helpers.dict.words_at(status, "recording") == "stopped" {
+        let when = ""
+        if helpers.json.is_on(status, "recording_stopped_at") {
+            let at = helpers.bot_store.moment(status, "recording_stopped_at")?
+            when = " at ${helpers.bot_schedule.hour(helpers.moment.Moment { us: at.us, offset: helpers.moment.now().offset })}"
+        }
+        tell(mut record, "recording_stopped", "The notetaker stopped recording $name$when (${said_or(status, "recording_error", "no reason given")}). It is still in the call, and what it recorded until then will be filed.", mut messages)
+    }
+    let notice = helpers.json.at(status, "notice")
+    if notice.is_object() {
+        let o = helpers.json.Obj.new()
+        for key in ["state", "tries", "error", "at"] { o.put(key, helpers.json.at(notice, key)) }
+        helpers.dict.set(mut record, "notice", o.done())
+        let state = helpers.dict.words_at(notice, "state")
+        if state == "failed" {
+            tell(mut record, "notice_failed", "The notetaker is in $name but could not post its recording notice in the meeting chat, so it is not recording. It tries again every minute.", mut messages)
+        } else if state == "posted" && was_told(record, "notice_failed") {
+            tell(mut record, "notice_posted", "The notetaker posted its recording notice in $name after all and is recording now.", mut messages)
+        }
+    }
+}
+
+/// Updates a running bot from the status `fetch_status` got, on a fresh read of its record under the state lock. It asks
+/// nothing of the service. True when the bot's container should be deleted once the lock is released. The chat questions to
+/// answer then go in `chats`.
+fn apply_status(store: helpers.bot_store.Store, mut record: std.json.Value, status: std.json.Value, mut messages: Vec<str>, mut chats: Vec<helpers.bot_chat.Question>) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    if status.is_null() { return lose(store, mut record, "bot_not_found")? }
+    if helpers.dict.words_at(status, "state") == "idle" {
+        // A started bot is never idle again unless its container restarted, and the recording went with it.
+        let _ = lose(store, mut record, "bot_restarted")?
+        return true
+    }
+    let .Some(state) = phase_of(helpers.dict.words_at(status, "state")) else {
+        let named = helpers.json.at(status, "state")
+        fail helpers.bot_store.Trouble { kind: .Service, status: 0, said: "The bot service is unreachable: unknown bot state ${if named is .Str { value } { "'$value'" } else if named.is_null() { "None" } else { helpers.dict.words(named) }}" }
+    }
+    let changes = helpers.json.at(status, "changes")
+    helpers.dict.set(mut record, "changes", if helpers.json.is_truthy(changes) { changes } else { helpers.json.list([]) })
+    helpers.dict.set_number(mut record, "audio_bytes", helpers.dict.int_at(status, "audio_bytes"))
+    helpers.dict.set(mut record, "error", helpers.json.at(status, "error"))
+    tell_status(mut record, status, mut messages)?
+    let all = helpers.bot_chat.new_chat(mut record, status)
+    for m in helpers.bot_chat.new_heard(mut record, status) { all.push(m.clone()) }
+    helpers.bot_chat.keep_near_misses(mut record, status)
+    helpers.dict.set_text(mut record, "phase", state)
+    let name = helpers.bot_store.label(record)
+    if state == "waiting_room" { tell(mut record, "waiting_room", "The notetaker is waiting to be admitted to $name.", mut messages) }
+    // Board commands are the whiteboard process's, which has them from the board room already; here they are only kept from
+    // being taken as questions.
+    let fresh = helpers.bot_chat.without_board(record, all)
+    let stays = state == "in_call" && !helpers.json.is_on(record, "cancel")
+    if stays { drive_brain(store, mut record)? }
+    if helpers.json.is_on(record, "board_failed") {
+        let why = helpers.dict.words_at(record, "board_failed")
+        tell(mut record, "board_failed", "The notetaker could not change the whiteboard in $name: $why", mut messages)
+    }
+    if helpers.json.is_on(record, "board_error") && helpers.json.is_on(record, "boards") {
+        let text = share_failed(record)
+        tell(mut record, "board_share", text, mut messages)
+    }
+    // Turning chat off drops the questions that were waiting.
+    if stays && helpers.bot_schedule.chat_enabled(store, record) {
+        for text in helpers.bot_chat.questions(mut record, fresh)? { chats.push(helpers.bot_chat.Question { bot_id: helpers.dict.words_at(record, "bot_id"), text: text.clone() }) }
+    } else { helpers.dict.set(mut record, "pending", helpers.json.list([])) }
+    if state == "ended" || state == "failed" { conclude(store, mut record, state)? } else { false }
+}
+
+fn was_admitted(record: std.json.Value) -> bool {
+    for c in helpers.dict.items_at(record, "changes") { if helpers.dict.words_at(c, "state") == "in_call" { return true } }
+    false
+}
+
+/// The bot is gone in the middle of the call. The audio copied here as the call went is filed like a call that stopped early;
+/// with too little of it, the call failed. True when its container should be deleted.
+fn lose(store: helpers.bot_store.Store, mut record: std.json.Value, error: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let have = audio_here(store, bot_id)
+    if was_admitted(record) && have >= MIN_AUDIO_BYTES {
+        helpers.dict.set_number(mut record, "audio_bytes", have)
+        helpers.dict.set_text(mut record, "error", "bot_lost")
+        return conclude(store, mut record, "failed")?
+    }
+    helpers.dict.set_text(mut record, "phase", "failed")
+    helpers.dict.set_text(mut record, "error", error)
+    helpers.bot_store.remove(store.files(bot_id).audio())
+    log_voice(store, mut record)?
+    false
+}
+
+/// The size of the call's audio copied here so far.
+pub fn audio_here(store: helpers.bot_store.Store, bot_id: str) -> i64 needs { std.sys.Fs } { helpers.bot_store.size("${store.files(bot_id).audio()}/call.ogg").to_i64() }
+
+/// One line per call in voice-usage.jsonl with the minutes streamed to speech-to-text, which is what it bills.
+fn log_voice(store: helpers.bot_store.Store, mut record: std.json.Value) needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let voice = helpers.json.at(record, "voice")
+    let state = helpers.json.at(voice, "state")
+    if helpers.json.is_on(record, "voice_logged") || !helpers.dict.has(voice, "state") || helpers.dict.words(state) == "off" { return }
+    helpers.dict.set_flag(mut record, "voice_logged", true)
+    // The bot id says which call; the title would be one more copy of the meeting's name to forget.
+    let line = helpers.json.Obj.new()
+    line.put("bot_id", helpers.json.at(record, "bot_id"))
+    line.put("created_at", helpers.json.at(record, "created_at"))
+    line.text("ended_at", helpers.moment.now().iso())
+    line.put("minutes", helpers.bot_schedule.voice_minutes(record))
+    line.put("state", state)
+    helpers.bot_store.append_line("${store.root}/voice-usage.jsonl", line.done())?
+}
+
+/// The call is over: file what the bot heard, or give up when it heard nothing. It asks nothing of the service (the room is
+/// closed after the state lock is released): true when the bot's container should then be deleted.
+fn conclude(store: helpers.bot_store.Store, mut record: std.json.Value, state: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    log_voice(store, mut record)?
+    let files = store.files(helpers.dict.words_at(record, "bot_id"))
+    helpers.dict.set_text(mut record, "ended_at", helpers.moment.now().iso())
+    helpers.dict.set_flag(mut record, "presenting", false)
+    if helpers.json.is_on(record, "boards") { helpers.dict.set_text(mut record, "boards_dir", files.boards()) }
+    let error = helpers.json.at(record, "error")
+    let own = state == "failed" && helpers.json.is_truthy(error)
+    let admitted = was_admitted(record)
+    if !admitted || helpers.dict.int_at(record, "audio_bytes") < MIN_AUDIO_BYTES {
+        helpers.dict.set_text(mut record, "phase", "failed")
+        // Too little audio to file; what was copied here during the call goes too.
+        helpers.bot_store.remove(files.audio())
+        // A bot that never got its notice into the chat never recorded.
+        let notice = helpers.json.at(helpers.json.at(record, "notice"), "state")
+        let is_untold = !notice.is_null() && helpers.dict.words(notice) != "posted"
+        if !own { helpers.dict.set_text(mut record, "error", if !admitted { "it never got into the call" } else if is_untold { "notice_failed" } else { "it recorded no audio" }) }
+        return true
+    }
+    helpers.dict.set_text(mut record, "phase", "ended")
+    helpers.dict.set(mut record, "call_error", if state == "failed" { error } else { .Null })
+    false
+}
+
+// What the owner is told.
+
+/// Told once, when the bot drew a board but could not show it. A host who lets only the host share is told apart, with what
+/// the host changes (Zoom's app and its browser version put it in different places; the browser's was checked in a test call
+/// on 2026-11-22), since nobody in the call can tell why the board is missing.
+fn share_failed(record: std.json.Value) -> str {
+    let name = helpers.bot_store.label(record)
+    let why = helpers.dict.words_at(record, "board_error")
+    if why == SHARE_HOST_ONLY {
+        return "The notetaker drew a whiteboard in $name but could not show it: the host lets only the host share. The host clicks the arrow next to Share, then in the Zoom app Advanced sharing options and Who can share? All participants, or in a browser Host tools for share and turn on Share screen. The notetaker tries again by itself every 30 seconds for 10 minutes."
+    }
+    "The notetaker drew a whiteboard in $name but could not show it: $why."
+}
+
+/// Tells the owner how a call ended.
+pub fn announce(mut record: std.json.Value, mut messages: Vec<str>) {
+    let name = helpers.bot_store.label(record)
+    let count = helpers.dict.items_at(record, "boards").len()
+    let boards = if count == 1 { "its whiteboard" } else { "its $count whiteboards" }
+    let kept = "I${boards[1..boards.len()]} ${if count == 1 { "is" } else { "are" }} kept in"
+    let dir = helpers.json.at(record, "boards_dir")
+    let phase = helpers.bot_store.phase(record)
+    if phase == "failed" {
+        let where_kept = if count > 0 && helpers.json.is_truthy(dir) { " $kept ${helpers.dict.words(dir)}." } else { "" }
+        let why = helpers.bot_schedule.reason(helpers.dict.words_at(record, "error"))
+        tell(mut record, "failed", "The notetaker could not record $name: $why.$where_kept", mut messages)
+    } else if phase == "ended" && helpers.json.is_on(record, "call_error") {
+        let why = helpers.bot_schedule.reason(helpers.dict.words_at(record, "call_error"))
+        tell(mut record, "stopped", "The notetaker stopped early in $name: $why. Filing what it heard.", mut messages)
+    } else if phase == "filed" {
+        let outcome = helpers.dict.words_at(record, "outcome")
+        let text = match outcome {
+            "filed" => "Notes for $name are being filed${if count > 0 { ", with $boards" } else { "" }}.",
+            "mac" => "Hereby already recorded $name, so Hermes made no second note. It kept the meeting chat${if count > 0 { " and added $boards to that recording" } else { "" }}.",
+            "silent" => "Nobody spoke in $name, so there are no notes to file.${if count > 0 { " $kept ${if dir.is_null() { "None" } else { helpers.dict.words(dir) }}." } else { "" }}",
+            _ => "",
+        }
+        if text != "" { tell(mut record, "filed", text, mut messages) }
+        if outcome == "filed" || outcome == "mac" { tell_board_check(mut record, mut messages) }
+    }
+}
+
+fn quoted(titles: Vec<std.json.Value>) -> str {
+    let names = ["\"${helpers.dict.words(t)}\"" for t in titles]
+    let last = names.len() - 1
+    if last == 0 { names[0].clone() } else { "${std.text.join(names.slice(0, last), ", ")} and ${names[last]}" }
+}
+
+/// What filing found when it checked the kept whiteboards against the room's final boards.
+fn tell_board_check(mut record: std.json.Value, mut messages: Vec<str>) {
+    let name = helpers.bot_store.label(record)
+    let older = helpers.dict.items_at(record, "boards_older")
+    let missing = helpers.dict.items_at(record, "boards_missing")
+    if older.len() > 0 {
+        let text = if older.len() == 1 { "The picture of whiteboard ${quoted(older)} in $name shows it before its last change. The notes have its final text." }
+            else { "The pictures of whiteboards ${quoted(older)} in $name show them before their last change. The notes have their final text." }
+        tell(mut record, "boards_older", text, mut messages)
+    }
+    if missing.len() > 0 {
+        let what = if missing.len() == 1 { "Whiteboard ${quoted(missing)} in $name has no picture, so it is" } else { "Whiteboards ${quoted(missing)} in $name have no picture, so they are" }
+        let final = helpers.json.at(record, "boards_final")
+        tell(mut record, "boards_missing", "$what not in the notes. The final version is kept in ${if final.is_null() { "None" } else { helpers.dict.words(final) }}.", mut messages)
+    }
+    if helpers.json.is_on(record, "boards_unchecked") {
+        tell(mut record, "boards_unchecked", "Hermes could not read the final whiteboards of $name, so a change made in the call's last seconds may be missing from the notes.", mut messages)
+    }
+}
+
+// The pass.
+
+/// One pass over a call that is not over. The service is only asked with the state lock released, so the panel's commands and
+/// the whiteboard never wait on it: the status is fetched, then applied to a fresh read of the record under the lock; leaving,
+/// cancelling, deleting and closing the room run after it, and what they did is kept under the lock again. Call it without the
+/// state lock held.
+pub fn advance(mut app: helpers.bot_client.App, bot_id: str, mut messages: Vec<str>, mut problems: Vec<str>, mut chats: Vec<helpers.bot_chat.Question>)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let record = app.store.bot(bot_id)
+    let went = try step(mut app, bot_id, mut record, mut messages, mut chats)
+    if went is .Err(why) { problems.push("${helpers.bot_store.label(record)}: ${why.said}") }
+}
+
+fn step(mut app: helpers.bot_client.App, bot_id: str, mut record: std.json.Value, mut messages: Vec<str>, mut chats: Vec<helpers.bot_chat.Question>)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let leaves = false
+    let cancels = false
+    let deletes = false
+    if helpers.bot_store.is_active(record) {
+        let status = fetch_status(mut app, record)?
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        record = app.store.bot(bot_id)
+        if helpers.bot_store.is_active(record) { deletes = apply_status(app.store, mut record, status, mut messages, mut chats)? }
+        // Removed during the call: it leaves, and what it recorded so far is filed like any finished call.
+        let removed = helpers.json.is_on(record, "cancel")
+        leaves = removed && helpers.bot_store.phase(record) == "in_call"
+        cancels = removed && helpers.bot_store.is_active(record) && !leaves
+        app.store.put(record)?
+    }
+    if leaves { let _ = app.service.call("POST", "/bots/$bot_id/leave", .Null)? } else if cancels { helpers.bot_schedule.cancel_bot(mut app, record)? }
+    if deletes {
+        let gone = try helpers.bot_schedule.delete_bot(mut app, record)
+        if gone is .Err(why) && !why.is_service() { fail why.clone() }
+    }
+    let closed: std.json.Value = if cancels || !helpers.bot_store.is_active(record) { helpers.bot_board.close_room(app, record)? } else { .Null }
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    record = app.store.bot(bot_id)
+    if leaves { helpers.dict.set_flag(mut record, "cancel", false) }
+    if cancels { helpers.dict.set_text(mut record, "phase", "cancelled") }
+    if !closed.is_null() { helpers.dict.set(mut record, "room_closed", closed) }
+    if helpers.bot_store.phase(record) == "ended" { drive_filing(app.store, mut record)? }
+    announce(mut record, mut messages)
+    app.store.put(record)?
+}

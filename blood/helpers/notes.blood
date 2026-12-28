@@ -1,0 +1,490 @@
+/// Reading the user's meeting notes: front matter, sections, plain text, and where filed meetings live.
+namespace helpers.notes
+
+pub const LINE: u64 = 140
+
+/// How many bytes a character takes.
+fn bytes_of(c: u32) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+/// What Python counts as space.
+fn is_space(c: u32) -> bool { (c >= 28 && c <= 31) || std.text.is_whitespace(std.text.Char(c)) }
+/// Where Python ends a line.
+fn is_break(c: u32) -> bool { (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233 }
+
+pub fn strip(s: str) -> str {
+    let from = after_space(s, 0)
+    let to = s.len()
+    let b: [u8] = s
+    while to > from {
+        let at = to - 1
+        while at > from && b[at] >= 128u8 && b[at] < 192u8 { at = at - 1 }
+        if !is_space(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+/// The words with one space between them.
+pub fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let at = 0u64
+    let from = 0u64
+    let b: [u8] = s
+    for c in s.chars() {
+        let n = bytes_of(c)
+        if is_space(c) {
+            if at > from { if out.len() > 0 { out.push_byte(32u8) }; out.push_bytes(b[from..at]) }
+            from = at + n
+        }
+        at = at + n
+    }
+    if at > from { if out.len() > 0 { out.push_byte(32u8) }; out.push_bytes(b[from..at]) }
+    out.to_str() ?? ""
+}
+
+/// The words, as Python's `split` parts them.
+pub fn words(s: str) -> Vec<str> { let t = squeeze(s); if t == "" { [] } else { std.text.split(t, " ") } }
+
+/// A character that is part of a word: `\w`.
+pub fn is_letter(c: u32) -> bool { c == 95 || (if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { std.text.is_alphanumeric(std.text.Char(c)) }) }
+
+/// The words of a text folded for comparing, with one space between them.
+pub fn normal(s: str) -> str {
+    let folded = helpers.fold.text(s)
+    let out = std.bytes.Bytes.with_capacity(folded.len())
+    let inside = false
+    for c in folded.chars() {
+        let is = is_letter(c)
+        if is { if !inside && out.len() > 0 { out.push_byte(32u8) }; out.push_scalar(c) }
+        inside = is
+    }
+    out.to_str() ?? ""
+}
+
+/// The text with every line end as `\n`, which is how Python reads a text file and what a program prints.
+pub fn even(s: str) -> str { if s.contains("\r") { std.text.replace(std.text.replace(s, "\r\n", "\n"), "\r", "\n") } else { s.clone() } }
+
+/// The first `n` characters.
+pub fn first(s: str, n: u64) -> str { if s.len() <= n || std.text.char_count(s) <= n { s.clone() } else { s[0..offset_of(s, n)].clone() } }
+
+/// The lines, without their ends.
+pub fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let at = 0u64
+    let from = 0u64
+    while at < b.len {
+        // No break is in the letters, which are nearly all of a text.
+        if b[at] >= 31u8 && b[at] < 128u8 { at = at + 1; continue }
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if is_break(d.c) {
+            out.push(s[from..at].clone())
+            if d.c == 13 && has(b, next, 10u8) { next = next + 1 }
+            from = next
+        }
+        at = next
+    }
+    if from < s.len() { out.push(s[from..s.len()].clone()) }
+    move out
+}
+
+/// Takes the given bytes off both ends.
+fn unquote(s: str) -> str { std.text.trim_matches(s, "\"'") }
+
+fn is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 }
+fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+fn after_blanks(b: [u8], from: u64) -> u64 { let i = from; while i < b.len && is_blank(b[i]) { i = i + 1 }; i }
+/// Past any quote marks and the blanks around them.
+fn after_quotes(b: [u8], from: u64) -> u64 {
+    let i = after_blanks(b, from)
+    while i < b.len && b[i] == 62u8 { i = after_blanks(b, i + 1) }
+    i
+}
+/// Past `12.` and its blanks, or `from`.
+fn after_number(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len && is_digit(b[i]) { i = i + 1 }
+    if i == from || i >= b.len || b[i] != 46u8 { return from }
+    let end = after_blanks(b, i + 1)
+    if end == i + 1 { from } else { end }
+}
+fn is_mark(c: u8) -> bool { c == 45u8 || c == 42u8 || c == 43u8 }
+
+fn is_bullet(line: str) -> bool {
+    let b: [u8] = line
+    let i = after_quotes(b, 0)
+    if i >= b.len { return false }
+    if is_mark(b[i]) { return i + 1 < b.len && is_blank(b[i + 1]) }
+    after_number(b, i) > i
+}
+
+/// Where the text of the line at `from` starts, past its quote, callout, heading, bullet and checkbox marks. A callout's
+/// name may run over line ends.
+fn text_start(b: [u8], from: u64) -> u64 {
+    let i = after_quotes(b, from)
+    if i + 1 < b.len && b[i] == 91u8 && b[i + 1] == 33u8 {
+        let k = i + 2
+        while k < b.len && b[k] != 93u8 { k = k + 1 }
+        if k < b.len {
+            k = k + 1
+            if k < b.len && (b[k] == 43u8 || b[k] == 45u8) { k = k + 1 }
+            i = after_blanks(b, k)
+        }
+    }
+    if i >= b.len { return i }
+    if b[i] == 35u8 {
+        let k = i
+        while k < b.len && b[k] == 35u8 { k = k + 1 }
+        let end = after_blanks(b, k)
+        return if end > k { end } else { i }
+    }
+    if is_mark(b[i]) {
+        let end = after_blanks(b, i + 1)
+        if end == i + 1 { return i }
+        // `[x] `, with any one character inside.
+        if end < b.len && b[end] == 91u8 && !has(b, end + 1, 10u8) {
+            let k = end + 2
+            while k < b.len && b[k] >= 128u8 && b[k] < 192u8 { k = k + 1 }
+            if k < b.len && b[k] == 93u8 && after_blanks(b, k + 1) > k + 1 { return after_blanks(b, k + 1) }
+        }
+        return end
+    }
+    after_number(b, i)
+}
+
+fn find(b: [u8], c: u8, from: u64) -> u64 { let i = from; while i < b.len && b[i] != c { i = i + 1 }; i }
+fn has(b: [u8], at: u64, c: u8) -> bool { at < b.len && b[at] == c }
+
+/// Which kind of link a pass takes out.
+@derive(Copy)
+enum Pass { Embed, Named, Link, Web }
+
+/// One pass over the links of a kind, as one regular expression would make it.
+fn unlink(s: str, pass: Pass) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i = 0u64
+    let kept = 0u64
+    while i < b.len {
+        let open = match pass {
+            .Embed => if has(b, i, 33u8) && has(b, i + 1, 91u8) && has(b, i + 2, 91u8) { 3u64 } else { 0 },
+            .Named | .Link => if has(b, i, 91u8) && has(b, i + 1, 91u8) { 2u64 } else { 0 },
+            .Web => if has(b, i, 91u8) { 1u64 } else { 0 },
+        }
+        if open == 0 { i = i + 1; continue }
+        let from = i + open
+        let close = find(b, 93u8, from)
+        let text = (from, from)
+        let end = 0u64
+        match pass {
+            .Embed => if has(b, close + 1, 93u8) { end = close + 2 },
+            .Named => {
+                let bar = find(b, 124u8, from)
+                if bar < close && has(b, close + 1, 93u8) { end = close + 2; text = (bar + 1, close) }
+            },
+            .Link => if has(b, close + 1, 93u8) {
+                end = close + 2
+                let stop = find(b[0..close], 35u8, from)
+                let start = from
+                for k in from..stop { if b[k] == 47u8 { start = k + 1 } }
+                text = (start, stop)
+            },
+            .Web => if has(b, close + 1, 40u8) {
+                let shut = find(b, 41u8, close + 2)
+                if shut < b.len { end = shut + 1; text = (from, close) }
+            },
+        }
+        if end == 0 { i = i + 1; continue }
+        out.push_bytes(b[kept..i])
+        if pass is .Embed { out.push_byte(32u8) } else { out.push_bytes(b[text.0..text.1]) }
+        i = end
+        kept = end
+    }
+    out.push_bytes(b[kept..b.len])
+    out.to_str() ?? ""
+}
+
+/// Markdown and Obsidian links reduced to one line of plain words.
+pub fn plain(text: str) -> str {
+    let t = unlink(unlink(unlink(unlink(text, .Embed), .Named), .Link), .Web)
+    let b: [u8] = t
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let from = 0u64
+    while from <= b.len {
+        let i = text_start(b, from)
+        let end = find(b, 10u8, i)
+        while i < end {
+            let c = b[i]
+            let twice = i + 1 < b.len && b[i + 1] == c
+            if c == 42u8 || c == 96u8 { i = i + 1 }
+            else if (c == 95u8 || c == 126u8) && twice { i = i + 2 }
+            else { out.push_byte(c); i = i + 1 }
+        }
+        out.push_byte(10u8)
+        from = end + 1
+    }
+    squeeze(out.to_str() ?? "")
+}
+
+/// Where character `n` starts.
+fn offset_of(s: str, n: u64) -> u64 {
+    let at = 0u64
+    let k = 0u64
+    for c in s.chars() { if k == n { return at }; at = at + bytes_of(c); k = k + 1 }
+    at
+}
+
+/// At most the last `n` characters.
+pub fn last(s: str, n: u64) -> str {
+    let all = std.text.char_count(s)
+    if all <= n { s.clone() } else { s[offset_of(s, all - n)..s.len()].clone() }
+}
+
+/// At most `limit` characters, cut at a word when there is one in the second half.
+pub fn clip(text: str, limit: u64) -> str {
+    if std.text.char_count(text) <= limit { return text.clone() }
+    let cut = text[0..offset_of(text, limit - 1)].clone()
+    let half = offset_of(cut, limit / 2)
+    let end = cut.len()
+    let space = std.text.rfind(cut, " ") ?? 0
+    if space >= half && cut[half..cut.len()].contains(" ") { end = space }
+    let b: [u8] = cut
+    while end > 0 && (b[end - 1] == 32u8 || b[end - 1] == 44u8 || b[end - 1] == 59u8 || b[end - 1] == 58u8 || b[end - 1] == 46u8) { end = end - 1 }
+    "${cut[0..end]}…"
+}
+
+/// A paragraph's sentences: parted after `.`, `!` or `?` where a capital, a digit or a quote starts the next.
+fn sentences(s: str, mut into: Vec<str>) {
+    let b: [u8] = s
+    let from = 0u64
+    for i in 1..b.len {
+        if b[i] != 32u8 || i + 1 >= b.len { continue }
+        let p = b[i - 1]
+        let n = b[i + 1]
+        let starts = (n >= 65u8 && n <= 90u8) || is_digit(n) || n == 34u8 || (n == 226u8 && has(b, i + 2, 128u8) && has(b, i + 3, 156u8))
+        if (p == 46u8 || p == 33u8 || p == 63u8) && starts { into.push(s[from..i].clone()); from = i + 1 }
+    }
+    into.push(s[from..s.len()].clone())
+}
+
+/// A section's bullets, one item each; a plain paragraph gives one item per sentence. Lead-ins ending in ':' are dropped.
+pub fn section_items(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let chunk = ""
+    let bullet = false
+    let open = false
+    let rows = lines(text)
+    rows.push("")
+    for line in rows {
+        let bare = strip(line)
+        let ends = bare == "" || bare.starts_with("#")
+        let starts = is_bullet(line)
+        if open && (ends || starts) {
+            let words = plain(chunk)
+            if bullet { found.push(words.clone()) } else { sentences(words, mut found) }
+            open = false
+        }
+        if ends { continue }
+        if open { chunk.push("\n"); chunk.push(line) } else { chunk = line.clone(); bullet = starts; open = true }
+    }
+    found.retain { item => item != "" && !item.ends_with(":") }
+    move found
+}
+
+/// A note's raw front matter block, without the --- lines.
+pub fn front_text(text: str) -> str {
+    if !text.starts_with("---\n") { return "" }
+    let b: [u8] = text
+    let i = 4u64
+    // The block ends at the first later line that is only ---.
+    let line = 4u64
+    while line <= b.len {
+        if line > 4 && line + 3 <= b.len && b[line] == 45u8 && b[line + 1] == 45u8 && b[line + 2] == 45u8 {
+            i = after_blanks(b, line + 3)
+            if i == b.len || b[i] == 10u8 { return text[4..line].clone() }
+        }
+        line = find(b, 10u8, line) + 1
+    }
+    ""
+}
+
+/// `key:`'s text on its line in a front matter block, or empty.
+pub fn scalar(front: str, key: str) -> str {
+    let head = "$key:"
+    for line in std.text.split(front, "\n") {
+        if line.starts_with(head) { return unquote(strip(line[head.len()..line.len()])) }
+    }
+    ""
+}
+
+/// A front matter value: one text, or a list.
+pub enum Field { One(str), Many(Vec<str>) }
+
+pub struct Front { pub keys: Vec<str>, pub fields: Vec<Field>, pub body: str }
+
+pub fn Front.field(f: Front, key: str) -> Option<view Field> {
+    for i in 0..f.keys.len() { if f.keys[i] == key { return .Some(f.fields[i]) } }
+    .None
+}
+pub fn Front.text(f: Front, key: str) -> str {
+    if f.field(key) is .Some(v) && v is .One(s) { s.clone() } else { "" }
+}
+
+fn is_word(c: u32) -> bool {
+    c == 45 || c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 128 && std.text.is_alphanumeric(std.text.Char(c)))
+}
+
+/// `key: value`, when the line is that.
+fn pair(line: str) -> Option<(str, str)> {
+    let at = 0u64
+    for c in line.chars() {
+        if c == 58 && at > 0 { return .Some((line[0..at].clone(), strip(line[at + 1..line.len()]))) }
+        if !is_word(c) { return .None }
+        at = at + bytes_of(c)
+    }
+    .None
+}
+
+/// The words of `[a, b]`. A comma inside a [[link]] does not part them.
+fn listed(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = inner
+    let from = 0u64
+    let i = 0u64
+    while i < b.len {
+        if b[i] == 44u8 {
+            let k = i + 1
+            // `]]` ahead with no `[` before it: this comma is inside a link.
+            let inside = false
+            while k + 1 < b.len && b[k] != 91u8 { if b[k] == 93u8 && b[k + 1] == 93u8 { inside = true; break }; k = k + 1 }
+            if !inside {
+                out.push(unquote(strip(inner[from..i])))
+                from = i + 1
+            }
+        }
+        i = i + 1
+    }
+    out.push(unquote(strip(inner[from..inner.len()])))
+    move out
+}
+
+pub fn front_matter(text: str) -> Front {
+    let out = Front { keys: [], fields: [], body: text.clone() }
+    if !text.starts_with("---\n") { return move out }
+    let end = std.text.find_from(text, "\n---", 4) ?? return move out
+    let at = -1i64
+    for line in lines(text[4..end]) {
+        if pair(line) is .Some(kv) {
+            let (key, value) = kv
+            let field: Field = if value.len() > 1 && value.starts_with("[") && value.ends_with("]") { .Many(listed(value[1..value.len() - 1])) } else { .One(unquote(value)) }
+            at = -1
+            for i in 0..out.keys.len() { if out.keys[i] == key { at = i.to_i64() } }
+            if at >= 0 { out.fields[at.to_u64()] = move field } else { at = out.keys.len().to_i64(); out.keys.push(key.clone()); out.fields.push(move field) }
+        } else if at >= 0 && strip(line).starts_with("- ") {
+            let bare = strip(line)
+            let item = unquote(bare[2..bare.len()].clone()).clone()
+            let items: Vec<str> = if out.fields[at.to_u64()] is .Many(v) { v.clone() } else { [] }
+            items.push(item)
+            out.fields[at.to_u64()] = .Many(move items)
+        }
+    }
+    let from = end + 4
+    let b: [u8] = text
+    while from < b.len && b[from] == 10u8 { from = from + 1 }
+    out.body = text[from..text.len()].clone()
+    move out
+}
+
+/// The first place at or after `from` that is not space.
+fn after_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at).c
+        if !is_space(c) { break }
+        at = at + bytes_of(c)
+    }
+    at
+}
+
+/// What stands under `## NAME`, up to the next `## `.
+pub fn section(body: str, name: str) -> str { section_of(body, [name.clone()]) }
+
+/// Where the first of these names that stands at `word` ends.
+fn named_at(body: str, word: u64, names: Vec<str>) -> Option<u64> {
+    for name in names {
+        let end = word + name.len()
+        if end <= body.len() && body.is_char_boundary(end) && std.text.lower(body[word..end]) == std.text.lower(name) { return .Some(end) }
+    }
+    .None
+}
+
+/// The same for the first section with one of these names.
+pub fn section_of(body: str, names: Vec<str>) -> str {
+    let b: [u8] = body
+    let start = b.len + 1
+    let line = 0u64
+    while line < b.len {
+        if b[line] == 35u8 && has(b, line + 1, 35u8) {
+            let word = after_space(body, line + 2)
+            if word > line + 2 {
+                if start <= b.len { return strip(body[start..line]) }
+                if named_at(body, word, names) is .Some(end) {
+                    // The heading ends with the last line end of the space after it.
+                    let k = after_space(body, end)
+                    while k > end && b[k - 1] != 10u8 { k = k - 1 }
+                    if k > end { start = k; line = k; continue }
+                }
+            }
+        }
+        line = find(b, 10u8, line) + 1
+    }
+    if start <= b.len { strip(body[start..b.len]) } else { "" }
+}
+
+/// The names the [[links]] in a text go to, folded for comparing.
+pub fn links(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let i = 0u64
+    while i + 1 < b.len {
+        if !(b[i] == 91u8 && b[i + 1] == 91u8) { i = i + 1; continue }
+        let close = find(b, 93u8, i + 2)
+        if close == i + 2 || !has(b, close + 1, 93u8) { i = i + 1; continue }
+        let stop = find(b[0..close], 124u8, i + 2)
+        let start = i + 2
+        for k in start..stop { if b[k] == 47u8 { start = k + 1 } }
+        let name = helpers.fold.text(text[start..stop])
+        if !out.contains(name) { out.push(name) }
+        i = close + 2
+    }
+    move out
+}
+
+pub fn Field.links(f: Field) -> Vec<str> {
+    match f { .One(s) => helpers.notes.links(s), .Many(v) => helpers.notes.links(std.text.join(v, " ")) }
+}
+
+/// The filed meetings' folder: the settings' meeting_notes, else the vault's own.
+pub fn meetings_dir(vault: str, settings: helpers.settings.Settings) -> str { settings.meeting_notes.clone().unwrap_or("$vault/06 - Contacts/Meetings") }
+
+/// The vault $MEETING_VAULT or the settings name.
+pub fn vault(settings: helpers.settings.Settings) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("MEETING_VAULT").unwrap_or("")
+    helpers.settings.expand_home(if set == "" { settings.vault } else { set })
+}
+
+/// A file's text, or empty when it cannot be read.
+pub fn read(path: str) -> str needs { std.sys.Fs } { even(std.sys.Fs.read_text(path) ?? "") }
+
+/// A block's start and end, in `zone` when they name no offset. None when one cannot be read.
+pub fn times(front: str, zone: helpers.moment.Zone) -> Option<(helpers.moment.Moment, helpers.moment.Moment)> {
+    let start = scalar(front, "start")
+    let end = scalar(front, "end")
+    .Some((placed(start, zone)?, placed(if end == "" { start } else { end }, zone)?))
+}
+
+fn placed(text: str, zone: helpers.moment.Zone) -> Option<helpers.moment.Moment> {
+    let r = helpers.moment.read(text)?
+    .Some(if r.zoned { r.at } else { zone.place(r.at.us) })
+}

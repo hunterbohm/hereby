@@ -103,6 +103,7 @@ private actor AnalyzerRun {
     func setVocabulary(_ vocabulary: [String]) async throws { try await analyzer.setContext(Self.context(vocabulary)) }
     func feed(_ chunk: AudioChunk) throws {
         if chunk.sampleRate != rate {
+            try drain()
             rate = chunk.sampleRate
             let inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
             converter = AVAudioConverter(from: inputFormat, to: format)
@@ -112,21 +113,22 @@ private actor AnalyzerRun {
         }
         buffer.frameLength = buffer.frameCapacity
         chunk.samples.withUnsafeBufferPointer { samples in buffer.floatChannelData![0].update(from: samples.baseAddress!, count: samples.count) }
-        let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * format.sampleRate / rate)) + 128
-        let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)!
-        // A copyable lock, not Mutex: Swift 6.4 crashes capturing a noncopyable value in this block.
-        let input = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: buffer)
-        var error: NSError?
-        converter.convert(to: converted, error: &error) { _, status in
-            input.withLockUnchecked { available in
-                guard let next = available else { status.pointee = .noDataNow; return nil }
-                available = nil; status.pointee = .haveData; return next
-            }
-        }
-        if let error { throw error }
-        guard converted.frameLength > 0 else { return }; let start = nextStart ?? CMTime(seconds: max(0, chunk.at.timeIntervalSince(anchor)), preferredTimescale: 1_000_000); continuation.yield(AnalyzerInput(buffer: converted, bufferStartTime: start)); nextStart = start + CMTime(value: CMTimeValue(converted.frameLength), timescale: CMTimeScale(format.sampleRate))
+        send(try converter.next(buffer), from: chunk.at)
+    }
+    /// Sends what the converter still holds of the audio it was given, and lets go of it.
+    private func drain() throws {
+        guard let converter else { return }
+        self.converter = nil
+        send(try converter.next(nil), from: anchor)
+    }
+    private func send(_ converted: AVAudioPCMBuffer, from at: Date) {
+        guard converted.frameLength > 0 else { return }
+        let start = nextStart ?? CMTime(seconds: max(0, at.timeIntervalSince(anchor)), preferredTimescale: 1_000_000)
+        continuation.yield(AnalyzerInput(buffer: converted, bufferStartTime: start))
+        nextStart = start + CMTime(value: CMTimeValue(converted.frameLength), timescale: CMTimeScale(format.sampleRate))
     }
     func finish() async throws {
+        try? drain()
         continuation.finish()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -139,6 +141,28 @@ private actor AnalyzerRun {
     func cancel() async {
         continuation.finish(); await analyzer.cancelAndFinishNow(); collector.cancel()
         _ = await collector.result
+    }
+}
+
+extension AVAudioConverter {
+    /// Converts all of `input`. The converter keeps up to a few hundredths of a second of it to make whole blocks and
+    /// returns that later: with the next input, or with nil, the end of the stream. The output needs room for it on top
+    /// of the input, or a converter that fills the output with it never reads the input, and those samples are gone.
+    func next(_ input: AVAudioPCMBuffer?) throws -> AVAudioPCMBuffer {
+        let frames = input.map { ceil(Double($0.frameLength) * outputFormat.sampleRate / inputFormat.sampleRate) } ?? 0
+        let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(frames) + 8192)!
+        // A copyable lock, not Mutex: Swift 6.4 crashes capturing a noncopyable value in this block.
+        let pending = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: input)
+        let rest: AVAudioConverterInputStatus = input == nil ? .endOfStream : .noDataNow
+        var error: NSError?
+        convert(to: output, error: &error) { _, status in
+            pending.withLockUnchecked { pending in
+                guard let next = pending else { status.pointee = rest; return nil }
+                pending = nil; status.pointee = .haveData; return next
+            }
+        }
+        if let error { throw error }
+        return output
     }
 }
 

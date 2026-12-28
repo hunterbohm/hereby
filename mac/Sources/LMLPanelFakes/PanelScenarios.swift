@@ -375,8 +375,11 @@ public enum PanelScenarios {
         list.append(after(.waiting))
         var held = RecorderSnapshot(phase: .ended, sid: maxSid, title: title, eventStart: start, startedAt: start, marks: 1,
                                     feed: FeedBuilder.feed(at: time("15:48").addingTimeInterval(-20), recent: recentRows(now: time("15:48"))))
-        held.heldUntil = time("15:52:48")
+        held.heldUntil = time("15:54:48")
         await add("after-held", held, now: time("15:48"))
+        held.feed = FeedBuilder.feed(at: time("15:48").addingTimeInterval(-2), recent:
+            [FeedBuilder.recent(maxSid, title, endedAt: time("15:47:48"), state: .filing, durationS: 2868)] + recentRows(now: time("15:48")))
+        await add("after-held-filing", held, now: time("15:48:30"))
         list.append(after(.filing))
         list.append(after(.filed, note: filedNote, noteURL: noteURL, review: (true, 6), summary: summary,
                           moments: [(at(719), "yes, once the Klaviyo skill is in")]))

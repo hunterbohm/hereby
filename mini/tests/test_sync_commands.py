@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import make_session
-from lml_common import append_jsonl, atomic_write, dt, now_local, read_json
+from lml_common import append_jsonl, atomic_write, dt, now_local, read_json, read_jsonl
 from lml_hermes import forget, meeting_lock
 
 MINI = Path(__file__).resolve().parents[1]
@@ -22,9 +22,22 @@ LINE1 = b'{"seq": 1, "text": "hello"}\n'
 LINE2 = b'{"seq": 2, "text": "world"}\n'
 
 
+# With HEREBY_HELPERS, the commands ported to Blood (blood/helpers) run from that program instead of Python.
+PORTED = {'live-meeting-receive': 'receive', 'live-meeting-done': 'done', 'live-meeting-forget': 'forget',
+          'live-meeting-sync-status': 'sync-status', 'live-meeting-ask': 'ask', 'live-meeting-quick': 'quick',
+          'live-meeting-phone': 'phone-answer', 'hereby-job': 'job', 'live_meeting_health.py': 'health',
+          'auto_update.py': 'auto-update', 'live-meeting-phone-sync': 'phone-sync', 'hereby-cli': 'cli'}
+
+
+def argv(command, *args, python=None):
+    """What starts a command: itself, or with `python` that interpreter on it."""
+    helpers = os.environ.get('HEREBY_HELPERS')
+    start = [helpers, PORTED[command]] if helpers and command in PORTED else [*([python] if python else []), str(MINI / command)]
+    return [*start, *map(str, args)]
+
+
 def run(command, *args, stdin=b'', timeout=20, **kwargs):
-    return subprocess.run([str(MINI / command), *map(str, args)], input=stdin, capture_output=True,
-                          timeout=timeout, **kwargs)
+    return subprocess.run(argv(command, *args), input=stdin, capture_output=True, timeout=timeout, **kwargs)
 
 
 def receive(name, offset, data):
@@ -80,7 +93,7 @@ def test_forgotten_session_receives_nothing(lml_root, session, hermes, name):
 
 def test_receive_waits_for_a_forget_in_progress(lml_root, session):
     with meeting_lock(lml_root, SID, exclusive=True):
-        process = subprocess.Popen([str(MINI / 'live-meeting-receive'), SID, 'transcript.jsonl', '0'],
+        process = subprocess.Popen(argv('live-meeting-receive', SID, 'transcript.jsonl', 0),
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         process.stdin.write(LINE1)
         process.stdin.close()
@@ -345,6 +358,37 @@ print('No sessions found.' if sys.argv[1:3] == ['sessions', 'list'] else '')
     assert snapshot(home) == before
 
 
+def test_forget_records_whether_the_session_only_expired(lml_root, tmp_path):
+    (tmp_path / 'bin').mkdir()
+    (tmp_path / 'bin/hermes').write_text('#!/bin/sh\necho No sessions found.\n')
+    (tmp_path / 'bin/hermes').chmod(0o755)
+    env = {**os.environ, 'PATH': f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}'}
+    for args in ((SID, '--expired'), (SID,)):
+        result = run('live-meeting-forget', *args, env=env)
+        assert result.returncode == 0, result.stderr
+    assert [(line['sid'], line.get('expired')) for line in read_jsonl(lml_root / 'forgotten.jsonl')] == [(SID, True), (SID, None)]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can delete from any folder')
+def test_forget_keeps_its_retry_note_when_a_question_will_not_go(lml_root, tmp_path):
+    (tmp_path / 'bin').mkdir()
+    (tmp_path / 'bin/hermes').write_text('#!/bin/sh\necho No sessions found.\n')
+    (tmp_path / 'bin/hermes').chmod(0o755)
+    env = {**os.environ, 'PATH': f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}'}
+    question = lml_root / 'queries' / f'query-{SID}-x'
+    question.parent.mkdir(parents=True)
+    question.write_text('What did they say?')
+    question.parent.chmod(0o500)
+    try:
+        result = run('live-meeting-forget', SID, env=env)
+        assert (result.returncode, result.stderr) == (1, b'Forget failed. Retry required.\n')
+        assert (lml_root / 'deletions' / f'{SID}.json').exists()
+    finally:
+        question.parent.chmod(0o700)
+    assert run('live-meeting-forget', SID, env=env).returncode == 0
+    assert not question.exists() and not (lml_root / 'deletions' / f'{SID}.json').exists()
+
+
 COMMANDS = ['live-meeting-forget', 'live-meeting-receive', 'live-meeting-done', 'live-meeting-ask', 'live-meeting-quick']
 
 
@@ -366,205 +410,6 @@ def test_command_runs_through_a_symlink_in_another_directory(tmp_path, command):
     assert copied.returncode == 1 and b'ModuleNotFoundError' in copied.stderr
 
 
-FAKE_HERMES = {
-    'cron/__init__.py': '',
-    'tools/__init__.py': '',
-    'cron/jobs.py': '''import json, os
-from pathlib import Path
-from types import SimpleNamespace
-
-def path():
-    return Path(os.environ['HERMES_HOME']) / 'cron' / 'jobs.json'
-
-def load():
-    return json.loads(path().read_text()) if path().exists() else []
-
-def save(jobs):
-    path().parent.mkdir(parents=True, exist_ok=True)
-    path().write_text(json.dumps(jobs))
-
-def resolve_job_ref(ref):
-    return next((job for job in load() if job['name'] == ref), None)
-''',
-    'tools/cronjob_tools.py': '''import json
-from cron.jobs import load, save
-
-def cronjob(action, job_id, **fields):
-    jobs = load()
-    for job in jobs:
-        if job['name'] == job_id and action == 'update':
-            job.update(fields)
-    save(jobs)
-    return json.dumps({'success': any(job['name'] == job_id for job in jobs)})
-''',
-    'cli.py': '''import argparse
-from cron.jobs import load, save
-
-parser = argparse.ArgumentParser(prog='hermes')
-cron = parser.add_subparsers(dest='group', required=True).add_parser('cron')
-actions = cron.add_subparsers(dest='action', required=True)
-create, edit, remove = actions.add_parser('create'), actions.add_parser('edit'), actions.add_parser('remove')
-create.add_argument('--name')
-edit.add_argument('job_id')
-remove.add_argument('job_id')
-edit.add_argument('--schedule')
-edit.add_argument('--prompt')
-edit.add_argument('--agent', action='store_true')
-for command in (create, edit):
-    command.add_argument('--no-agent', action='store_true')
-    command.add_argument('--failure-deliver')
-    command.add_argument('--deliver')
-    command.add_argument('--skill', action='append')
-    command.add_argument('--script')
-create.add_argument('schedule')
-create.add_argument('prompt', nargs='?')
-args = parser.parse_args()
-jobs = load()
-if args.action == 'remove':
-    jobs = [job for job in jobs if job['name'] != args.job_id]
-else:
-    fields = {'schedule': args.schedule, 'prompt': args.prompt, 'deliver': args.deliver, 'skills': args.skill,
-              'script': args.script, 'failure_deliver': args.failure_deliver}
-    if args.action == 'create':
-        jobs.append({'name': args.name, 'no_agent': args.no_agent, **{k: v for k, v in fields.items() if v is not None}})
-    else:
-        job = next(job for job in jobs if job['name'] == args.job_id)
-        job.update({key: value for key, value in fields.items() if value is not None})
-        if args.agent:
-            job['no_agent'] = False
-        if args.no_agent:
-            job['no_agent'] = True
-save(jobs)
-''',
-}
-
-
-@pytest.fixture
-def fake_home(tmp_path):
-    home, package = tmp_path / 'home', tmp_path / 'fake-hermes'
-    for relative, text in FAKE_HERMES.items():
-        (package / relative).parent.mkdir(parents=True, exist_ok=True)
-        (package / relative).write_text(text)
-    executables = {
-        tmp_path / 'venv/bin/python': f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
-        tmp_path / 'bin/hermes': f'''#!/bin/sh
-export HERMES_HOME="{home}/.hermes"
-export VIRTUAL_ENV="{tmp_path}/venv"
-export PYTHONPATH="{package}"
-exec "$VIRTUAL_ENV/bin/python" "{package}/cli.py" "$@"
-''',
-        home / 'command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh':
-            '#!/bin/sh\necho wake-gate-output\n',
-        tmp_path / 'bin/launchctl': f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tmp_path / "launchctl.log"}"\n',
-    }
-    for path, text in executables.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-        path.chmod(0o755)
-    return home, {**os.environ, 'HOME': str(home), 'LML_LAUNCHCTL': str(tmp_path / 'bin/launchctl'),
-                  'PATH': f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}'}
-
-
-def test_install_links_commands_and_converges_the_hermes_job(fake_home):
-    home, env = fake_home
-    canonical = home / 'command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh'
-    watch = home / '.hermes/scripts/listener-watch.sh'
-    watch.parent.mkdir(parents=True)
-    watch.symlink_to(canonical)
-
-    def install(*args):
-        result = subprocess.run(['sh', str(MINI / 'install.sh'), *args], env=env, capture_output=True, text=True,
-                                timeout=60)
-        assert result.returncode == 0, result.stderr
-        return result.stdout
-
-    def installed():
-        links = {path.name: os.readlink(path) for path in (home / '.local/bin').iterdir()}
-        plist = (home / 'Library/LaunchAgents/sh.hereby.phone-answer.plist').read_bytes()
-        return links, watch.is_symlink(), watch.read_bytes(), plist, json.loads((home / '.hermes/cron/jobs.json').read_text())
-
-    assert "'create'" in install('--dry-run')
-    assert not (home / '.local').exists() and watch.is_symlink() and not (home / '.hermes/cron').exists()
-    assert not (home / 'Library/LaunchAgents/sh.hereby.phone-answer.plist').exists()
-    install()
-    first = installed()
-    links, watch_is_link, _, plist_bytes, jobs = first
-    assert links == {command: str(MINI / command) for command in COMMANDS + [
-        'live-meeting-phone', 'live-meeting-phone-answer', 'live-meeting-phone-sync', 'live-meeting-sync-status', 'meeting-bot',
-        'hereby-cli']}
-    assert not watch_is_link and canonical.read_text() == '#!/bin/sh\necho wake-gate-output\n'
-    assert subprocess.run(['bash', str(watch)], env=env, capture_output=True, text=True).stdout == 'wake-gate-output\n'
-    by_name = {item['name']: item for item in jobs}
-    job = dict(by_name['listener-meeting-processing'])
-    assert len(jobs) == 4 and 'meeting-processing' in job.pop('prompt')
-    assert job == {'name': 'listener-meeting-processing', 'schedule': 'every 60m', 'deliver': 'local',
-                   'skills': ['meeting-processing'], 'script': 'listener-watch.sh', 'no_agent': False,
-                   'enabled_toolsets': ['terminal', 'file', 'skills']}
-    tick = dict(by_name['meeting-bot-tick'])
-    assert tick == {'name': 'meeting-bot-tick', 'schedule': '* * * * *', 'deliver': 'photon', 'failure_deliver': 'local',
-                    'script': 'meeting-bot-tick.sh', 'no_agent': True}
-    assert (home / '.hermes/scripts/meeting-bot-tick.sh').read_bytes() == (MINI / 'hermes-meeting-bot-tick.sh').read_bytes()
-    updater = dict(by_name['hereby-auto-update'])
-    assert updater == {'name': 'hereby-auto-update', 'schedule': '*/5 * * * *', 'deliver': 'local', 'failure_deliver': 'local',
-                       'script': 'hereby-auto-update.sh', 'no_agent': True}
-    assert (home / '.hermes/scripts/hereby-auto-update.sh').read_bytes() == (MINI / 'hermes-hereby-auto-update.sh').read_bytes()
-    phone_sync = dict(by_name['hereby-phone-sync'])
-    assert phone_sync == {'name': 'hereby-phone-sync', 'schedule': '*/5 * * * *', 'deliver': 'local', 'failure_deliver': 'local',
-                          'script': 'hereby-phone-sync.sh', 'no_agent': True}
-    assert (home / '.hermes/scripts/hereby-phone-sync.sh').read_bytes() == (MINI / 'hermes-phone-sync.sh').read_bytes()
-    import plistlib, stat
-    plist_path = home / 'Library/LaunchAgents/sh.hereby.phone-answer.plist'
-    assert stat.S_IMODE(plist_path.stat().st_mode) == 0o600
-    agent = plistlib.loads(plist_bytes)
-    assert agent['Label'] == 'sh.hereby.phone-answer'
-    assert agent['ProgramArguments'] == [str(home / '.local/bin/live-meeting-phone-answer')]
-    assert agent['KeepAlive'] is True and agent['RunAtLoad'] is True
-    launchctl_calls = (home.parent / 'launchctl.log').read_text().splitlines()
-    assert any(line.startswith('bootstrap ') and str(plist_path) in line for line in launchctl_calls)
-    assert "'edit'" in install('--dry-run')
-    install()
-    assert installed() == first
-    # When HEREBY_RELAY_URL is set at install time, it is persisted into the LaunchAgent environment.
-    env_with_relay = {**env, 'HEREBY_RELAY_URL': 'https://relay.example'}
-    result = subprocess.run(['sh', str(MINI / 'install.sh')], env=env_with_relay, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    agent_with_env = plistlib.loads(plist_path.read_bytes())
-    assert agent_with_env['EnvironmentVariables']['HEREBY_RELAY_URL'] == 'https://relay.example'
-
-
-def test_install_without_a_meeting_processing_watcher_skips_and_removes_stale_job(fake_home):
-    home, env = fake_home
-    # First install with watcher present registers the job; upgrading without the watcher removes it.
-    first = subprocess.run(['sh', str(MINI / 'install.sh')], env=env, capture_output=True, text=True, timeout=60)
-    assert first.returncode == 0, first.stderr
-    (home / 'command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh').unlink()
-    result = subprocess.run(['sh', str(MINI / 'install.sh')], env=env, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    assert 'Skipped listener-meeting-processing' in result.stdout
-    jobs = json.loads((home / '.hermes/cron/jobs.json').read_text())
-    assert sorted(job['name'] for job in jobs) == ['hereby-auto-update', 'hereby-phone-sync', 'meeting-bot-tick']
-    assert all(job['no_agent'] for job in jobs)
-    assert sorted(path.name for path in (home / '.hermes/scripts').iterdir()) == [
-        'hereby-auto-update.sh', 'hereby-phone-sync.sh', 'meeting-bot-tick.sh']
-
-
-def test_install_takes_the_watcher_and_the_tick_delivery_from_the_environment(fake_home, tmp_path):
-    home, env = fake_home
-    (home / 'command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh').unlink()
-    watcher = tmp_path / 'my watcher' / 'watch.sh'
-    watcher.parent.mkdir()
-    watcher.write_text('#!/bin/sh\necho my-watcher\n')
-    watcher.chmod(0o755)
-    env = {**env, 'HEREBY_PROCESSING_SCRIPT': str(watcher), 'HEREBY_BOT_DELIVER': 'local'}
-    result = subprocess.run(['sh', str(MINI / 'install.sh')], env=env, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    by_name = {job['name']: job for job in json.loads((home / '.hermes/cron/jobs.json').read_text())}
-    assert by_name['meeting-bot-tick']['deliver'] == 'local'
-    assert by_name['listener-meeting-processing']['script'] == 'listener-watch.sh'
-    ran = subprocess.run([str(home / '.hermes/scripts/listener-watch.sh')], env=env, capture_output=True, text=True)
-    assert ran.stdout == 'my-watcher\n'
-
-
 FAKE_CLI = '''#!{python}
 import json, os, sys
 with open(os.environ['CALLS'], 'a') as stream:
@@ -584,7 +429,11 @@ def phone_home(tmp_path):
     home, calls = tmp_path / 'home', tmp_path / 'calls.jsonl'
     bin_dir = home / '.local/bin'
     bin_dir.mkdir(parents=True)
-    (bin_dir / 'hereby-cli').symlink_to(MINI / 'hereby-cli')
+    if os.environ.get('HEREBY_HELPERS'):
+        (bin_dir / 'hereby-cli').write_text(f'#!/bin/sh\nexec {" ".join(argv("hereby-cli"))} "$@"\n')
+        (bin_dir / 'hereby-cli').chmod(0o755)
+    else:
+        (bin_dir / 'hereby-cli').symlink_to(MINI / 'hereby-cli')
     cli = tmp_path / 'Hereby CLI' / 'hereby'
     sync = tmp_path / 'mini copy' / 'live-meeting-phone-sync'
     for path, text in ((cli, FAKE_CLI), (sync, FAKE_SYNC)):
@@ -597,7 +446,7 @@ def phone_home(tmp_path):
            'HEREBY_REVIEW_REPO': str(tmp_path / 'no-review'), 'MEETING_BOT_ROOT': str(tmp_path / 'bot state')}
 
     def run_sync(drop=(), **extra):
-        result = subprocess.run(['sh', str(MINI / 'hermes-phone-sync.sh')], capture_output=True, text=True, timeout=30,
+        result = subprocess.run(['sh', str(MINI / 'phone-sync.sh')], capture_output=True, text=True, timeout=30,
                                 env={**{k: v for k, v in env.items() if k not in drop}, **extra})
         lines = calls.read_text().splitlines() if calls.exists() else []
         calls.unlink(missing_ok=True)
@@ -614,7 +463,7 @@ def test_phone_sync_pulls_iphone_recordings_first_and_always_syncs(phone_home, p
 
 
 def test_phone_sync_pulls_into_the_settings_storage_root(phone_home):
-    # The copied cron script finds the checkout through the installed command's link and asks its settings.
+    # The job's script finds the checkout through the installed command's link and asks its settings.
     shutil.copy2(MINI / 'lml_settings.py', phone_home.sync.parent / 'lml_settings.py')
     store = phone_home.tmp / 'my store'
     (phone_home.tmp / 'xdg' / 'hereby').mkdir(parents=True)

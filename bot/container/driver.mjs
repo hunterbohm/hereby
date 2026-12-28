@@ -95,6 +95,8 @@ async function start({ secrets: given, ...options }) {
       '--window-size=1280,720', '--window-position=0,0',
       `--auto-select-desktop-capture-source=${BOARD_TITLE}`, `--auto-select-tab-capture-source-by-title=${BOARD_TITLE}`],
   });
+  // Ended while Chrome was still opening, when there was nothing to close yet: it must not go on into the call.
+  if (finishing) return browser.close();
   context = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: ['microphone', 'camera'] });
   if (tile) await context.addInitScript(tileScript, { fonts: await tileFonts() });
   page = await context.newPage();
@@ -455,7 +457,7 @@ const meet = {
     }, meet.waiting.source);
   },
 
-  text: () => page.evaluate(() => document.body.innerText),
+  text: async () => page.evaluate(() => document.body.innerText),
 
   async over() {
     return await visible(page.getByRole('button', { name: /^(rejoin|return to home screen)$/i }).first()) ? 'ended' : null;
@@ -528,7 +530,7 @@ const meet = {
     await pinned.waitFor({ timeout: 5000 });
   },
 
-  hangUp: () => page.getByRole('button', { name: /leave call/i }).first().click(),
+  hangUp: async () => page.getByRole('button', { name: /leave call/i }).first().click(),
 
   // Meet's share button asks Chrome what to share, and Chrome picks the whiteboard by its title (see BOARD_TITLE).
   async present() {

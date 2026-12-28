@@ -1,10 +1,14 @@
 import json
+import os
+import pwd
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import live_meeting_brief
+import lml_common
 from live_meeting_brief import Sources, Vault, normalize_events, people, run
 from lml_common import dt, read_json
 from lml_settings import Settings, SettingsError, load
@@ -80,6 +84,12 @@ def test_tick_reads_the_calendars_from_the_settings_file_and_lists_a_second_acco
     assert fetched == [['ana@example.test', 'bo@example.test']]
     saved = {e['key']: e for e in read_json(root / 'schedule.json')['events']}
     assert (saved['pp-only']['title'], saved['pp-only']['others'], saved['pp-only']['people']) == ('Scoping call', 1, ['Kim'])
+
+
+def test_no_test_reaches_the_real_vault_or_settings():
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert Settings().vault == Path.home() / 'vault' != real / 'vault'
+    assert lml_common.CONFIG_PATH == Path.home() / '.config/live-meeting/config.json' != real / '.config/live-meeting/config.json'
 
 
 def test_a_configured_calendar_address_is_never_the_other_side():

@@ -1,0 +1,116 @@
+/// Direct questions to the model's API, for what needs an answer in seconds: the nudge's first look and quick answers.
+namespace helpers.screen
+
+/// Which model is asked and where: `screen` in ~/.config/live-meeting/config.json, over what is used without it.
+pub struct Chosen { pub model: std.json.Value, pub url: str, secret: str, key_file: str, bearer: bool }
+
+/// Why there is no answer, in one word for the log.
+@derive(std.Eq)
+pub struct Failed { pub reason: str }
+
+const DEADLINE_S: f64 = 10.0
+/// The version of the API the nudge was written for. Its key always goes as a bearer.
+const NUDGE_VERSION: str = "2026-10-21"
+
+fn either(set: std.json.Value, key: str, usual: str) -> std.json.Value { set.get(key) ?? helpers.json.text(usual) }
+
+pub fn chosen() -> Chosen needs { std.sys.Env, std.sys.Fs } {
+    let set = helpers.json.at(helpers.json.read("${std.sys.home_dir() ?? "/"}/.config/live-meeting/config.json"), "screen")
+    let base = helpers.json.python(either(set, "base_url", "http://127.0.0.1:8317"))
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    Chosen {
+        model: either(set, "model", "claude-haiku-5-5"), url: "$base/v1/messages",
+        secret: helpers.json.python(either(set, "secret", "CLIPROXY_API_KEY")),
+        key_file: helpers.json.str_at(set, "key_file") ?? "", bearer: either(set, "auth", "bearer").as_str() == .Some("bearer"),
+    }
+}
+
+/// The key, from the file that holds it.
+fn key_in(path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let key = helpers.notes.strip(std.sys.Fs.read_text(helpers.settings.expand_home(path)) ?? return .None)
+    if key == "" { .None } else { .Some(key) }
+}
+
+/// The key, from the credential tool: Hermes takes secrets out of its scripts' environment, so it is fetched each time.
+fn credential(name: str, timeout_ns: u64) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.ProcSys, std.sys.Process } {
+    let path = std.sys.Env.var("PATH").unwrap_or("")
+    let env: Vec<str> = [e.clone() for e in std.sys.inherited_env() if !e.starts_with("PATH=")]
+    env.push("PATH=${if path == "" { "/usr/bin:/bin" } else { path }}:/usr/local/bin:/opt/homebrew/bin")
+    let cmd = std.sys.Command { program: "${std.sys.home_dir() ?? "/"}/.local/bin/cc-secret", args: [name.clone()], cwd: "", env: .Some(env), stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    let until = std.sys.Clock.now() + timeout_ns
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) ?? return .None
+    let out = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        // What the tool itself started goes with it.
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut out, if until > now { until - now } else { 0 }) ?? { std.sys.IoChild.abort(move child); return .None }
+        if n == 0 { break }
+    }
+    let now = std.sys.Clock.now()
+    let ended = helpers.child.ended(mut child, if until > now { until - now } else { 0 }) ?? .None
+    std.sys.IoChild.abort(move child)
+    let .Some(.Code { code: 0 }) = ended else { return .None }
+    let key = helpers.notes.strip(out.to_str() ?? "")
+    if key == "" { .None } else { .Some(key) }
+}
+
+/// The request for these words, with the key in the headers of this version of the API.
+pub fn Chosen.ask(c: Chosen, body: str, key_ns: u64, version: str) -> helpers.web.Ask needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process } fails { Failed } {
+    helpers.web.soon()
+    let key = (if c.key_file == "" { credential(c.secret, key_ns) } else { key_in(c.key_file) }) ?? fail Failed { reason: "credential" }
+    let auth = if c.bearer || version == NUDGE_VERSION { ("authorization", "Bearer $key") } else { ("x-api-key", key) }
+    helpers.web.Ask { method: "POST", url: c.url.clone(), headers: [("content-type", "application/json"), ("anthropic-version", version.clone()), auth], body: body.clone(), timeout_ms: 0 }
+}
+
+/// One message from the user, as the API takes it.
+pub fn message(content: std.json.Value) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("role", "user")
+    o.put("content", content.clone())
+    helpers.json.list([o.done()])
+}
+pub fn thinking(kind: str) -> std.json.Value { let o = helpers.json.Obj.new(); o.text("type", kind); o.done() }
+
+/// The JSON object that starts at the first `{`. What follows it does not count.
+fn object(text: str) -> Option<std.json.Value> {
+    let from = std.text.find(text, "{") ?? return .None
+    let b: [u8] = text
+    let depth = 0i64
+    let quoted = false
+    let i = from
+    while i < b.len {
+        let c = b[i]
+        if quoted { if c == 92u8 { i = i + 1 } else if c == 34u8 { quoted = false } }
+        else if c == 34u8 { quoted = true }
+        else if c == 123u8 { depth = depth + 1 }
+        else if c == 125u8 { depth = depth - 1; if depth == 0 { return .Some(std.json.Value.parse(text[from..i + 1].clone()) ?? return .None) } }
+        i = i + 1
+    }
+    .None
+}
+
+/// What the model thinks of a prompt: an object whose `nudge` is true or false.
+pub fn judge(prompt: str) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process } fails { Failed, helpers.json.Broken }
+{
+    let until = std.sys.Clock.now() + helpers.chat.nanos(DEADLINE_S)
+    let c = chosen()
+    let body = helpers.json.Obj.new()
+    body.put("model", c.model.clone())
+    body.put("max_tokens", helpers.json.number(4096))
+    body.put("thinking", thinking("adaptive"))
+    body.put("messages", message(helpers.json.text(prompt)))
+    let ask = c.ask(helpers.json.encode(body.done()).to_str() ?? "", helpers.chat.nanos(DEADLINE_S), NUDGE_VERSION)?
+    let now = std.sys.Clock.now()
+    if until <= now + 500_000_000 { fail Failed { reason: "timeout" } }
+    ask.timeout_ms = (until - now) / 1_000_000
+    let got = try { helpers.web.ask(ask)? } catch { helpers.web.Down { why } => fail Failed { reason: if why is .TimedOut { "timeout" } else { "api" } } }
+    if got.status < 200 || got.status >= 300 { fail Failed { reason: "api_${got.status}" } }
+    let answer = std.json.Value.parse_bytes(got.body.view_of()) ?? fail helpers.json.Broken { kind: "JSONDecodeError" }
+    let stop = helpers.json.seek(answer, "stop_reason")?
+    if stop.as_str() != .Some("end_turn") { fail Failed { reason: "stop_${helpers.json.python(stop)}" } }
+    let text = ""
+    for block in helpers.json.items(helpers.json.at(answer, "content"))? { if helpers.json.str_at(block, "type") == .Some("text") { text = "$text${helpers.json.str_at(block, "text") ?? ""}" } }
+    let value = object(text) ?? fail Failed { reason: "format" }
+    if helpers.json.at(value, "nudge") is .Bool { .. } { move value } else { fail Failed { reason: "format" } }
+}

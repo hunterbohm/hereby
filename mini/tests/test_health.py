@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from datetime import timedelta
@@ -5,11 +6,19 @@ from pathlib import Path
 
 import pytest
 
+import live_meeting_health
 from conftest import event, make_session
-from live_meeting_health import check
 from lml_common import atomic_write, now_local, read_json
+from test_sync_commands import argv
 
 MINI = Path(__file__).resolve().parents[1]
+
+
+def check(root, now, **kwargs):
+    """What one health check sends, each time to a channel that takes it."""
+    sent = []
+    live_meeting_health.check(root, now, lambda text: not sent.append(text), **kwargs)
+    return '\n'.join(sent)
 
 
 @pytest.fixture
@@ -102,20 +111,25 @@ def test_unreadable_schedule_and_heartbeat_do_not_raise(root, now):
     assert check(root, now) == ''
 
 
-def test_main_prints_the_alert_and_print_flag_only_previews_it(tmp_path, monkeypatch):
+def test_main_sends_the_alert_once_and_print_flag_only_previews_it(tmp_path, monkeypatch):
     root, now = tmp_path / 'live-meeting-test', now_local()
     schedule(root, now, call(now))
     monkeypatch.setenv('LML_ROOT', str(root))
+    # `local` keeps each message in jobs/messages.log and sends nothing.
+    monkeypatch.setenv('HEREBY_BOT_DELIVER', 'local')
 
     def run(*args):
-        return subprocess.run([sys.executable, str(MINI / 'live_meeting_health.py'), *args], capture_output=True, text=True, timeout=20)
+        command = argv('live_meeting_health.py') if os.environ.get('HEREBY_HELPERS') else [sys.executable, str(MINI / 'live_meeting_health.py')]
+        return subprocess.run([*command, *args], capture_output=True, text=True, timeout=20)
     preview = run('--print')
     assert (preview.returncode, preview.stdout) == (0, '')
     assert preview.stderr.startswith('[ALERT WOULD SEND] Hereby problem before Budget sync at ')
-    assert not (root / 'health.json').exists()
-    sent = run()
-    assert (sent.returncode, sent.stdout, sent.stderr) == (0, preview.stderr.removeprefix('[ALERT WOULD SEND] '), '')
-    assert run().stdout == ''
+    assert not (root / 'health.json').exists() and not (root / 'jobs').exists()
+    for _ in range(2):
+        sent = run()
+        assert (sent.returncode, sent.stdout, sent.stderr) == (0, '', '')
+    messages = (root / 'jobs/messages.log').read_text().splitlines()
+    assert [line.split(' ', 1)[1] + '\n' for line in messages] == [preview.stderr.removeprefix('[ALERT WOULD SEND] ')]
 
 
 def underway_call(now, minutes_ago, **changes):
@@ -198,8 +212,6 @@ def test_malformed_live_file_still_counts_a_live_session(root, now):
 
 
 def test_an_unexpected_failure_exits_1_and_texts_nothing(monkeypatch, capsys):
-    import live_meeting_health
-
     def broken(*args, **kwargs):
         raise OSError('PRIVATE')
     monkeypatch.setattr(live_meeting_health, 'check', broken)

@@ -7,7 +7,7 @@ import Synchronization
 import os
 
 struct AudioChunk: Sendable {
-    let samples: [Float]
+    var samples: [Float]
     let sampleRate: Double
     let at: Date
     var runID: UUID? = nil

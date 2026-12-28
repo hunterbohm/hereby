@@ -1,0 +1,171 @@
+/// `selftest FILE`: answers the rows of the scripts in bench/ and says where Python answered something else.
+namespace helpers.selftest
+
+fn field(f: helpers.notes.Field) -> std.json.Value {
+    match f { .One(s) => helpers.json.text(s), .Many(v) => helpers.json.texts(v) }
+}
+
+fn spans(all: Vec<helpers.pattern.Found>) -> std.json.Value {
+    helpers.json.list([helpers.json.list([helpers.json.number(n) for n in f.at]) for f in all])
+}
+
+fn exact(n: helpers.numbers.Exact) -> std.json.Value { let (digits, power) = n.bare(); helpers.json.text("$digits e$power") }
+
+/// The numbers in a text, and the text with its notes, for bench/speech.py.
+fn counted(row: std.json.Value, text: str) -> std.json.Value {
+    let finder = helpers.numbers.Finder.new()
+    let o = helpers.json.Obj.new()
+    for key in ["count", "against", "partial"] { o.put(key, helpers.json.at(row, key)) }
+    o.put("found", helpers.json.list([helpers.json.list([helpers.json.text(n.raw), exact(n.value), helpers.json.text(n.digits), helpers.json.text(n.unit), helpers.json.flag(n.shorthand)]) for n in finder.all(text)]))
+    let references: Vec<helpers.numbers.Reference> = []
+    for pair in helpers.json.items(helpers.json.at(row, "against")) ?? [] {
+        let p = helpers.json.items(pair) ?? []
+        references.push(finder.reference(p[0].as_str() ?? "", p[1].as_str() ?? ""))
+    }
+    try { o.text("noted", finder.annotate(text, references, helpers.json.is_on(row, "partial"))?) } catch { helpers.json.Broken { kind } => o.text("noted", "broken: $kind") }
+    o.done()
+}
+
+/// Who said each part, for the same.
+fn labelled(row: std.json.Value, rows: Vec<std.json.Value>) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    for key in ["rows", "speech", "source"] { o.put(key, helpers.json.at(row, key)) }
+    try { o.put("parts", helpers.json.list([p.value.clone() for p in helpers.attribute.label(rows, helpers.json.at(row, "speech"), helpers.json.str_at(row, "source") ?? "")?])) }
+    catch { helpers.json.Broken { .. } => o.text("parts", "broken") }
+    o.done()
+}
+
+fn answer(row: std.json.Value) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    if helpers.json.str_at(row, "board") is .Some(kind) {
+        o.text("board", kind)
+        o.put("given", helpers.json.at(row, "given"))
+        o.put("gives", of_board(kind, helpers.json.at(row, "given")))
+        return o.done()
+    }
+    if helpers.json.str_at(row, "date") is .Some(d) {
+        o.text("date", d)
+        let at = helpers.moment.parse(d)
+        o.put("iso", if at is .Some(m) { helpers.json.text(m.iso()) } else { .Null })
+        return o.done()
+    }
+    if helpers.json.str_at(row, "pattern") is .Some(p) {
+        let s = helpers.json.str_at(row, "in") ?? ""
+        o.text("pattern", p)
+        o.text("flags", helpers.json.str_at(row, "flags") ?? "")
+        o.text("in", s)
+        let read = try { helpers.pattern.read(p, helpers.json.str_at(row, "flags") ?? "")? } catch {
+            helpers.pattern.Bad { why, at } => { o.text("refused", "$why at $at"); return o.done() },
+        }
+        o.put("all", spans(read.all(s)))
+        o.put("starts", spans(if read.starts(s) is .Some(f) { [f] } else { [] }))
+        o.put("covers", spans(if read.covers(s) is .Some(f) { [f] } else { [] }))
+        return o.done()
+    }
+    if helpers.json.str_at(row, "count") is .Some(t) { return counted(row, t) }
+    if row.get_view("rows").is_some() { return labelled(row, helpers.json.items(helpers.json.at(row, "rows")) ?? []) }
+    if helpers.json.str_at(row, "case") is .Some(c) {
+        o.text("case", c)
+        o.text("folded", helpers.fold.text(c))
+        return o.done()
+    }
+    let t = helpers.json.str_at(row, "text") ?? ""
+    let f = helpers.notes.front_matter(t)
+    o.text("text", t)
+    o.text("plain", helpers.notes.plain(t))
+    o.text("clip", helpers.notes.clip(t, 20))
+    o.put("items", helpers.json.texts(helpers.notes.section_items(t)))
+    let front = helpers.json.Obj.new()
+    for i in 0..f.keys.len() { front.put(f.keys[i], field(f.fields[i])) }
+    o.put("front", front.done())
+    o.text("body", f.body)
+    o.text("raw_front", helpers.notes.front_text(t))
+    o.text("section", helpers.notes.section(t, "Summary"))
+    let names = helpers.notes.links(t)
+    names.sort()
+    o.put("links", helpers.json.texts(names))
+    o.done()
+}
+
+/// Sends one of bench/web.py's requests, and says what came back.
+fn sent(row: std.json.Value) -> std.json.Value needs { helpers.web.Curl, std.sys.Clock, std.sys.Process } {
+    let headers: Vec<(str, str)> = []
+    if helpers.json.at(row, "headers") is .Object { keys, values } { for i in 0..keys.len() { headers.push((keys.get(i).clone(), values.get(i).as_str() ?? "")) } }
+    let ask = helpers.web.Ask {
+        method: helpers.json.str_at(row, "method") ?? "", url: helpers.json.str_at(row, "url") ?? "", headers,
+        body: helpers.json.str_at(row, "body") ?? "", timeout_ms: helpers.json.at(row, "timeout_ms").as_u64() ?? 0,
+    }
+    let o = helpers.json.Obj.new()
+    for key in ["url", "method", "headers", "body", "timeout_ms"] { o.put(key, helpers.json.at(row, key)) }
+    try {
+        let got = helpers.web.ask(ask)?
+        o.put("status", std.json.Value.from_u64(got.status))
+        o.put("type", helpers.json.maybe(got.header("content-type")))
+        o.text("said", std.text.from_utf8_lossy(got.body.view_of()))
+    } catch {
+        helpers.web.Down { why } => o.text("down", match why { .TimedOut => "timeout", .CannotConnect => "connect", .CutOff => "cut" }),
+    }
+    o.done()
+}
+
+/// Says each place where the answers differ, as deep in as they are both objects.
+fn tell(of: str, at: str, want: std.json.Value, got: std.json.Value) needs { std.sys.Stdio } {
+    if want == got { return }
+    if want is .Object { keys, .. } && got.is_object() {
+        for i in 0..keys.len() { tell(of, "$at ${keys.get(i)}", helpers.json.at(want, keys.get(i)), helpers.json.at(got, keys.get(i))) }
+        return
+    }
+    std.sys.Stdio.eprintln("$of$at: python ${want.encode()} blood ${got.encode()}")
+}
+
+/// How `bot` reads each command line of bench/bot.py: the status it ends with, and what was asked for or what is said.
+fn read_words(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for row in helpers.json.read_lines(path) {
+        let said: (i64, str) = match helpers.bot_args.read([helpers.dict.words(w) for w in helpers.dict.items_at(row, "args")]) {
+            .Asked(a) => (0, helpers.json.encode(helpers.json.list([helpers.json.text(a.command), helpers.json.texts(a.words), helpers.json.maybe(a.event), helpers.json.flag(a.chat)])).to_str() ?? ""),
+            .Help(text) => (0, text),
+            .Refused(why) => (1, helpers.notes.squeeze(why)),
+        }
+        let _ = try std.sys.Stdio.write_out("${helpers.json.encode(helpers.json.list([helpers.json.number(said.0), helpers.json.text(said.1)])).to_str() ?? ""}\n")
+    }
+}
+
+/// Starts one of bench/jobs.py's programs the way a job or `alone: false` a message is, and says how it ended.
+fn started(row: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Process } {
+    let words: Vec<str> = []
+    if helpers.json.at(row, "run") is .List { items } { for i in 0..items.len() { words.push(items.get(i).as_str() ?? "") } }
+    let ask = helpers.child.ask(words, helpers.json.at(row, "seconds").as_u64() ?? 0)
+    ask.input = helpers.json.str_at(row, "input")
+    let o = helpers.json.Obj.new()
+    for key in ["run", "seconds", "alone", "input"] { o.put(key, helpers.json.at(row, key)) }
+    if helpers.json.is_on(row, "alone") {
+        let done = helpers.jobs.child(words, ask.seconds, .None)
+        o.put("code", helpers.json.number(done.code.to_i64()))
+        o.text("out", done.out)
+        o.text("err", done.err)
+        return o.done()
+    }
+    let ran = helpers.child.run(ask)
+    if ran.end is .Code(code) { o.put("code", helpers.json.number(code.to_i64())) } else { let (class, message) = ask.exception(ran.end); o.text("code", "$class: $message") }
+    o.text("out", ran.out)
+    o.text("err", ran.err)
+    o.done()
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if args.len() == 2 && args[0] == "bot-args" { read_words(args[1]); return 0 }
+    if args.len() == 4 { return whiteboard(args) }
+    if args.len() != 1 { std.sys.Stdio.eprintln("usage: selftest FILE"); return 2 }
+    let rows = helpers.json.read_lines(args[0])
+    let wrong = 0u64
+    for want in rows {
+        let got = if want.get_view("url").is_some() { sent(want) } else if want.get_view("run").is_some() { started(want) } else { answer(want) }
+        if got == want { continue }
+        wrong = wrong + 1
+        if wrong > 12 { continue }
+        let of = std.json.encode(want.get("text") ?? want.get("pattern") ?? want.get("url") ?? want.get("run") ?? want.get("given") ?? want.clone())
+        tell(helpers.notes.first(of, 300), "", want, got)
+    }
+    std.sys.Stdio.eprintln("${rows.len() - wrong} of ${rows.len()} the same")
+    if wrong == 0 && rows.len() > 0 { 0 } else { 1 }
+}

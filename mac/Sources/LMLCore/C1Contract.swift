@@ -150,6 +150,8 @@ public struct SessionMeta: Codable, Sendable, Equatable {
     public var me = "off (no other input client)"
     public var warnings: [String] = []
     public var version = 0
+    /// How often the call came back after it was filed. Each time, it is filed again. Absent when it never did.
+    public var resumed: Int?
     public init(sid: String, started_at: Date, test: Bool = false, kind: CaptureKind = .call) {
         self.sid = sid; self.started_at = started_at; heartbeat_at = started_at; self.test = test; self.kind = kind
         if kind == .inPerson { me = "room" }
@@ -172,5 +174,6 @@ public struct SessionMeta: Codable, Sendable, Equatable {
         me = try c.decodeIfPresent(String.self, forKey: .me) ?? "off (no other input client)"
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
+        resumed = try c.decodeIfPresent(Int.self, forKey: .resumed)
     }
 }

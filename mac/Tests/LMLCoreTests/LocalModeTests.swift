@@ -27,11 +27,11 @@ private struct Local {
         try PrivateFiles.directory(root)
         paths = SessionPaths(root: root)
     }
-    func session(_ sid: String, _ state: SessionMeta.State, endedAt: Date? = nil, transcript: String = "{\"seq\": 1}\n") throws {
+    func session(_ sid: String, _ state: SessionMeta.State, endedAt: Date? = nil, transcript: String = "{\"seq\": 1}\n", resumed: Int? = nil) throws {
         let directory = paths.session(sid)
         try PrivateFiles.directory(directory)
         var meta = SessionMeta(sid: sid, started_at: epoch)
-        meta.state = state
+        meta.state = state; meta.resumed = resumed
         meta.ended_at = state == .active ? nil : endedAt ?? epoch
         try PrivateFiles.write(meta, to: directory.appendingPathComponent("meta.json"))
         try PrivateFiles.write(Data(transcript.utf8), to: directory.appendingPathComponent("transcript.jsonl"))
@@ -164,6 +164,19 @@ struct LocalModeTests {
         #expect(ran.count == 1 && local.printed.all.count == 1)
     }
 
+    @Test func aCallThatComesBackIsHandedOffAgainWhenItEnds() async throws {
+        let local = try Local(); defer { local.cleanup() }
+        try local.session(first, .closed)
+        let runner = StubRunner([])
+        let outbox = local.outbox(done: handoff, runner: runner)
+        try await outbox.tick(at: at(1))
+        try local.session(first, .active, resumed: 1)
+        try await outbox.tick(at: at(2))
+        #expect(await runner.recorded().count == 1, "back on the call")
+        try local.session(first, .closed, resumed: 1)
+        try await outbox.tick(at: at(3)); try await outbox.tick(at: at(4))
+        #expect(await runner.recorded().count == 2)
+    }
     @Test func aFailedCommandKeepsTheSessionPendingAndRetriesAfterTheBackoff() async throws {
         let local = try Local(); defer { local.cleanup() }
         try local.session(first, .closed)

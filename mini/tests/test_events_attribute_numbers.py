@@ -1,5 +1,6 @@
 import pytest
 
+import lml_numbers
 from conftest import event, part, row
 from lml_attribute import attribute
 from lml_common import dt
@@ -135,6 +136,16 @@ def test_unrelated_numbers_and_power_of_ten():
     assert numbers('$42,500')[0].value == 42500
     assert numbers('42.5k')[0].value == 42500
     assert not same_unit(numbers('budget $50')[0], numbers('50%')[0])
+
+
+def test_references_are_read_only_for_a_line_that_holds_a_number(monkeypatch):
+    read = []
+    monkeypatch.setattr(lml_numbers, 'numbers', lambda text: read.append(text) or numbers(text))
+    references = [(f'Budget is ${n},500', 'brief') for n in range(10, 60)]
+    assert annotate('Sounds good to me.', references) == 'Sounds good to me.'
+    assert len(read) == 1
+    assert 'may be spoken shorthand for $42,500' in annotate('425 for phase one', references)
+    assert len(read) == 1 + 1 + len(references)
 
 
 @pytest.mark.parametrize('partial', [False, True])

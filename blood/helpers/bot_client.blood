@@ -1,0 +1,170 @@
+/// The bot service's web API, which runs the notetaker's browsers.
+namespace helpers.bot_client
+
+/// Silence longer than this ends a request.
+const WAIT_MS: u64 = 30_000
+/// As much of a refusal as is read.
+const DETAIL_BYTES: u64 = 300
+/// Audio is written in pieces of this size.
+const PIECE_BYTES: u64 = 65_536
+
+pub struct Service { pub base: str, priv token: str }
+
+/// The service's address: $MEETING_BOT_URL, else the first line of service-url in the bot's folder.
+pub fn service(root: str) -> Service needs { std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let set = std.sys.Env.var("MEETING_BOT_URL").unwrap_or("")
+    if set != "" { return at(set) }
+    let lines = helpers.notes.lines(helpers.notes.strip(helpers.notes.read("$root/service-url")))
+    let url = if lines.len() > 0 { lines[0].clone() } else { "" }
+    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
+        fail helpers.bot_store.failure("The bot service address is not set: put its https URL in $root/service-url (or set MEETING_BOT_URL).")
+    }
+    at(url)
+}
+
+pub fn at(url: str) -> Service {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == 47u8 { end = end - 1 }
+    Service { base: url[0..end].clone(), token: "" }
+}
+
+fn down(why: str) -> helpers.bot_store.Trouble { helpers.bot_store.Trouble { kind: .Service, status: 0, said: "The bot service is unreachable: $why" } }
+
+/// The service's key, from $MEETING_BOT_API_KEY or the login Keychain. It is read when first needed and goes only in the
+/// Authorization header.
+pub fn Service.key(mut s: Service) -> str needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    if s.token != "" { return s.token.clone() }
+    let key = std.sys.Env.var("MEETING_BOT_API_KEY").unwrap_or("")
+    if key == "" {
+        helpers.web.soon()
+        let got = helpers.hermes.run(["security", "find-generic-password", "-a", "hermes", "-s", "meeting-bot-api-token", "-w"], 20)
+        if got.code == 0 { key = helpers.notes.strip(got.out) }
+    }
+    if key == "" {
+        fail helpers.bot_store.Trouble { kind: .Service, status: 0, said: "The bot service key is not in the login Keychain (account hermes, service meeting-bot-api-token)." }
+    }
+    s.token = key.clone()
+    key
+}
+
+fn Service.ask(mut s: Service, method: str, path: str, body: str, wait_ms: u64) -> helpers.web.Ask needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${s.key()?}"), ("Accept", "application/json"), ("User-Agent", "hermes-meeting-bot")]
+    if body != "" { headers.push(("Content-Type", "application/json")) } else if method == "POST" { headers.push(("Content-Length", "0")) }
+    helpers.web.Ask { method: method.clone(), url: "${s.base}$path", headers, body: body.clone(), timeout_ms: wait_ms }
+}
+
+/// What the service said was wrong, without the key if it came back in the answer.
+fn refused(status: u64, body: [u8], key: str) -> helpers.bot_store.Trouble {
+    let detail = std.text.from_utf8_lossy(body[0..std.num.min(body.len, DETAIL_BYTES)])
+    let named = helpers.dict.words_at(std.json.Value.parse(detail) ?? .Null, "error")
+    let said = std.text.replace(if named == "" { detail } else { named }, key, "***")
+    helpers.bot_store.Trouble { kind: .Service, status, said: "The bot service answered $status: $said" }
+}
+
+fn is_fine(status: u64) -> bool { status >= 200 && status < 300 }
+
+/// Sends a request, and hands `part` each piece of an answer that is not a refusal, with its head.
+fn send(ask: helpers.web.Ask, key: str, part: |helpers.web.Head, [u8]| -> bool) -> helpers.web.Answer
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let bad = std.bytes.Bytes.new()
+    let got = try {
+        helpers.web.follow(ask, .Quiet, |head, bytes| {
+            if is_fine(head.status) { part(head, bytes) } else { bad.push_bytes(bytes); bad.len() < DETAIL_BYTES }
+        })?
+    } catch {
+        helpers.web.Down { why } => fail down(match why { .TimedOut => "timed out", .CannotConnect => "it could not be connected to", .CutOff => "the answer was cut short" }),
+    }
+    if !is_fine(got.status) { fail refused(got.status, bad.view_of(), key) }
+    got
+}
+
+/// One request, with JSON both ways. Null when the answer is empty.
+pub fn Service.call(mut s: Service, method: str, path: str, body: std.json.Value) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let words = if body.is_null() { "" } else { helpers.json.encode(body).to_str() ?? "" }
+    let ask = s.ask(method, path, words, WAIT_MS)?
+    let raw = std.bytes.Bytes.new()
+    let _ = send(ask, s.token, |_, bytes| { raw.push_bytes(bytes); true })?
+    if helpers.notes.strip(std.text.from_utf8_lossy(raw.view_of())) == "" { return .Null }
+    std.json.Value.parse_bytes(raw.view_of()) ?? fail down("the answer was not JSON")
+}
+pub fn Service.get(mut s: Service, path: str) -> std.json.Value needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    s.call("GET", path, .Null)?
+}
+
+/// Adds a piece to `file`, which is made with the first one.
+fn add(file: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Append, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Whether an answer goes on from `offset`: it says where it starts, or, when it does not, it is the whole file.
+fn goes_on(start: Option<str>, offset: u64) -> bool { if start is .Some(at) { at == "$offset" } else { offset == 0 } }
+
+/// Adds what a request answers to `file`, unless it starts anywhere but at `offset`. An answer cut short leaves the whole
+/// pieces that came.
+fn copy(ask: helpers.web.Ask, key: str, file: str, offset: u64) -> helpers.web.Answer
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let full: Option<str> = .None
+    let held = std.bytes.Bytes.new()
+    let got = send(ask, key, |head, bytes| {
+        if !goes_on(head.header("x-audio-from"), offset) { return false }
+        held.push_bytes(bytes)
+        let whole = held.len() - held.len() % PIECE_BYTES
+        if whole == 0 && held.len() > bytes.len { return true }
+        // The first is made at once, however little there is.
+        let wrote = try add(file, held.view_of()[0..whole])
+        if wrote is .Err(e) { full = .Some("${std.sys.IoKind.message(e.kind)}: '$file'"); return false }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(held.view_of()[whole..held.len()])
+        held = move rest
+        true
+    })?
+    if full is .Some(why) { fail down(why) }
+    if goes_on(got.header("x-audio-from"), offset) {
+        let wrote = try add(file, held.view_of())
+        if wrote is .Err(e) { fail down("${std.sys.IoKind.message(e.kind)}: '$file'") }
+    }
+    got
+}
+
+/// Adds to `file` (`offset` bytes long) what the service has after them: the answer must say it starts there
+/// (`x-audio-from`), or, from a bot that cannot send part of its audio, be the whole file. A body cut short leaves what was
+/// written, which is still the start of what follows.
+pub fn Service.append(mut s: Service, path: str, file: str, offset: u64, wait_ms: u64)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let got = copy(s.ask("GET", path, "", wait_ms)?, s.token, file, offset)?
+    match got.header("x-audio-from") {
+        .None => if offset > 0 { fail helpers.bot_store.Trouble { kind: .WholeAudioOnly, status: 200, said: "The bot service answered 200: the bot cannot send part of its audio" } },
+        .Some(start) => if start != "$offset" {
+            fail helpers.bot_store.Trouble { kind: .Service, status: 200, said: "The bot service answered 200: the bot sent its audio from byte $start, not $offset" }
+        },
+    }
+}
+
+/// Streams a file to `file`, which is only there afterwards if the whole body arrived.
+pub fn Service.download(mut s: Service, path: str, file: str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let part = "$file.part"
+    helpers.bot_store.remove(part)
+    let got = try copy(s.ask("GET", path, "", 300_000)?, s.token, part, 0)
+    if got is .Err(why) { helpers.bot_store.remove(part); fail why }
+    helpers.bot_store.rename(part, file)?
+}
+
+/// The mini's side of the notetaker: what is kept here, and the service that runs the bots.
+pub struct App { pub store: helpers.bot_store.Store, pub service: Service }
+
+/// The bot's folder, made if it is not there, and the service it names.
+pub fn App.open() -> App needs { std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let root = helpers.hermes_state.root()
+    helpers.bot_store.private_dir(root)?
+    let service = service(root)?
+    App { store: helpers.bot_store.Store { root }, service }
+}

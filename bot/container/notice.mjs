@@ -11,9 +11,9 @@ export const MAX_CHARS = 500;
 // and the bot keeps trying every RETRY_MS.
 const SOON_MS = [3000, 10000];
 export const RETRY_MS = 60000;
-// A message just sent takes a moment to show; the chat is read this many times, this far apart.
-const LOOKS = 6;
-const LOOK_MS = 1000;
+// A message just sent takes a moment to show, and the bot records nothing until it does: the chat is read at once, then
+// after each of these waits (5 seconds in all).
+const LOOKS_MS = [100, 200, 400, 800, 1500, 2000];
 // A pin can miss (a panel Meet opens by itself can cover the chat for a while), so it is tried this many times, this
 // far apart.
 export const PIN_TRIES = 3;
@@ -50,9 +50,9 @@ export class Notice {
     return squash(words).includes(squash(this.text));
   }
 
-  async seen(looks = 1) {
-    for (let i = 0; i < looks; i++) {
-      if (i) await this.wait(LOOK_MS);
+  async seen(waits = []) {
+    for (const ms of [0, ...waits]) {
+      if (ms) await this.wait(ms);
       if ((await this.shown()).some((words) => this.shows(words))) return true;
     }
     return false;
@@ -73,7 +73,7 @@ export class Notice {
     try {
       if (this.tries === 1 || !await this.seen()) {
         await this.say(this.text);
-        if (!await this.seen(LOOKS)) throw new Error('the notice did not show in the chat');
+        if (!await this.seen(LOOKS_MS)) throw new Error('the notice did not show in the chat');
       }
       this.state = 'posted';
       this.error = null;

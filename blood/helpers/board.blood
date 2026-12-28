@@ -1,0 +1,507 @@
+/// The meeting whiteboard, as mini/meeting_board.py has it: which messages are board commands (this file), which boards
+/// are on screen (board_screen.blood) and a board as text for the notes (board_text.blood). board_model.blood holds what
+/// the model is asked. Nothing here needs a model.
+///
+/// A board is plain data, kept by the call's board room (bot/src/room.js): `{v: 2, title, recap?, blocks: [{id, type,
+/// title, ...the type's settings, items: [{id, text, ...the type's fields}]}]}`.
+namespace helpers.board
+
+/// What a command wants of the board: `new`, `edit`, `stop`, `show`, `view`, `undo` or `recap`, and the board number
+/// said with `show`.
+@derive(std.Eq)
+pub struct Intent { pub kind: str, pub number: Option<i64> }
+
+const COMMAND_CHARS: u64 = 500
+/// What a board is called until it is named.
+pub const UNNAMED: str = "Whiteboard"
+
+fn among(word: str, list: Vec<str>) -> bool { list.contains(word) }
+
+/// A pattern in parts, upper and lower case alike.
+fn words(parts: Vec<str>) -> helpers.pattern.Pattern { helpers.pattern.of(std.text.join(parts, ""), "i") }
+
+const MENTION: helpers.pattern.Pattern = helpers.pattern.of(r"(?i)@?\b(?:hermes|(?:\w+'s )?(?:ai )?notetaker)\b[,:]?", "")
+/// A greeting that opens the command right before the name goes with it: "Hey Hermes, add a goal" is "add a goal".
+const GREETING: helpers.pattern.Pattern = helpers.pattern.of(r"(?i)^\s*(?:hey|hi|okay|ok)\b[,.!]?\s+(?=@?(?:hermes|(?:\w+'s )?(?:ai )?notetaker)\b)", "")
+const BOARD: str = r"(?:white\s*board|board)"
+/// Words that only make sense about a board.
+const BOARD_WORDS: helpers.pattern.Pattern = words([
+    r"\b(?:white\s*board|board|sticky|stickies|post-?its?|columns?|timeline|diagram|flow\s*chart|arrows?|",
+    r"bar\s+chart|line\s+chart|pie\s+chart|donut\s+chart|doughnut\s+chart|stacked\s+bars?|heat\s*map|",
+    r"graph|mind\s*-?map|2\s*x\s*2|two\s+by\s+two|funnel|road\s*map|gantt(?:\s+chart)?|org\s+chart|",
+    r"swim\s*lanes?|scorecard|sketch)\b",
+])
+// With a board up, a request that starts like one of these is about the board even without naming it ("group these by
+// owner"). A question is not: "what did we decide?" stays a question for Hermes.
+// A change asked for with a verb ("add …", "chart …", "compare …"), after any "also", "and", "now", "okay", or after
+// where it goes ("after support checks the order, add a decision: is it under $50?", "on the chart, add January").
+const FILLER: str = r"(?:(?:also|and|then|now|next|ok(?:ay)?|so|right|great|cool|alright|all\s+right)[,.]?\s+)*"
+const WHERE: str = r"(?:(?:after|before|between|when|once|if|for|in|on|under|below|above|next\s+to|beside)\b[^,?]{1,60},\s*)?"
+const EDITS: helpers.pattern.Pattern = words([
+    r"^", WHERE, FILLER, r"(?:please\s+)?(?:add|put|draw|make|turn|group|regroup|sort|move|rename|remove|delete|drop|",
+    r"connect|link|split|merge|label|colou?r|retitle|title|clear|change|organi[sz]e|arrange|list|write|map|",
+    r"fill|swap|replace|reorder|combine|highlight|mark|undo|revert|assign|give|chart|graph|plot|compare|",
+    r"score|rate|rank|track|note|capture|record|log|set|update|include|insert|show\s+(?:how|the\s+(?:steps|flow|",
+    r"numbers|timeline))|break\s+(?:it|this|that)\s+down)\b",
+])
+/// Small talk to Hermes, never a change: "Hermes, thanks", "Hermes, okay".
+const CHATTER: helpers.pattern.Pattern = words([
+    r"^(?:thanks?(?:\s+you)?(?:\s+so\s+much)?|thank\s+you|ok(?:ay)?|cool|great|nice|good(?:\s+job)?|perfect|awesome|",
+    r"got\s+it|never\s*mind|hi|hello|hey|sorry|yes|yeah|yep|no|nope|wait|hold\s+on|one\s+sec(?:ond)?|",
+    r"that'?s\s+(?:it|all|great|good|right|perfect))[.!,]*$",
+])
+const NEW: helpers.pattern.Pattern = words([
+    r"\b(?:new|another|start|make|create|open|begin)\s+(?:up\s+)?(?:a\s+|an\s+|another\s+|the\s+)?",
+    r"(?:new\s+|fresh\s+|blank\s+|second\s+|separate\s+)?", BOARD, r"\b",
+])
+const STOP: helpers.pattern.Pattern = words([
+    r"^(?:please\s+)?(?:stop|end|close|hide|put away)\s+(?:the\s+|your\s+)?",
+    r"(?:", BOARD, r"|sharing|presenting|presentation|screen\s*share|share)\b",
+])
+/// With a board up, a decision or an owned action item said as a plain statement is for the board, as the board's own
+/// prompts ask ("Hermes, we decided …", "Hermes, Lee will send the deck by Friday"). Speech-to-text often drops the "we".
+const SAYS_ITEM: helpers.pattern.Pattern = words([
+    r"^(?:so,?\s+|ok(?:ay)?,?\s+)?(?:we(?:'ve|\s+have)?\s+|we'?re\s+|it'?s\s+)?",
+    r"(?:decided|agreed|settled\s+on|going\s+with)\b",
+    r"|^(?:our|the|my)\s+(?:\w+\s+){0,2}(?:goals?|targets?|objectives?|risks?|concerns?|blockers?|deadlines?|",
+    r"budget|plan|next\s+steps?|numbers?)\s+(?:is|are|was|were)\b",
+    r"|^[\w'-]+(?:\s+[\w'-]+)?\s+(?:owns|will\s+own|is\s+owning|is\s+taking)\b",
+    r"|^[\w'-]+(?:\s+[\w'-]+)?(?:\s+will|'ll|\s+is\s+going\s+to)\s+.*\b(?:by|before)\s+\w",
+    r"|\bdue\s+(?:on\s+|by\s+)?(?:mon|tue|wed|thu|fri|sat|sun|today|tomorrow|tonight|next|this|end|eod|\d)",
+])
+const POLITE: helpers.pattern.Pattern = words([r"^(?:(?:can|could|would|will)\s+you\s+|please\s+)+"])
+const QUESTION: helpers.pattern.Pattern = words([r"^(?:what|what\'s|whats|who|when|where|why|how|which|did|do|does|is|are|was|were)\b"])
+const SHOW: helpers.pattern.Pattern = words([
+    r"^(?:please\s+)?(?:show|present|share|open|bring up|switch to|go back to)\s+(?:the\s+)?(?:first\s+|last\s+)?",
+    BOARD, r"(?:\s*(?:#|number\s+)?(\d{1,2}))?\s*(?:again)?\s*[.!]?$",
+])
+/// "Hermes, undo", "no, not that": the last command's changes are taken back, with no model.
+const UNDO: helpers.pattern.Pattern = words([
+    r"^(?:no[,.]?\s+)?(?:undo(?:\s+(?:that|it|this|the\s+last\s+(?:change|one|thing|edit)))?|not\s+that(?:\s+one)?|",
+    r"take\s+(?:that|it)\s+back|scratch\s+that|revert\s+(?:that|it|the\s+last\s+change)|go\s+back\s+one)",
+    r"(?:\s+please)?\s*[.!]*$",
+])
+/// "Hermes, recap" or "wrap up": the recap board (actions with owners, decisions, open risks), with no model.
+const RECAP: helpers.pattern.Pattern = words([
+    r"^(?:let'?s\s+)?(?:(?:do|give\s+(?:us|me)|show(?:\s+us)?|make)\s+(?:a|the)\s+)?(?:recap|wrap[\s-]?up|wrap\s+(?:it|this|things)\s+up)",
+    r"(?:\s+(?:of\s+)?(?:the\s+)?(?:call|meeting|board|it|this))?(?:\s+please)?\s*[.!]*$",
+])
+// A request to see something drawn, board up or not: "draw a circle", "visualize the water cycle", "show me what a sales
+// funnel looks like". It always gets a picture (helpers.brain.run_command).
+const PICTURE: str = std.text.join([
+    r"(?:visuali[sz]ation|picture|drawing|diagram|illustration|infographic|sketch|image|graphic|visual|map|chart|graph|",
+    r"timeline|flow\s*chart|comparison)s?",
+], "")
+const DRAW: str = r"(?:draw|sketch|visuali[sz]e|illustrate|diagram|depict|paint|doodle|plot|map\s+out|graph|chart)"
+const VISUAL: helpers.pattern.Pattern = words([
+    r"^(?:(?:let'?s|let\s+me\s+see|i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to|we\s+need\s+(?:you\s+)?to|",
+    r"go\s+ahead\s+and|just)\s+)?", DRAW, r"\b",
+    r"|^(?:show|give|get|bring|pull|put|make|create|do|display)\s+(?:me\s+|us\s+|up\s+)?(?:\w+\s+){0,4}?", PICTURE,
+    r"\s+(?:of|for|about|showing|that\s+shows|on|with)\b",
+    r"|^(?:show|give|get|bring|pull|put|make|create|do|display)\s+(?:me\s+|us\s+|up\s+)?(?:an?\s+|the\s+|some\s+)?", PICTURE,
+    r"\s*[.!?]*$",
+    r"|^show\s+(?:me|us)\s+(?:what|how)\b.*\b(?:looks?|works?)(?:\s+like)?\b",
+])
+/// The last thing drawn said to be wrong: "that's not a circle", "no, I said a square", "try again". It is drawn again,
+/// never left at "nothing to change". "No, not that" is an undo.
+const CORRECTION: helpers.pattern.Pattern = words([
+    r"^(?:(?:no|nope|hmm|um|uh|well|actually)[,.!]*\s+)*(?:",
+    r"(?:that|this|it)(?:'s|’s|\s+is|\s+was)\s+not\s+(?:a|an|the|what|right|correct|how|my|our|it)\b",
+    r"|(?:that|this|it)\s+(?:isn'?t|wasn'?t|doesn'?t|does\s+not|didn'?t|did\s+not)\s+",
+    r"(?:a|an|the|look|work|show|what|right|correct)\b",
+    r"|(?:that|this|it)(?:'s|’s|\s+is|\s+was|\s+looks?)\s+(?:wrong|incorrect|off|broken|not\s+right)\b",
+    r"|wrong\b|try\s+(?:it\s+|that\s+)?again\b|(?:do|draw|make)\s+(?:it|that|this)\s+again\b|redo\s+(?:it|that|this)\b",
+    r"|i\s+(?:said|asked\s+for|meant|wanted)\b)",
+])
+// Frustration said to Hermes with nothing asked: "what the f---?". Nothing changes and nothing is said, on the board or
+// to the owner. Said with a request ("ugh, draw a circle"), the request is carried out as usual.
+const SWEAR: str = r"(?:f(?:u|\*|-)*[c*-]*k+\w*|f[-*]+|frick\w*|freak\w*|shit\w*|crap|damn(?:\s+it)?|dammit|goddamn\w*|hell|heck)"
+const OUTBURST: str = std.text.join([
+    r"(?:what\s+(?:the|in\s+the)\s+(?:", SWEAR, r"|actual\s+\S+|world)|wtf|omg|oh\s+my\s+(?:god|gosh)|ugh+|argh+|",
+    r"come\s+on|seriously|really|unbelievable|ridiculous|useless|for\s+(?:god'?s|pete'?s|heaven'?s)\s+sake|",
+    r"are\s+you\s+(?:kidding|serious|joking)(?:\s+me)?|you'?re\s+(?:kidding|joking|useless|hopeless|broken|killing\s+me)",
+    r"(?:\s+me)?|(?:this|that|it)(?:'s|\s+is)\s+(?:useless|ridiculous|so\s+bad|terrible|annoying|hopeless|a\s+joke)|",
+    r"jesus(?:\s+christ)?|good\s+grief|", SWEAR, r"(?:\s+(?:me|this|that|it))?)",
+], "")
+const SIGH: str = r"(?:oh|ah|aw|man|dude|wow|jeez|geez|god|my\s+god|come\s+on|seriously|really|honestly|ugh+|argh+|what)"
+const FRUSTRATION: helpers.pattern.Pattern = words([
+    r"^(?:", SIGH, r"[,.!?]*\s+)*", OUTBURST,
+    r"(?:[\s,.!?…-]+(?:hermes|man|dude|again|already|seriously|though|now|just\s+happened|happened|",
+    r"(?:is|was)\s+(?:this|that|it)|this|that|it|is\s+going\s+on|me))*[\s,.!?…-]*$",
+])
+/// Frustration or a sigh before what is asked ("ugh, draw a circle"): the request is read without it.
+const OUTBURST_FIRST: helpers.pattern.Pattern = words([
+    r"^(?:(?:", OUTBURST, r"|", SIGH, r"|okay|ok|so|well|um+|uh+|hmm+|alright|right)",
+    r"(?:\s+hermes)?[,.!?…-]+\s+)+",
+])
+// Boards by name.
+const START: str = std.text.join([
+    r"^(?:let'?s\s+)?(?:new|another|start|make|create|open|begin|set\s+up|do|run|draw|put\s+up|bring\s+up)\s+",
+    r"(?:up\s+)?(?:a\s+|an\s+|the\s+|another\s+|our\s+)?(?:new\s+|quick\s+|fresh\s+)?",
+], "")
+const NAMED: helpers.pattern.Pattern = words([
+    START, r"(?P<name>(?P<meeting>meeting\s+board)|(?P<blank>(?:blank|empty)\s+(?:white\s*)?board)|(?P<agenda>agenda)",
+    r"|(?P<decisions>decisions?\s+(?:log|record))",
+    r"|(?P<actions>(?:action[\s-]+items?|action|to-?do|task)(?:\s+list)?)",
+    r"|(?P<pros_cons>pros?\s*(?:and|&|/|n)\s*cons?(?:\s+list)?)",
+    r"|(?P<timeline>timeline)",
+    r"|(?P<retro>retro(?:spective)?)",
+    r"|(?P<flow>(?:process\s+)?(?:flow\s*-?chart|flow|process\s+map))",
+    r"|(?P<mindmap>mind\s*-?map)",
+    r"|(?P<matrix>(?:priority\s+matrix|impact[\s/-]+(?:and\s+|vs\.?\s+|versus\s+)?effort(?:\s+(?:matrix|grid|chart))?))",
+    r"|(?P<compare>comparison(?:\s+table)?))",
+    r"(?:\s+(?:white\s*)?board)?\b(?P<rest>.*)$",
+])
+/// A board asked for with nothing more ("Hermes, start a whiteboard", "a whiteboard for the launch") starts empty.
+const PLAIN: helpers.pattern.Pattern = words([
+    START, r"(?:second\s+|separate\s+|blank\s+|empty\s+)?", BOARD,
+    r"(?P<rest>\s+(?:for|about|on)\s+[^,:;]+?)?(?:\s+please)?\s*[.!]*$",
+])
+const TOPIC: helpers.pattern.Pattern = words([r"^\s*(?:for|about|on|of)\s+(?:the\s+|our\s+|this\s+|a\s+)?(?P<topic>.+?)\s*[.!]*$"])
+/// After a template's name, words that ask for content too ("an agenda with pricing and hiring") go to the model.
+const MORE: helpers.pattern.Pattern = words([r"[,:;]|\b(?:with|including|covering|listing|and\s+(?:add|put|list))\b"])
+const NEW_VERB: helpers.pattern.Pattern = words([r"^(?:let'?s\s+)?(?:new|another|start|open|begin|set\s+up)\b|^\w+\s+(?:up\s+)?(?:a\s+)?(?:new|another|fresh)\b"])
+/// Speech-to-text hears a quick "add a" as "at a" ("Hermes, at a risk: one designer"). A question ("at a high level, what
+/// is left?") is left alone.
+const HEARD_AS_AT: helpers.pattern.Pattern = words([r"^(hermes,?\s+)at\s+(an?)\b(?!.*\?\s*$)"])
+/// It also runs "add a goal" together into one made-up word: "Hermes, Atagul, 10 paying pilots by the end of March." Each
+/// kind of item the board keeps, as heard.
+const HEARD_RUN_TOGETHER: helpers.pattern.Pattern = words([
+    r"^(hermes,?\s+)(?:add|ad|at|a)[\s-]?(?:an?|uh)[\s-]?(?P<kind>goal|gole|gol|goul|gul|gall",
+    r"|risk|risc|rysk|decision|note|action)s?\b(?!.*\?\s*$)",
+])
+/// Or drops "add a" altogether: "Hermes, High risk. We only have one designer." A command that starts with a kind of
+/// item, with a level, then a stop or a colon, adds one.
+const HEARD_KIND_FIRST: helpers.pattern.Pattern = words([
+    r"^(hermes,?\s+)(?:an?\s+)?(?P<kind>(?:(?:high|medium|low|critical)[\s-]+(?:priority\s+|level\s+)?)?",
+    r"(?:goal|risk|decision|action item|note))(?=\s*[.:;-])(?!.*\?\s*$)",
+])
+/// It writes a spoken quarter as words ("the Q one launch"): "Q1" is what the board should say.
+const QUARTER: helpers.pattern.Pattern = words([r"\bq\s*(one|two|three|four)\b"])
+/// What a request to draw asks for: "draw a red triangle", "the visualization of Palestine and Israel", "that's not a
+/// circle".
+const SUBJECT: helpers.pattern.Pattern = words([
+    r"\b(?:", DRAW, r")\s+(?:me\s+|us\s+)?(?:out\s+)?(?P<a>[^.,;:!?]+)",
+    r"|\b", PICTURE, r"\s+(?:of|for|about|showing|that\s+shows|on|with)\s+(?P<b>[^.,;:!?]+)",
+    r"|\bshow\s+(?:me|us)\s+(?:what|how)\s+(?P<c>[^.,;:!?]+?)\s+(?:looks?|works?)\b",
+    r"|\b(?:not|said|meant|wanted|asked\s+for)\s+(?P<d>[^.,;:!?]+)",
+])
+const ARTICLE: helpers.pattern.Pattern = words([r"^(?:(?:a|an|the|some|our|my|your|me|us|out|up|it|this|that|again)\s+)+"])
+/// A board asked for "as well" is one more tab even when an empty one is up.
+const ANOTHER: helpers.pattern.Pattern = words([r"\b(?:another|second|separate|extra|other|more)\b"])
+const EFFORT: helpers.pattern.Pattern = words([r"\b(?:effort|cost|work|time|difficulty|hard|complexity)\b"])
+const IMPACT: helpers.pattern.Pattern = words([r"\b(?:impact|value|benefit|reward|payoff)\b"])
+
+/// At most `n` characters.
+pub fn first(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let at = 0u64
+    let left = n
+    while left > 0 && at < s.len() { at = at + std.text.decode_char(s, at).len; left = left - 1 }
+    s[0..at].clone()
+}
+
+/// A text with its first letter as `case` makes it.
+fn with_first(s: str, case: |str| -> str) -> str { let head = first(s, 1); "${case(head)}${s[head.len()..s.len()]}" }
+pub fn capital(s: str) -> str { with_first(s, |c| std.text.upper(c)) }
+fn small(s: str) -> str { with_first(s, |c| std.text.lower(c)) }
+
+fn kind_heard(kind: str) -> str {
+    let kind = std.text.lower(kind)
+    match kind { "gole" | "gol" | "goul" | "gul" | "gall" => "goal", "risc" | "rysk" => "risk", _ => kind }
+}
+
+/// A spoken command on one line, with the usual mishearings of "add a" put right and a spoken quarter ("Q one") as Q1.
+pub fn spoken(text: str) -> str {
+    let s = helpers.notes.squeeze(text)
+    s = HEARD_AS_AT.swap(s, |f| "${f.get(s, 1) ?? ""}add ${f.get(s, 2) ?? ""}")
+    for p in [HEARD_RUN_TOGETHER, HEARD_KIND_FIRST] {
+        s = p.swap(s, |f| {
+            let kind = p.named(f, s, "kind") ?? ""
+            let an = if kind.starts_with("a") || kind.starts_with("A") { "an" } else { "a" }
+            "${f.get(s, 1) ?? ""}add $an ${kind_heard(kind)}"
+        })
+    }
+    QUARTER.swap(s, |f| match std.text.lower(f.get(s, 1) ?? "") { "one" => "Q1", "two" => "Q2", "three" => "Q3", _ => "Q4" })
+}
+
+/// The command without the call's mention of Hermes, on one line.
+pub fn bare(text: str) -> str {
+    let named = MENTION.swap_with(GREETING.swap_with(text, ""), " ")
+    first(std.text.trim_matches(helpers.notes.squeeze(named), " ,:"), COMMAND_CHARS)
+}
+
+/// What is asked in `text`, without the name, "can you" or "please".
+pub fn request_in(text: str) -> str { polite_off(bare(text)) }
+
+/// The command without "can you" or "please" in front.
+fn polite_off(command: str) -> str { POLITE.swap_with(command, "") }
+
+/// What `text` asks Hermes when it is a question, without the name or a greeting ("Hey Hermes, what did we decide?" is
+/// "what did we decide?"): it ends in "?" or opens like a question after any "can you" or "please".
+pub fn question(text: str) -> Option<str> {
+    let command = bare(text)
+    if command != "" && (command.ends_with("?") || QUESTION.starts(polite_off(command)).is_some()) { .Some(command) } else { .None }
+}
+
+/// What a command asks, without the name, "can you" or "please", or a sigh before it ("ugh, draw a circle").
+pub fn asked(text: str) -> str {
+    let command = polite_off(bare(text))
+    let calm = OUTBURST_FIRST.swap_with(command, "")
+    if calm != "" && FRUSTRATION.starts(command).is_none() { polite_off(calm) } else { command }
+}
+
+/// Whether `text` is only frustration, with nothing asked ("what the f---?").
+pub fn frustrated(text: str) -> bool { FRUSTRATION.starts(polite_off(bare(text))).is_some() }
+
+/// Whether `text` asks to see something drawn ("draw a circle", "show me a visualization of …").
+pub fn visual_ask(text: str) -> bool { VISUAL.is_in(asked(text)) }
+
+/// Whether `text` says the last thing drawn came out wrong ("that's not a circle", "try again").
+pub fn correction(text: str) -> bool { CORRECTION.starts(asked(text)).is_some() }
+
+/// Whether `text` is small talk ("thanks", "okay").
+pub fn chatter(text: str) -> bool { CHATTER.starts(polite_off(bare(text))).is_some() }
+
+/// What the text wants of the board, or none when it is not about the board. `view` is a request that may be about which
+/// boards are on screen ("go back to pricing", "side by side"); which one it is, if any, depends on the boards there are
+/// (`navigate`).
+pub fn intent(text: str, has_board: bool) -> Option<Intent> { wanted(text, has_board, true) }
+
+fn plainly(kind: str) -> Option<Intent> { .Some(Intent { kind: kind.clone(), number: .None }) }
+
+/// `intent`, and with `views` false what the text is when it is not about which boards are on screen.
+pub fn wanted(text: str, has_board: bool, views: bool) -> Option<Intent> {
+    let command = asked(text)
+    if command == "" || FRUSTRATION.starts(command).is_some() { return .None }
+    if UNDO.starts(command).is_some() { return plainly("undo") }
+    if RECAP.starts(command).is_some() { return plainly("recap") }
+    if SHOW.starts(command) is .Some(f) {
+        return .Some(Intent { kind: "show", number: if f.get(command, 1) is .Some(n) { whole_number(n) } else { .None } })
+    }
+    // "Bring up the agenda" with an agenda board up goes back to it; "start an agenda" makes another.
+    if views && has_board && VIEWS.is_in(command) && !CREATE.is_in(command) && STOP.starts(command).is_none() { return plainly("view") }
+    if named_board(command, has_board).is_some() || PLAIN.starts(command).is_some() { return plainly("new") }
+    if STOP.starts(command).is_some() { return plainly("stop") }
+    if NEW.is_in(command) { return plainly("new") }
+    // Asked to see something drawn, even as a question ("can you draw a circle?") and with no board up yet.
+    if VISUAL.is_in(command) || has_board && CORRECTION.starts(command).is_some() { return plainly("edit") }
+    if QUESTION.starts(command).is_some() { return .None }
+    let says = has_board && (EDITS.starts(command).is_some() || !command.ends_with("?") && SAYS_ITEM.is_in(command))
+    if BOARD_WORDS.is_in(command) || says { plainly("edit") } else { .None }
+}
+
+/// The key of the board asked for by name ("start a retro").
+fn named_board(command: str, has_board: bool) -> Option<str> {
+    let f = NAMED.starts(command)?
+    for key in ["meeting", "blank", "agenda", "decisions", "actions", "pros_cons", "timeline", "retro", "flow", "mindmap", "matrix", "compare"] {
+        if (NAMED.named(f, command, key) ?? "") == "" { continue }
+        // Names that are also the name of one block: with a board up, "make a mind map of ideas" puts the block on that
+        // board, and only "start a mind map" (or "a new one") starts a board of its own.
+        let is_block = key == "flow" || key == "mindmap" || key == "matrix" || key == "compare" || key == "timeline"
+        if is_block && has_board && NEW_VERB.starts(command).is_none() { return .None }
+        return .Some(key.clone())
+    }
+    .None
+}
+
+/// The thing a request to draw names, short and capitalized, or empty when it names none ("draw it again"): "draw a red
+/// triangle" is "Red triangle".
+pub fn subject(text: str) -> str {
+    let command = asked(text)
+    let .Some(f) = SUBJECT.find(command) else { return "" }
+    let found = ""
+    for i in 1..5u64 { if found == "" { found = f.get(command, i) ?? "" } }
+    let said = std.text.split_whitespace(helpers.notes.squeeze(ARTICLE.swap_with(helpers.notes.strip(found), "")))
+    while said.len() > 0 && among(std.text.lower(said[said.len() - 1]), ["please", "again", "now", "out", "up", "for", "me", "us"]) { said.truncate(said.len() - 1) }
+    let name = ""
+    for word in said {
+        let longer = if name == "" { word.clone() } else { "$name $word" }
+        if std.text.char_count(longer) > 40 { break }
+        name = longer
+    }
+    if name == "" { return "" }
+    // "Draw it", "that's not what I asked for", "it's not right": no thing named.
+    if among(std.text.lower(name), ["it", "that", "this", "one", "them", "these", "those"]) { return "" }
+    if among(std.text.lower(said[0]), ["what", "how", "right", "correct", "it", "that", "this", "my", "our"]) { return "" }
+    // "iPhone and Android" keeps its "iPhone"; "circle" is "Circle".
+    let second = first(name, 2)[first(name, 1).len()..first(name, 2).len()].clone()
+    if second != "" && std.text.lower(second) != second { name } else { capital(name) }
+}
+
+pub struct Template { pub board: std.json.Value, pub more: bool }
+
+/// Boards by name, ready at once: the title, the word after a topic's name, and the blocks. A plain whiteboard, or a
+/// meeting board, starts empty: what is said first decides its first block.
+fn starter(key: str) -> (str, str, str) {
+    match key {
+        "agenda" => ("Agenda", "agenda", r#"[{"id":"agenda","type":"list","title":"Agenda","kind":"notes","items":[]}]"#),
+        "decisions" => ("Decision log", "decisions", r#"[{"id":"decisions","type":"list","title":"Decisions","kind":"decisions","items":[]}]"#),
+        "actions" => ("Action items", "action items", r#"[{"id":"actions","type":"list","title":"Action items","kind":"actions","items":[]}]"#),
+        "pros_cons" => ("Pros and cons", "pros and cons", r#"[{"id":"pros","type":"list","title":"Pros","kind":"pros","items":[]},
+            {"id":"cons","type":"list","title":"Cons","kind":"cons","items":[]}]"#),
+        "timeline" => ("Timeline", "timeline", r#"[{"id":"timeline","type":"timeline","title":"Timeline","items":[]}]"#),
+        "retro" => ("Retro", "retro", r#"[{"id":"well","type":"list","title":"Went well","kind":"pros","items":[]},
+            {"id":"badly","type":"list","title":"Didn't go well","kind":"cons","items":[]},
+            {"id":"ideas","type":"list","title":"Ideas","kind":"notes","items":[]}]"#),
+        "flow" => ("Process", "process", r#"[{"id":"flow","type":"flow","title":"Steps","items":[]}]"#),
+        "mindmap" => ("Mind map", "", r#"[{"id":"map","type":"mindmap","title":"Ideas","items":[]}]"#),
+        "matrix" => ("Priorities", "priorities", r#"[{"id":"matrix","type":"matrix","title":"Impact and effort",
+            "x":{"low":"Low effort","high":"High effort"},"y":{"low":"Low impact","high":"High impact"},
+            "quadrants":{"tl":"Quick wins","tr":"Big bets","bl":"Fill-ins","br":"Not worth it"},"items":[]}]"#),
+        "compare" => ("Comparison", "comparison", r#"[{"id":"compare","type":"table","title":"Comparison","items":[]}]"#),
+        _ => (UNNAMED, "", "[]"),
+    }
+}
+
+/// A named board asked for ("Hermes, start a retro for the launch"), ready to send whole, and whether the request asks
+/// for content too, which the model then adds.
+pub fn template(text: str, has_board: bool) -> Option<Template> {
+    let command = polite_off(bare(text))
+    let by_name = named_board(command, has_board)
+    let rest = ""
+    if by_name.is_some() {
+        if NAMED.starts(command) is .Some(f) { rest = NAMED.named(f, command, "rest") ?? "" }
+    } else {
+        rest = PLAIN.named(PLAIN.starts(command)?, command, "rest") ?? ""
+    }
+    let key = by_name ?? "blank"
+    let (title, suffix, listed) = starter(key)
+    let blocks = std.json.Value.parse(listed) ?? .Null
+    let topic: Option<str> = if TOPIC.starts(rest) is .Some(f) { TOPIC.named(f, rest, "topic") } else { .None }
+    let more = MORE.is_in(rest)
+    // "Draw a timeline of World War Two" asks for what it shows too, not an empty timeline to fill.
+    let shows = blocks.len() > 0 && topic.is_some() && !more && helpers.pattern.of(r"^\s*of\b", "i").starts(rest).is_some()
+        && words([r"^(?:let'?s\s+)?(?:draw|do|put\s+up|bring\s+up)\b"]).starts(command).is_some()
+    if topic is .Some(said) && !more {
+        let name = capital(said)
+        title = if suffix != "" { helpers.notes.strip("$name $suffix") } else { name.clone() }
+        // A mind map's center is its topic.
+        if key == "mindmap" {
+            let center = std.json.Value.parse(r#"{"id":"map","type":"mindmap","title":"","items":[]}"#) ?? .Null
+            helpers.dict.set_text(mut center, "title", first(name, 40))
+            blocks = helpers.json.list([center])
+        }
+    } else if std.text.trim_matches(rest, " .!") != "" { more = true }
+    let board = helpers.json.Obj.new()
+    board.put("v", helpers.json.number(2))
+    board.text("title", first(title, 60))
+    board.put("blocks", move blocks)
+    .Some(Template { board: board.done(), more: more || shows })
+}
+
+/// The empty board a request for a new one goes on instead of a new tab. In a real call "Hey Hermes, start a whiteboard"
+/// was said three times while the call would not let the bot share its screen, and left three empty boards. The board on
+/// screen comes first, then the newest. One already named for something else ("Hiring", empty) is kept for that, unless
+/// the request is for the same name; "another board" always gets a new one.
+pub fn spare_board(boards: Vec<std.json.Value>, shown: i64, text: str, title: str) -> Option<i64> {
+    if ANOTHER.is_in(bare(text)) { return .None }
+    let count = boards.len().to_i64()
+    let order: Vec<i64> = [shown]
+    for i in 0..count { order.push(count - i) }
+    for n in order {
+        if n < 1 || n > count { continue }
+        let board = boards[(n - 1).to_u64()]
+        if board.is_null() || helpers.json.is_on(board, "blocks") || helpers.json.is_on(board, "recap") { continue }
+        let name = helpers.notes.squeeze(helpers.dict.words_at(board, "title"))
+        if name == "" || name == UNNAMED || title != "" && helpers.fold.text(name) == helpers.fold.text(helpers.notes.squeeze(title)) { return .Some(n) }
+    }
+    .None
+}
+
+fn ends(axis: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if axis is .Object { values, .. } { for i in 0..values.len() { out.push(said(values.get(i))) } }
+    std.text.join(out, " ")
+}
+
+/// A 2x2 block call with its corners named right for impact and effort, unless the speaker named them: the model
+/// sometimes swaps them. tl is the high end of y and the low end of x, so with y impact and x effort it is "Quick wins".
+pub fn corners(op: std.json.Value, said: str) -> std.json.Value {
+    let names = helpers.json.at(op, "quadrants")
+    let x = helpers.json.at(op, "x")
+    let y = helpers.json.at(op, "y")
+    if !names.is_object() || helpers.json.is_truthy(x) && !x.is_object() || helpers.json.is_truthy(y) && !y.is_object() { return op.clone() }
+    let low = std.text.lower(said)
+    if names is .Object { values, .. } {
+        for i in 0..values.len() { if helpers.json.is_truthy(values.get(i)) && low.contains(std.text.lower(helpers.dict.words(values.get(i)))) { return op.clone() } }
+    }
+    let upright = IMPACT.is_in(ends(y)) && EFFORT.is_in(ends(x))
+    if !upright && !(IMPACT.is_in(ends(x)) && EFFORT.is_in(ends(y))) { return op.clone() }
+    let named = helpers.json.Obj.new()
+    // An impact and effort 2x2's corners by where they are, as everyone names them.
+    for (q, impact_up, impact_right) in [("tl", "Quick wins", "Time sinks"), ("tr", "Big bets", "Big bets"), ("bl", "Fill-ins", "Fill-ins"), ("br", "Time sinks", "Quick wins")] {
+        named.text(q, if upright { impact_up } else { impact_right })
+    }
+    let out = op.clone()
+    helpers.dict.set(mut out, "quadrants", named.done())
+    move out
+}
+
+/// The room's word on one edit: what it did, the block an item was added to, the block that was added, and whether it
+/// drew an arrow.
+pub struct Done { pub what: str, pub added: str, pub block: str, pub joined: bool }
+
+fn count(n: u64, one: str) -> str { if n == 1 { "$n $one" } else { "$n ${one}s" } }
+
+/// What a command did, in words for the board's status bar: 'Added “Hire a designer” to Action items, owner Lee', 'Added
+/// 3 items to Risks', 'Changed “Beta”: done; changed “Pricing”: under way'. `started`: the title of the board it made.
+pub fn sentence(done: Vec<Done>, started: Option<str>, refused: u64) -> str {
+    let skipped = if refused > 0 { " ($refused skipped)" } else { "" }
+    if started is .Some(title) {
+        let items = 0u64
+        let blocks: Vec<str> = []
+        for d in done {
+            if d.added != "" { items = items + 1 }
+            if d.block != "" && !blocks.contains(d.block) { blocks.push(d.block.clone()) }
+        }
+        let parts: Vec<str> = []
+        if blocks.len() > 0 { parts.push(count(blocks.len(), "block")) }
+        if items > 0 { parts.push(count(items, "item")) }
+        return "Started “$title”${if parts.len() > 0 { ": ${std.text.join(parts, ", ")}" } else { "" }}$skipped"
+    }
+    if done.len() == 0 { return "No change$skipped" }
+    // Arrows drawn with other changes go last, by number: 'Added “Manager approves” to Refunds, and 2 arrows'.
+    let rest = done.filter { d => !d.joined }
+    let arrows = done.len() - rest.len()
+    if rest.len() == 0 { rest = done.clone(); arrows = 0 }
+    let tail = if arrows > 0 { ", and ${count(arrows, "arrow")}" } else { "" }
+    if rest.len() == 1 { return "${rest[0].what}$tail$skipped" }
+    let places: Vec<(str, u64)> = []
+    let items = 0u64
+    for d in rest {
+        if d.added == "" { continue }
+        items = items + 1
+        let at = places.find_index { p => p.0 == d.added }
+        if at is .Some(i) { places[i].1 = places[i].1 + 1 } else { places.push((d.added.clone(), 1)) }
+    }
+    if items == rest.len() {
+        let others: Vec<str> = []
+        for (place, n) in places.slice(1, places.len()) { others.push("$n to $place") }
+        let more = if others.len() > 0 { " and ${std.text.join(others, ", ")}" } else { "" }
+        return "Added ${count(places[0].1, "item")} to ${places[0].0}$more$tail$skipped"
+    }
+    // A few changes each say what they did, a new block with what was added to it:
+    // 'Picked “Priya” in Candidates; added the list “Decisions” with 1 item'. Too long for the status bar: the lead below.
+    let groups: Vec<(str, u64)> = []
+    let made: Vec<(str, u64)> = []
+    for d in rest {
+        if d.block != "" { made.push((d.block.clone(), groups.len())); groups.push((d.what.clone(), 0)); continue }
+        let into: Option<u64> = .None
+        // The last block of that name.
+        for (name, at) in made { if d.added != "" && name == d.added { into = .Some(at) } }
+        if into is .Some(i) { groups[i].1 = groups[i].1 + 1 } else { groups.push((d.what.clone(), 0)) }
+    }
+    let line = ""
+    for i in 0..groups.len() {
+        let (what, n) = groups[i]
+        let with = if n > 0 { " with ${count(n, "item")}" } else { "" }
+        line = if i == 0 { "$what$with" } else { "$line; ${small(what)}$with" }
+    }
+    line = "$line$tail"
+    if groups.len() <= 3 && std.text.char_count(line) <= 90 { return "$line$skipped" }
+    // A new block says the most ("Added the chart “Signups”"), then what was added to it; a tidy-up says the least.
+    let lead = rest.find_index { d => d.block != "" } ?? (rest.find_index { d => d.added != "" } ?? 0)
+    if rest[lead].block != "" && items == rest.len() - 1 && items > 0 { return "${rest[lead].what} with ${count(items, "item")}$tail$skipped" }
+    "${rest[lead].what}, and ${count(done.len() - 1, "more change")}$skipped"
+}

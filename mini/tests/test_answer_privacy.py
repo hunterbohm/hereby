@@ -16,7 +16,7 @@ from live_answer import NO_MEETING, answer, context
 from live_meeting_nudge import tick
 from lml_common import (atomic_write, config, dt, forgotten, read_json, read_jsonl,
                         select_session)
-from lml_hermes import header, CallFailed, call, forget, run_command, session_ids
+from lml_hermes import header, CallFailed, call, delete_ids, forget, run_command, session_ids
 from lml_records import Record
 from test_nudge import candidate
 
@@ -178,6 +178,17 @@ def test_prompt_preview_and_lock_mapping(root, hermes):
     assert not list((root / 'queries').glob('*'))
     for path in [root, root / 'locks', root / 'queries', root / 'sessions' / sid]:
         assert stat.S_IMODE(path.stat().st_mode) == 0o700
+
+
+def test_chats_are_deleted_several_at_once_and_the_ones_that_stay_are_named():
+    both = threading.Barrier(2, timeout=10)
+
+    def runner(argv, timeout):
+        both.wait()
+        code, said = {'gone': (1, 'Session not found'), 'busy': (1, 'Cannot delete active session')}.get(argv[3], (0, ''))
+        return SimpleNamespace(returncode=code, stdout='', stderr=said)
+
+    assert delete_ids({'gone', 'busy', 'a', 'b'}, runner) == {'busy'}
 
 
 def test_forget_deletes_mapped_and_tagged_ids(root, hermes):

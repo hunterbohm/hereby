@@ -8,7 +8,6 @@ from itertools import groupby
 from pathlib import Path
 
 from live_answer import read_brief
-from live_meeting_health import check as health_check
 import lml_settings
 from lml_attribute import attribute
 from lml_common import (append_jsonl, atomic_write, dt, forgotten, load_sessions, locked,
@@ -123,7 +122,10 @@ def throttle(state, candidate, session, now):
     return ''
 
 
-def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=run_command, deliver=None, screen=None):
+def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=run_command, screen=None):
+    """Checks the live call's new transcript lines against its brief. A nudge that passes every gate is written to
+    nudges/<sid>.jsonl with gate 'sent', which is all that shows it: the Mac's status feed puts it in the live call
+    window. Returns its text ('' for none). With `print_only` it is printed instead, and nothing is written there."""
     root, now = Path(root or root_path()), now or now_local()
     screen = screen or lml_screen.screen
     sessions = load_sessions(root, now, allow_test=True)
@@ -162,7 +164,8 @@ def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=ru
             next_cursor = max(new_seqs)
             if not hits:
                 state['cursor'] = next_cursor
-                atomic_write(state_path, state)
+                if not print_only:
+                    atomic_write(state_path, state)
                 return ''
             record_items = records(brief)
             packet = {'records': [r.__dict__ for r in record_items], 'finals': parts, 'hits': hits}
@@ -172,6 +175,12 @@ def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=ru
                         or throttle(state, candidate, session, now))
             def settle(candidate, reason, stage):
                 if forgotten(root, session.sid):
+                    return ''
+                message = '' if reason else (f"Heads up: {candidate['text']} (on record: {candidate['record_date']}, "
+                                             f"{candidate['record_source']})")
+                if print_only:
+                    if message:
+                        print('[NUDGE WOULD SHOW] ' + message, file=sys.stderr, flush=True)
                     return ''
                 entry = {'at': now.isoformat(), 'current_quote': candidate.get('current_quote', ''),
                          'record_quote': candidate.get('record_quote', ''), 'gate': reason or 'sent', 'stage': stage}
@@ -186,14 +195,6 @@ def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=ru
                     state['last_sent'] = now.isoformat()
                     state.setdefault('records_sent', []).append(normalize(candidate['record_quote']))
                 atomic_write(state_path, state)
-                if reason:
-                    return ''
-                message = f"Heads up: {candidate['text']} (on record: {candidate['record_date']}, {candidate['record_source']})"
-                if print_only:
-                    print('[NUDGE WOULD SEND] ' + message, file=sys.stderr, flush=True)
-                    return ''
-                if deliver is not None:
-                    deliver(message)
                 return message
             def delivery(response):
                 try:
@@ -203,6 +204,10 @@ def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=ru
                 candidate = candidate if isinstance(candidate, dict) else {}
                 return settle(candidate, judged(candidate), stage)
             stage, screen_error = 'strong', ''
+            # Time and count limits need no model answer. The duplicate limit does, so judged() checks that one.
+            limit = throttle(state, {}, session, now)
+            if limit:
+                return settle({}, limit, 'screen')
             try:
                 screened = screen(header() + prompt)
                 reason = judged(screened)
@@ -222,32 +227,22 @@ def tick(*, root=None, now=None, print_only=False, runner=None, hermes_runner=ru
 
 
 def main():
+    """One check of the live call, started by live-meeting-receive each time new transcript lines arrive. A nudge is a
+    notice in Hereby's live call window only: it is written to nudges/<sid>.jsonl, which the Mac's status feed reads.
+    Nothing is printed for anyone and nothing is sent to a phone."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--print', action='store_true', dest='print_only')
     args = parser.parse_args()
-    # Stdout is texted to the user, so a failure goes only to stderr, with exit 1 for the cron's failure log. The alert
-    # and the nudges fail on their own: one failing still runs the other. The message never quotes the exception, which
-    # can carry what was said in the call.
-    failed = False
     try:
-        alert = health_check(root_path(), now_local(), dry_run=args.print_only)
-        if alert:
-            print(alert, flush=True)
+        tick(print_only=args.print_only)
     except lml_settings.SettingsError as exc:
         print(exc, file=sys.stderr)
         return 1
     except Exception as exc:
-        print(f'Hereby health check failed ({type(exc).__name__}).', file=sys.stderr)
-        failed = True
-    try:
-        tick(print_only=args.print_only, deliver=lambda text: print(text, flush=True))
-    except lml_settings.SettingsError as exc:
-        print(exc, file=sys.stderr)
+        # The message never quotes the exception, which can carry what was said in the call.
+        print(f'Meeting nudge check failed ({type(exc).__name__}).', file=sys.stderr)
         return 1
-    except Exception as exc:
-        print(f'Meeting nudge tick failed ({type(exc).__name__}).', file=sys.stderr)
-        failed = True
-    return 1 if failed else 0
+    return 0
 
 
 if __name__ == '__main__':

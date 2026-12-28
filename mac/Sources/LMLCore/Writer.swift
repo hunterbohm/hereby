@@ -20,8 +20,11 @@ public actor SessionWriter {
     private var meta: SessionMeta
     private var lastPublish: Date?
     private var lastHeartbeat: Date?
-    public init(sid: String, startedAt: Date, directory: URL?, test: Bool = false, kind: CaptureKind = .call) {
-        self.sid = sid; self.kind = kind; self.directory = directory; meta = SessionMeta(sid: sid, started_at: startedAt, test: test, kind: kind)
+    /// Called when the call's final lines change, so the panel shows words as they land rather than at its next look.
+    private let onLine: (@Sendable () -> Void)?
+    public init(sid: String, startedAt: Date, directory: URL?, test: Bool = false, kind: CaptureKind = .call,
+                onLine: (@Sendable () -> Void)? = nil) {
+        self.onLine = onLine; self.sid = sid; self.kind = kind; self.directory = directory; meta = SessionMeta(sid: sid, started_at: startedAt, test: test, kind: kind)
         rings = Dictionary(uniqueKeysWithValues: Channel.channels(for: kind).map { ($0, EnergyRing()) })
         activity = startedAt
     }
@@ -87,6 +90,7 @@ public actor SessionWriter {
             lastFinalEnd[result.ch] = max(lastFinalEnd[result.ch] ?? final.ts1, final.ts1)
             activity = max(activity, final.ts1)
             if result.ch == .them { retractEchoLines(near: final) }
+            onLine?()
             return final
         }
         partialResults[result.ch] = result
@@ -170,12 +174,22 @@ public actor SessionWriter {
             try PrivateFiles.write(meta, to: directory.appendingPathComponent("meta.json")); lastHeartbeat = now
         }
     }
-    public func saveSpeakers(_ turns: SpeakerTurns) throws {
-        guard !discarded, persisted, let directory else { return }
+    /// `resumed` is `meta.resumed` as the filing started: one the call came back from saves and closes nothing.
+    public func saveSpeakers(_ turns: SpeakerTurns, resumed: Int? = nil) throws {
+        guard !discarded, persisted, meta.resumed == resumed, let directory else { return }
         try PrivateFiles.write(turns, to: directory.appendingPathComponent(SyncFile.speakers.rawValue))
     }
     public func discard() {
         discarded = true; persisted = false; bufferedFinals.removeAll(); partialResults.removeAll(); finals.removeAll(); lines.removeAll()
+    }
+    /// The call came back after it was filed, or while it was being filed.
+    public func resume(at now: Date) throws {
+        meta.state = .active; meta.ended_at = nil; meta.resumed = (meta.resumed ?? 0) + 1
+        activity = max(activity, now)
+        try publish(at: now, force: true)
+    }
+    public func close(at now: Date, resumed: Int?) throws {
+        if meta.resumed == resumed { try close(at: now) }
     }
     public func close(at now: Date) throws {
         meta.state = .closed; meta.ended_at = now

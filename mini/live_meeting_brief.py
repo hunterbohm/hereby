@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
-from lml_common import (atomic_write, config, dt, locked, now_local,
+from lml_common import (atomic_write, config, dt, forgotten_sids, locked, now_local,
                         read_json, read_jsonl, root_path, safe_key)
 from lml_events import is_meeting, window_start
 from lml_hermes import forget, run_command
@@ -40,7 +40,7 @@ def _read(path, limit=None):
     try:
         text = Path(path).read_text(encoding='utf-8')
         return text[:limit] if limit else text
-    except OSError:
+    except (OSError, ValueError):
         return ''
 
 
@@ -79,8 +79,8 @@ def load_vault(vault, project_map=None, meeting_notes=None):
         meta, body = front_matter(_read(path))
         meetings.append(Note(path, meta, body))
     try:
-        with Path(project_map).open(encoding='utf-8') as stream:
-            projects = tuple(csv.DictReader(stream, delimiter='\t'))
+        with Path(project_map).open(encoding='utf-8', errors='replace') as stream:
+            projects = tuple(csv.DictReader(stream, restval='', delimiter='\t'))
     except (OSError, TypeError):
         projects = ()
     return Vault(Path(vault), tuple(people), tuple(meetings), projects)
@@ -345,15 +345,26 @@ def maintenance(root, now, *, settings=None, runner=run_command):
     settings = settings or recorder_settings()
     cutoff = now - timedelta(days=settings['retention_days'])
     state = read_json(root / 'maintenance.json', {})
-    forgotten_sids = {item['sid'] for item in read_jsonl(root / 'forgotten.jsonl') if item.get('sid')}
+    gone = forgotten_sids(root)
+    expired = gone - forgotten_sids(root, expired=False)
     pending = {p.stem for p in (root / 'deletions').glob('*.json')}
-    for sid in sorted(forgotten_sids | pending):
+    stuck = set()
+
+    def delete(sid, **kind):
+        """One that cannot be deleted now is left for the next run, and the others are still tried."""
+        if sid in stuck:
+            return
+        try:
+            if any(forget(root, sid, runner=runner, **kind)):
+                stuck.add(sid)
+        except Exception:
+            stuck.add(sid)
+
+    for sid in sorted(gone | pending):
         if ((root / 'sessions' / safe_key(sid)).exists() or
                 (root / 'hermes_map' / (sid + '.jsonl')).exists() or sid in pending):
-            remaining, waiting = forget(root, sid, runner=runner)
-            if remaining or waiting:
-                raise RuntimeError('Meeting deletion incomplete')
-    if state.get('date') == now.date().isoformat():
+            delete(sid, expired=sid in expired)
+    if not stuck and state.get('date') == now.date().isoformat():
         return
     for path in (root / 'sessions').glob('*'):
         meta = read_json(path / 'meta.json', {})
@@ -362,85 +373,91 @@ def maintenance(root, now, *, settings=None, runner=run_command):
         except (KeyError, ValueError):
             old = path.stat().st_mtime < cutoff.timestamp()
         if old:
-            remaining, waiting = forget(root, path.name, runner=runner)
-            if remaining or waiting:
-                raise RuntimeError('Meeting deletion incomplete')
+            delete(path.name, expired=True)
     for mapping in (root / 'hermes_map').glob('*.jsonl'):
         if (root / 'sessions' / mapping.stem).exists():
             continue
         latest = max((dt(item['at']).timestamp() for item in read_jsonl(mapping) if item.get('at')),
                      default=mapping.stat().st_mtime)
         if latest < cutoff.timestamp():
-            remaining, waiting = forget(root, mapping.stem, runner=runner)
-            if remaining or waiting:
-                raise RuntimeError('Meeting deletion incomplete')
+            delete(mapping.stem, expired=True)
     for directory in ('briefs', 'nudges', 'queries'):
         for path in (root / directory).glob('*'):
             if path.is_file() and path.stat().st_mtime < cutoff.timestamp():
                 path.unlink()
+    if stuck:
+        raise RuntimeError('Meeting deletion incomplete')
     with locked(root / '.forgotten.lock'):
-        tombstones = [item for item in read_jsonl(root / 'forgotten.jsonl') if dt(item['at']) >= cutoff]
+        # What the user forgot stays listed for good: its note can still be filed, and would bring it back to the iPhone.
+        tombstones = [item for item in read_jsonl(root / 'forgotten.jsonl') if not item.get('expired') or dt(item['at']) >= cutoff]
         atomic_write(root / 'forgotten.jsonl', ''.join(json.dumps(item) + '\n' for item in tombstones))
     atomic_write(root / 'maintenance.json', {'date': now.date().isoformat()})
+
+
+def refresh(root, now, sources, settings):
+    """Writes the schedule and the briefs of the meetings that start in the next ten minutes."""
+    sources = sources or Sources.production(lml_settings.load())
+    raw, health = sources.events(NEXT_LOOKAHEAD_DAYS * 24 * 60)
+    if not health.get('ok'):
+        raise RuntimeError('Calendar unavailable')
+    events = normalize_events(raw, sources)
+    cached_schedule = read_json(root / 'schedule.json', {})
+    cached = cached_schedule.get('events', [])
+    authoritative = health.get('status') == 'ok'
+    by_key = {e['key']: e for e in cached
+              if dt(e['end']) + timedelta(minutes=10) >= now
+              and (not authoritative or dt(e['end']) <= now)}
+    cached_by_key = {e['key']: e for e in cached}
+    for event in events:
+        previous = cached_by_key.get(event['key'], {})
+        if previous.get('start') == event['start'] and dt(event['start']) <= now and previous.get('window_start'):
+            event['window_start'] = previous['window_start']
+    vault = functools.cache(sources.vault)
+    if authoritative:
+        upcoming = [e for e in events if dt(e['start']) <= now + timedelta(hours=24)]
+        for event in upcoming:
+            event['vocabulary'] = vocabulary(event, vault())
+            event['people'] = people(event, vault(), sources.emails, sources.domains)
+        by_key.update({e['key']: e for e in upcoming})
+    schedule_events = list(by_key.values())
+    later = None
+    if authoritative and not any(is_meeting(e) and dt(e['end']) > now for e in schedule_events):
+        later = min((e for e in events if is_meeting(e) and dt(e['end']) > now), key=lambda e: (dt(e['start']), e['key']), default=None)
+    fields = ('key', 'start', 'end', 'has_conference', 'attendee_count')
+    if authoritative:
+        schedule = [{**{k: e[k] for k in fields}, 'others': e.get('others'), 'title': e.get('title'), 'meeting_url': e.get('meeting_url'),
+                     'event_id': e.get('event_id'), 'vocabulary': e.get('vocabulary', []), 'people': e.get('people', []),
+                     'window_start': window_start(e, schedule_events).isoformat()}
+                    for e in schedule_events]
+        payload = {'v': 1, 'at': now.isoformat(),
+                   'retention_days': settings['retention_days'], 'events': schedule}
+        if later:
+            payload['next'] = {**{k: later[k] for k in (*fields, 'title', 'meeting_url', 'event_id')},
+                               'people': people(later, vault(), sources.emails, sources.domains)}
+    else:
+        payload = {**cached_schedule, 'events': schedule_events}
+    atomic_write(root / 'schedule.json', payload)
+    fingerprints = read_json(root / 'briefs' / '.fingerprints.json', {})
+    for event in events:
+        if not (0 <= (dt(event['start']) - now).total_seconds() <= 600) or event['attendee_count'] < 2:
+            continue
+        fingerprint = hashlib.sha256(json.dumps(event['raw'], sort_keys=True).encode()).hexdigest()
+        path = root / 'briefs' / (event['key'] + '.md')
+        if fingerprints.get(event['key']) == fingerprint and path.exists():
+            continue
+        atomic_write(path, build_brief(event, sources, now, vault_context(event, vault())))
+        fingerprints[event['key']] = fingerprint
+    atomic_write(root / 'briefs' / '.fingerprints.json', fingerprints)
 
 
 def run(*, root=None, now=None, sources=None, settings=None, runner=run_command):
     root, now = Path(root or root_path()), now or now_local()
     settings = settings or recorder_settings()
     with locked(root / '.brief.lock'):
-        maintenance(root, now, settings=settings, runner=runner)
-        sources = sources or Sources.production(lml_settings.load())
-        raw, health = sources.events(NEXT_LOOKAHEAD_DAYS * 24 * 60)
-        if not health.get('ok'):
-            raise RuntimeError('Calendar unavailable')
-        events = normalize_events(raw, sources)
-        cached_schedule = read_json(root / 'schedule.json', {})
-        cached = cached_schedule.get('events', [])
-        authoritative = health.get('status') == 'ok'
-        by_key = {e['key']: e for e in cached
-                  if dt(e['end']) + timedelta(minutes=10) >= now
-                  and (not authoritative or dt(e['end']) <= now)}
-        cached_by_key = {e['key']: e for e in cached}
-        for event in events:
-            previous = cached_by_key.get(event['key'], {})
-            if previous.get('start') == event['start'] and dt(event['start']) <= now and previous.get('window_start'):
-                event['window_start'] = previous['window_start']
-        vault = functools.cache(sources.vault)
-        if authoritative:
-            upcoming = [e for e in events if dt(e['start']) <= now + timedelta(hours=24)]
-            for event in upcoming:
-                event['vocabulary'] = vocabulary(event, vault())
-                event['people'] = people(event, vault(), sources.emails, sources.domains)
-            by_key.update({e['key']: e for e in upcoming})
-        schedule_events = list(by_key.values())
-        later = None
-        if authoritative and not any(is_meeting(e) and dt(e['end']) > now for e in schedule_events):
-            later = min((e for e in events if is_meeting(e) and dt(e['end']) > now), key=lambda e: (dt(e['start']), e['key']), default=None)
-        fields = ('key', 'start', 'end', 'has_conference', 'attendee_count')
-        if authoritative:
-            schedule = [{**{k: e[k] for k in fields}, 'others': e.get('others'), 'title': e.get('title'), 'meeting_url': e.get('meeting_url'),
-                         'event_id': e.get('event_id'), 'vocabulary': e.get('vocabulary', []), 'people': e.get('people', []),
-                         'window_start': window_start(e, schedule_events).isoformat()}
-                        for e in schedule_events]
-            payload = {'v': 1, 'at': now.isoformat(),
-                       'retention_days': settings['retention_days'], 'events': schedule}
-            if later:
-                payload['next'] = {**{k: later[k] for k in (*fields, 'title', 'meeting_url', 'event_id')},
-                                   'people': people(later, vault(), sources.emails, sources.domains)}
-        else:
-            payload = {**cached_schedule, 'events': schedule_events}
-        atomic_write(root / 'schedule.json', payload)
-        fingerprints = read_json(root / 'briefs' / '.fingerprints.json', {})
-        for event in events:
-            if not (0 <= (dt(event['start']) - now).total_seconds() <= 600) or event['attendee_count'] < 2:
-                continue
-            fingerprint = hashlib.sha256(json.dumps(event['raw'], sort_keys=True).encode()).hexdigest()
-            path = root / 'briefs' / (event['key'] + '.md')
-            if fingerprints.get(event['key']) == fingerprint and path.exists():
-                continue
-            atomic_write(path, build_brief(event, sources, now, vault_context(event, vault())))
-            fingerprints[event['key']] = fingerprint
-        atomic_write(root / 'briefs' / '.fingerprints.json', fingerprints)
+        try:
+            refresh(root, now, sources, settings)
+        finally:
+            maintenance(root, now, settings=settings, runner=runner)
 
 
 def main():
@@ -450,7 +467,7 @@ def main():
         print(exc, file=sys.stderr)
         return 1
     except Exception:
-        # Nonzero, so Hermes cron shows the job failing instead of "ok" while the schedule goes stale.
+        # Nonzero, so the job counts as failing instead of "ok" while the schedule goes stale.
         print('Meeting brief tick failed.', file=sys.stderr)
         return 1
     return 0

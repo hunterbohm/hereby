@@ -1,0 +1,70 @@
+/// The arguments of a command that takes a few words and flags, refused in the words Python's `argparse` uses.
+namespace helpers.args
+
+/// A flag written `name VALUE` takes one.
+pub struct Command { name: str, words: Vec<str>, flags: Vec<str>, about: str }
+pub struct Asked { words: Vec<str>, flags: Vec<str>, values: Vec<(str, str)> }
+
+pub fn Asked.value(a: Asked, flag: str) -> Option<str> {
+    let found: Option<str> = .None
+    for v in a.values { if v.0 == flag { found = .Some(v.1.clone()) } }
+    found
+}
+
+pub fn Command.usage(c: Command) -> str {
+    let flags = std.text.join([" [--$f]" for f in c.flags], "")
+    let words = std.text.join([" $w" for w in c.words], "")
+    "usage: ${c.name} [-h]$flags$words"
+}
+
+/// Says what is wrong with the arguments. The exit status for it is 2.
+pub fn Command.refuse(c: Command, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${c.usage()}\n${c.name}: error: $why")
+    2
+}
+
+fn is_flag(a: str) -> bool { a.starts_with("-") && a.len() > 1 && !(a.byte(1) >= 48u8 && a.byte(1) <= 57u8) }
+
+/// The name of the flag that `a` gives a value to, here or in the next argument.
+fn valued(c: Command, a: str) -> Option<str> {
+    for f in c.flags { let at = std.text.find(f, " ") ?? continue; if a == "--${f[0..at]}" || a.starts_with("--${f[0..at]}=") { return .Some(f[0..at].clone()) } }
+    .None
+}
+
+/// The words and flags, or the exit status when they were refused or help was asked for. `wrong` says what is wrong with
+/// the word at a place. They are judged in order: a bad one ahead of `-h` is refused.
+pub fn Command.read(c: Command, args: Vec<str>, wrong: |u64, str| -> Option<str>) -> Result<Asked, u8> needs { std.sys.Stdio } {
+    let words: Vec<str> = []
+    let flags: Vec<str> = []
+    let extra: Vec<str> = []
+    let help = false
+    let values: Vec<(str, str)> = []
+    let waiting = ""
+    for a in args {
+        if waiting != "" && !is_flag(a) { values.push((waiting, a.clone())); waiting = ""; continue }
+        if waiting != "" { break }
+        if a == "-h" || a == "--help" { help = true; break }
+        if a.starts_with("--") && c.flags.contains(a[2..a.len()].clone()) { flags.push(a[2..a.len()].clone()); continue }
+        if valued(c, a) is .Some(name) {
+            if a.contains("=") { values.push((name.clone(), a[name.len() + 3..a.len()].clone())) } else { waiting = name }
+            continue
+        }
+        if is_flag(a) || words.len() == c.words.len() { extra.push(a.clone()); continue }
+        if wrong(words.len(), a) is .Some(why) { return .Err(c.refuse("argument ${c.words[words.len()]}: $why")) }
+        words.push(a.clone())
+    }
+    if waiting != "" { return .Err(c.refuse("argument --$waiting: expected one argument")) }
+    if help { let _ = try std.sys.Stdio.write_out("${c.usage()}\n${c.about}"); return .Err(0) }
+    if words.len() < c.words.len() {
+        return .Err(c.refuse("the following arguments are required: ${std.text.join(c.words.slice(words.len(), c.words.len()), ", ")}"))
+    }
+    if extra.len() > 0 { return .Err(c.refuse("unrecognized arguments: ${std.text.join(extra, " ")}")) }
+    .Ok(Asked { words, flags, values })
+}
+
+/// A size or place in a file: digits only.
+pub fn count(text: str) -> Option<u64> {
+    if text == "" { return .None }
+    for i in 0..text.len() { if text.byte(i) < 48u8 || text.byte(i) > 57u8 { return .None } }
+    .Some(std.num.parse_u64(text) ?? return .None)
+}

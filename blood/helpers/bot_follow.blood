@@ -1,0 +1,227 @@
+/// Following the calls: `tick` runs once a minute and returns at once, handing on what is kept for the owner and starting the
+/// follower; `follow` does the checking and keeps watching while a call is joining, under way or about to start.
+namespace helpers.bot_follow
+
+/// The follower looks at a bot joining or waiting to be let in this often, so its whiteboard starts within seconds of it
+/// being let in; at a call under way (its chat, its audio, a removal from the panel) this often; and does the full check
+/// this often.
+const LOOK_JOINING_S: i64 = 2
+const LOOK_S: i64 = 5
+const CHECK_EVERY_S: i64 = 60
+/// The follower keeps running from this long before a calendar call's bot is due, so the bot is sent on the second even if
+/// the minute job runs only every 2 minutes.
+const WAKE_AHEAD_S: i64 = 150
+
+fn follow_lock(store: helpers.bot_store.Store) -> str { "${store.root}/tick.lock" }
+
+/// `tick`: the once-a-minute job. It starts the follower unless it is still running, then sends the owner what the follower
+/// left for them. It never waits on the calls: a tick that watched them for 45 seconds ran only every 2 minutes (a rehearsal
+/// on 2026-11-21: the board 72 seconds after the bot was let in).
+pub fn tick(app: helpers.bot_client.App) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    if !helpers.bot_store.is_held(follow_lock(app.store))? {
+        // Its log is emptied each start: it holds what the last follower printed, which is only ever a failure.
+        helpers.bot_call.start(["follow"], "${app.store.root}/follow.log", true)?
+    }
+    send_outbox(app.store)?
+}
+
+/// `follow`: a full check, then, while a call needs watching, a look every few seconds and a full check every minute, until
+/// nothing is joining, in a call, or about to start. What the owner should be told goes in the outbox, which the next tick
+/// sends.
+pub fn follow(mut app: helpers.bot_client.App)
+    needs { helpers.child.Unix, helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    let .Some(mine) = helpers.bot_store.try_lock(follow_lock(app.store))? else { return }
+    defer std.sys.Fs.close_quiet(move mine)
+    let checked: Option<i64> = .None
+    loop {
+        let now = std.sys.Clock.now().to_i64()
+        let is_due = if checked is .Some(at) { now - at >= CHECK_EVERY_S * 1_000_000_000 } else { true }
+        if is_due { checked = .Some(now) }
+        let text = if is_due { check(mut app)? } else { look(mut app)? }
+        post(app.store, text)?
+        let .Some(wait) = watching(app.store)? else { return }
+        std.time.sleep(std.time.seconds(wait))
+    }
+}
+
+/// One full pass over the opt-ins and calls. Gives what the owner should be told, as one text.
+pub fn check(mut app: helpers.bot_client.App) -> str
+    needs { helpers.child.Unix, helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    let messages: Vec<str> = []
+    let problems: Vec<str> = []
+    let chats: Vec<helpers.bot_chat.Question> = []
+    // Only this pass writes the tick state, so it is read once here and written at the end.
+    let state = app.store.tick()
+    let events = helpers.bot_schedule.read_calendar(app.store, state, mut problems)?
+    let waiting: Vec<str> = []
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        waiting = helpers.bot_schedule.reconcile(app.store, mut state, mut messages, events)?
+    }
+    for key in waiting { helpers.bot_schedule.ensure_bot(mut app, key, mut messages)? }
+    for record in app.store.bots() {
+        let bot_id = helpers.dict.words_at(record, "bot_id")
+        if !helpers.bot_store.is_over(record) { helpers.bot_call.advance(mut app, bot_id, mut messages, mut problems, mut chats); continue }
+        announce_once(app.store, bot_id, mut messages)?
+        // A room that could not be read when its call ended: its final boards are kept, then it is closed.
+        helpers.bot_board.close_finished_room(app, bot_id)?
+    }
+    helpers.bot_forget.forget_forgotten(mut app)?
+    helpers.bot_forget.prune(mut app)?
+    let problem = std.text.join(problems, "; ")
+    if problem != "" && problem != helpers.dict.words_at(state, "last_error") { messages.push("The meeting notetaker check hit a problem: $problem") }
+    helpers.dict.set(mut state, "last_error", if problem == "" { .Null } else { helpers.json.text(problem) })
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        app.store.put_tick(state)?
+    }
+    pull_running_audio(mut app)?
+    for text in helpers.bot_chat.answer(mut app, chats)? { messages.push(text.clone()) }
+    std.text.join(messages, "\n")
+}
+
+fn announce_once(store: helpers.bot_store.Store, bot_id: str, mut messages: Vec<str>) needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let held = store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = store.bot(bot_id)
+    let before = helpers.dict.items_at(record, "told").len()
+    helpers.bot_call.announce(mut record, mut messages)
+    if helpers.dict.items_at(record, "told").len() != before { store.put(record)? }
+}
+
+/// A quick look between full checks: a calendar call's bot that is due now, a bot let in or gone, a call taken off the
+/// panel, the chat questions. Problems wait for the next full check, which reports them once.
+pub fn look(mut app: helpers.bot_client.App) -> str
+    needs { helpers.child.Unix, helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    let messages: Vec<str> = []
+    let problems: Vec<str> = []
+    let chats: Vec<helpers.bot_chat.Question> = []
+    start_due(mut app)?
+    for record in app.store.bots() {
+        if helpers.bot_store.is_active(record) { helpers.bot_call.advance(mut app, helpers.dict.words_at(record, "bot_id"), mut messages, mut problems, mut chats) }
+    }
+    pull_running_audio(mut app)?
+    for text in helpers.bot_chat.answer(mut app, chats)? { messages.push(text.clone()) }
+    std.text.join(messages, "\n")
+}
+
+/// Starts the bot of each calendar call that is due and has not been tried yet, on the second. One that failed is tried
+/// again by the full check each minute, which also tells the owner.
+fn start_due(mut app: helpers.bot_client.App)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let keys: Vec<str> = []
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let optins = app.store.optins()
+        for key in helpers.dict.keys_of(optins) {
+            let entry = helpers.json.at(optins, key)
+            if !helpers.json.is_on(entry, "bot_id") && !helpers.json.is_on(entry, "failures") { keys.push(key.clone()) }
+        }
+    }
+    let unheard: Vec<str> = []
+    for key in keys { helpers.bot_schedule.ensure_bot(mut app, key, mut unheard)? }
+}
+
+/// Seconds until the follower looks again, or none when nothing needs it.
+fn watching(store: helpers.bot_store.Store) -> Option<i64> needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let phases = [helpers.bot_store.phase(r) for r in store.bots()]
+    let now = helpers.moment.now()
+    let optins = store.optins()
+    let joins = phases.contains("joining") || phases.contains("waiting_room")
+    for key in helpers.dict.keys_of(optins) {
+        let entry = helpers.json.at(optins, key)
+        if joins || !entry.is_object() || helpers.json.is_on(entry, "bot_id") || helpers.bot_store.moment(entry, "end")?.us <= now.us { continue }
+        if helpers.bot_store.moment(entry, "start")?.add_s(-helpers.bot_schedule.LEAD_S - WAKE_AHEAD_S).us <= now.us { joins = true }
+    }
+    if joins { .Some(LOOK_JOINING_S) } else if phases.contains("in_call") { .Some(LOOK_S) } else { .None }
+}
+
+/// Has the once-a-minute job run now for a call that needs the follower at once, unless there is one. The follower comes from
+/// that job, not from this command, which the panel runs over ssh, outside the user's login session.
+pub fn watch_now(store: helpers.bot_store.Store) needs { helpers.child.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    if watching(store)?.is_some() && !helpers.bot_store.is_held(follow_lock(store))? { helpers.schedule.start_soon("meeting-bot-tick") }
+}
+
+// The audio.
+
+/// Copies the call's audio recorded since the last copy from the bot to here: on each pass while the call runs, so a bot lost
+/// in the middle loses at most its last few seconds, and the rest once it is over. `running`: only while the call is still
+/// under way, so a copy taken after filing cannot leave the audio behind.
+pub fn pull_audio(mut app: helpers.bot_client.App, bot_id: str, running: bool)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let files = app.store.files(bot_id)
+    let mine = helpers.bot_store.hold(files.lock("audio"))?
+    defer std.sys.Fs.close_quiet(move mine)
+    if running && helpers.bot_store.phase(app.store.bot(bot_id)) != "in_call" { return }
+    let have = helpers.bot_call.audio_here(app.store, bot_id).to_u64()
+    helpers.bot_store.private_dir(files.audio())?
+    // A short wait while the call runs, so a slow answer does not hold up the chat passes; the next pass tries again.
+    app.service.append("/bots/$bot_id/audio?from=$have", "${files.audio()}/call.ogg", have, if running { 30_000 } else { 300_000 })?
+}
+
+/// This pass's copy for each call under way. One that fails waits for the next pass; filing fetches the rest.
+fn pull_running_audio(mut app: helpers.bot_client.App)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    for record in app.store.bots() {
+        if helpers.bot_store.phase(record) != "in_call" { continue }
+        let copied = try pull_audio(mut app, helpers.dict.words_at(record, "bot_id"), true)
+        if copied is .Err(why) && !why.is_service() { fail why.clone() }
+    }
+}
+
+// What waits for the owner.
+
+fn outbox(store: helpers.bot_store.Store) -> str { "${store.root}/outbox.jsonl" }
+
+/// Keeps `text` for the owner until a tick has sent it.
+fn post(store: helpers.bot_store.Store, text: str) needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    if text == "" { return }
+    let held = helpers.bot_store.hold("${store.root}/locks/outbox.lock")?
+    defer std.sys.Fs.close_quiet(move held)
+    let line = helpers.json.Obj.new()
+    line.text("at", helpers.moment.now().iso())
+    line.text("text", text)
+    helpers.bot_store.append_line(outbox(store), line.done())?
+}
+
+fn sent(text: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    try { helpers.health.deliver(text)? } catch {
+        std.sys.IoError { kind, path } => fail helpers.bot_store.other("OSError: ${std.sys.IoKind.message(kind)}: '$path'"),
+        helpers.settings.Wrong { message } => fail helpers.bot_store.other("SettingsError: $message"),
+        helpers.health.BadWords { } => fail helpers.bot_store.other("ValueError: No closing quotation"),
+    }
+}
+
+/// Sends the owner what the follower kept for them, oldest first, as one text. It leaves the outbox only once it has gone, so
+/// what could not be sent goes with the next tick. The follower may add to the outbox meanwhile.
+fn send_outbox(store: helpers.bot_store.Store) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let path = outbox(store)
+    let locks = "${store.root}/locks"
+    let .Some(mine) = helpers.bot_store.try_lock("$locks/sending.lock")? else { return }
+    defer std.sys.Fs.close_quiet(move mine)
+    let lines: Vec<std.json.Value> = []
+    let size = 0u64
+    {
+        let held = helpers.bot_store.hold("$locks/outbox.lock")?
+        defer std.sys.Fs.close_quiet(move held)
+        lines = helpers.json.read_lines(path)
+        size = helpers.bot_store.size(path)
+    }
+    if size == 0 { return }
+    let text = std.text.join([helpers.dict.words_at(l, "text") for l in lines if helpers.json.is_on(l, "text")], "\n")
+    if text != "" && !sent(text)? { fail helpers.bot_store.failure("a message for you could not be sent") }
+    let held = helpers.bot_store.hold("$locks/outbox.lock")?
+    defer std.sys.Fs.close_quiet(move held)
+    let all = helpers.bot_store.read(path)?
+    let later = all.view_of()[size..all.len()]
+    if later.len > 0 { helpers.bot_store.write(path, later)? } else { helpers.bot_store.remove(path) }
+}

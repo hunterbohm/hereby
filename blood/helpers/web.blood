@@ -1,0 +1,120 @@
+/// Web requests, made by the system's libcurl (web.c): Blood's own TLS has had no security review.
+namespace helpers.web
+
+/// As much of an answer as is taken at once.
+const PIECE: u64 = 65_536
+
+pub struct Ask { pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub body: str, pub timeout_ms: u64 }
+pub struct Answer { pub status: u64, pub headers: Vec<(str, str)>, pub body: std.bytes.Bytes }
+
+@derive(Copy)
+pub enum Why { TimedOut, CannotConnect, CutOff }
+/// No whole answer came. An answer with an error status is an `Answer`.
+@derive(Copy)
+pub struct Down { pub why: Why }
+
+shareable extern service Curl {
+    fn soon() = "hereby_web_soon";
+    fn finish() = "hereby_web_finish";
+    fn start(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_ms: u64, quiet: i32) -> u64 = "hereby_web_start";
+    fn read(of: u64, mut to: [u8]) -> u64 = "hereby_web_read";
+    fn end(of: u64) -> i32 = "hereby_web_end";
+}
+
+/// The headers, one a line. A line end inside one would start another.
+fn lines(headers: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for (name, value) in headers {
+        let line: [u8] = "$name: $value"
+        for c in line { if c != 10u8 && c != 13u8 && c != 0u8 { out.push_byte(c) } }
+        out.push_byte(10u8)
+    }
+    out
+}
+
+/// Gets ready for a request that is about to be made, while its words and key are put together.
+pub fn soon() needs { Curl } { Curl.soon() }
+/// Must be the last thing a program does, or one that stops early may crash as it ends.
+pub fn finish() needs { Curl } { Curl.finish() }
+
+/// How long a request may take: `timeout_ms` for all of it, or that long at a time with nothing coming.
+@derive(Copy, std.Eq)
+pub enum Limit { Whole, Quiet }
+
+/// What an answer says before its body.
+pub struct Head { pub status: u64, pub headers: Vec<(str, str)>, priv end: u64 }
+
+/// The head of an answer, once all of it is there. One that only says to go on is passed over.
+fn head(b: std.bytes.Bytes) -> Option<Head> {
+    let from = 0u64
+    loop {
+        let all = b.view_of()
+        let end = from
+        loop {
+            if end + 4 > all.len { return .None }
+            if all[end] == 13u8 && all[end + 1] == 10u8 && all[end + 2] == 13u8 && all[end + 3] == 10u8 { break }
+            end = end + 1
+        }
+        let lines = std.text.split(std.text.from_utf8_lossy(all[from..end]), "\r\n")
+        let words = std.text.split(lines[0], " ")
+        let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+        from = end + 4
+        if status >= 100 && status < 200 { continue }
+        let headers: Vec<(str, str)> = []
+        for line in lines.slice(1, lines.len()) {
+            let at = std.text.find(line, ":") ?? continue
+            headers.push((std.text.lower(line[0..at]), std.text.trim(line[at + 1..line.len()]).clone()))
+        }
+        return .Some(Head { status, headers, end: from })
+    }
+}
+
+/// Sends a request and hands on the answer as it comes: `part` gets each piece of the body and says whether to go on.
+/// Gives the status and headers once the answer ended or `part` had enough.
+pub fn stream(a: Ask, part: |u64, [u8]| -> bool) -> Answer needs { helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { Down } {
+    follow(a, .Whole, |head, bytes| part(head.status, bytes))?
+}
+
+/// `stream` with the answer's headers at each piece, and a choice of what the timeout is for.
+pub fn follow(a: Ask, limit: Limit, part: |Head, [u8]| -> bool) -> Answer needs { helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { Down } {
+    let of = Curl.start(a.method, a.url, lines(a.headers).view_of(), a.body, a.timeout_ms, if limit is .Quiet { 1 } else { 0 })
+    if of == 0 { fail Down { why: .CannotConnect } }
+    let buffer: Vec<u8> = [0u8 for _ in 0..PIECE]
+    let got = std.bytes.Bytes.new()
+    let first: Option<Head> = .None
+    loop {
+        let n = Curl.read(of, mut buffer)
+        if n == 0 { break }
+        got.push_bytes(buffer[0..n])
+        if first is .None {
+            first = head(got)
+            if first is .Some(h) { let rest = std.bytes.Bytes.new(); rest.push_bytes(got.view_of()[h.end..got.len()]); got = move rest }
+        }
+        if first is .Some(h) && got.len() > 0 {
+            let more = part(h, got.view_of())
+            got = std.bytes.Bytes.new()
+            if !more { let _ = Curl.end(of); return Answer { status: h.status, headers: h.headers.clone(), body: std.bytes.Bytes.new() } }
+        }
+    }
+    match Curl.end(of) {
+        0 => (),
+        28 => fail Down { why: .TimedOut },
+        _ => fail Down { why: if first is .Some(_) { .CutOff } else { .CannotConnect } },
+    }
+    let .Some(h) = first else { fail Down { why: .CutOff } }
+    Answer { status: h.status, headers: h.headers.clone(), body: std.bytes.Bytes.new() }
+}
+
+/// Sends a request and waits for the whole answer.
+pub fn ask(a: Ask) -> Answer needs { helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { Down } {
+    let body = std.bytes.Bytes.new()
+    let got = stream(a, |_, part| { body.push_bytes(part); true })?
+    Answer { status: got.status, headers: got.headers.clone(), body: move body }
+}
+
+pub fn Answer.header(a: Answer, name: str) -> Option<str> { header_in(a.headers, name) }
+pub fn Head.header(h: Head, name: str) -> Option<str> { header_in(h.headers, name) }
+fn header_in(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for (n, v) in headers { if n == name { return .Some(v.clone()) } }
+    .None
+}

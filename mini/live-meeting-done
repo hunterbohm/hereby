@@ -11,8 +11,8 @@ from lml_common import (atomic_write, file_size, forgotten, locked, nonnegative_
 from lml_hermes import meeting_lock
 
 ENDED = {'closed', 'failed', 'crashed'}
-# A command that exits inside this many seconds has its exit status judged. A longer one, like `hermes cron run`, which
-# executes its job inline, runs on detached so it does not hold the Mac's ssh call open.
+# A command that exits inside this many seconds has its exit status judged. A longer one, like `hereby-job run
+# meeting-processing`, which files the meeting inline, runs on detached so it does not hold the Mac's ssh call open.
 STARTUP_GRACE = 1.0
 
 
@@ -34,19 +34,28 @@ def main():
         if size != args.transcript_bytes:
             print(f'Transcript is {size} bytes, expected {args.transcript_bytes}.', file=sys.stderr)
             return 3
-        if read_json(session / 'done.json', {}).get('transcript_bytes') == args.transcript_bytes:
+        done = session / 'done.json'
+        # A call that comes back after it was filed is filed again when it ends, even if nothing more was said.
+        resumed = meta.get('resumed') or 0
+        filed = read_json(done, {})
+        if filed.get('transcript_bytes') == args.transcript_bytes and (filed.get('resumed') or 0) == resumed:
             return 0
         try:
             command = os.environ.get('LML_DONE_CMD') or lml_settings.load().done_command
         except lml_settings.SettingsError as exc:
             print(exc, file=sys.stderr)
             return 1
+        # Here before the command starts: one that files only calls with a done.json finds this one at its first look. It
+        # names no size until the command is under way, so a done signal cut off in between starts the command again.
+        record = {'at': now_local().isoformat(), **({'resumed': resumed} if resumed else {})}
+        atomic_write(done, record)
         try:
             argv = [word.replace('{session}', str(session)) for word in shlex.split(command)]
             with open(session / 'handoff.log', 'ab') as log:
                 os.fchmod(log.fileno(), 0o600)
                 process = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         except (OSError, ValueError):
+            done.unlink(missing_ok=True)
             print('Could not start meeting processing.', file=sys.stderr)
             return 1
         try:
@@ -54,9 +63,10 @@ def main():
         except subprocess.TimeoutExpired:
             status = 0
         if status:
+            done.unlink(missing_ok=True)
             print(f'Meeting processing exited with status {status}.', file=sys.stderr)
             return 1
-        atomic_write(session / 'done.json', {'at': now_local().isoformat(), 'transcript_bytes': args.transcript_bytes})
+        atomic_write(done, {**record, 'transcript_bytes': args.transcript_bytes})
     return 0
 
 

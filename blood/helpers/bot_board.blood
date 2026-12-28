@@ -1,0 +1,422 @@
+/// The whiteboards of a call. The call's board room on the bot service holds them; the whiteboard process (helpers.brain) and
+/// the owner's texts change them there, and each finished change's picture and Excalidraw file come back here at once, so a
+/// bot that dies mid-call still leaves every board for the notes.
+namespace helpers.bot_board
+
+/// A room nobody closed empties itself this long after the call's bot started (the Worker's links expire then too).
+pub const ROOM_LIFETIME_S: i64 = 12 * 3600
+/// How long Hermes's own chat has for one answer.
+const ASK_S: f64 = 60.0
+const NO_BOARD: str = "This call has no whiteboard. It started before whiteboards were live; the next call will have one."
+
+/// Whether the call's bot started so long ago that neither it nor its board room can still be there.
+pub fn is_past_lifetime(record: std.json.Value) -> bool needs { std.sys.Clock } fails { helpers.bot_store.Trouble } {
+    helpers.moment.now().us >= helpers.bot_store.moment(record, "created_at")?.add_s(ROOM_LIFETIME_S).us
+}
+
+fn room_of(app: helpers.bot_client.App, record: std.json.Value) -> helpers.brain.Room { helpers.brain.Room.new(app.service.base, helpers.dict.words_at(record, "board_token")) }
+
+fn is_open(record: std.json.Value) -> bool { helpers.json.is_on(record, "board_token") && !helpers.json.is_on(record, "room_closed") }
+
+/// Empties the call's board room. False when it cannot be reached and may still hold something.
+pub fn empty_room(app: helpers.bot_client.App, record: std.json.Value) -> bool
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    if !is_open(record) { return true }
+    let room = room_of(app, record)
+    let closed = try room.close()
+    // A room past its lifetime has emptied itself (its own alarm).
+    closed.is_ok() || is_past_lifetime(record)?
+}
+
+/// The call is over: the room's final boards are kept here, then its board link stops working and the room forgets them. A
+/// room that cannot be read stays open, and each tick tries again until it has emptied itself. It asks the service, so it
+/// runs without the state lock. Gives the record's new `room_closed`, or null to leave the room as it is.
+pub fn close_room(app: helpers.bot_client.App, record: std.json.Value) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    if !is_open(record) { return .Null }
+    let room = room_of(app, record)
+    let state = try room.state()
+    if state is .Ok(s) {
+        keep_final(app.store, helpers.dict.words_at(record, "bot_id"), s)?
+        let closed = try room.close()
+        if closed.is_ok() { return helpers.json.flag(true) }
+    }
+    if is_past_lifetime(record)? { helpers.json.text("emptied") } else { .Null }
+}
+
+/// `close_room` for a finished call, with what it did kept in the record.
+pub fn close_finished_room(app: helpers.bot_client.App, bot_id: str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let closed = close_room(app, app.store.bot(bot_id))?
+    if closed.is_null() { return }
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = app.store.bot(bot_id)
+    helpers.dict.set(mut record, "room_closed", closed)
+    app.store.put(record)?
+}
+
+/// The room's boards as the call left them, with the room's change count (`seq`) as their revision: what filing checks the
+/// kept pictures against. A room with no boards, or one already emptied, leaves what is kept here as it is.
+fn keep_final(store: helpers.bot_store.Store, bot_id: str, state: std.json.Value) needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    if helpers.dict.items_at(state, "boards").len() == 0 { return }
+    let o = helpers.json.Obj.new()
+    for key in ["seq", "current", "boards"] { o.put(key, helpers.json.at(state, key)) }
+    o.text("kept_at", helpers.moment.now().iso())
+    helpers.bot_store.write_json(store.files(bot_id).final(), o.done())?
+}
+
+fn kept_final(store: helpers.bot_store.Store, bot_id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let kept = helpers.json.read(store.files(bot_id).final())
+    if helpers.json.at(kept, "boards").is_array() { .Some(kept) } else { .None }
+}
+
+/// The call's final boards: those kept as its room closed, else read from the room now (a room the tick could not read yet).
+/// None when neither works.
+fn final_boards(app: helpers.bot_client.App, record: std.json.Value) -> Option<std.json.Value>
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let kept = kept_final(app.store, bot_id)
+    if kept.is_some() || !is_open(record) { return kept }
+    let room = room_of(app, record)
+    let state = try room.state()
+    match state {
+        .Ok(s) => { keep_final(app.store, bot_id, s)?; kept_final(app.store, bot_id) },
+        .Err(_) => .None,
+    }
+}
+
+/// Checks each board kept here against its final version, before filing, and gives the call's record. A board whose last
+/// picture shows an older version keeps that picture but goes to the notes with its final text (`final`); one with no picture
+/// is not in the notes, and its final version stays in final.json. Either is told once, as is a call whose final boards could
+/// not be read. A retried filing checks again, since the bot's last pictures may have replaced the entries.
+pub fn check_boards(app: helpers.bot_client.App, bot_id: str) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let first: std.json.Value = .Null
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        first = app.store.bot(bot_id)
+    }
+    if !helpers.json.is_on(first, "board_token") { return first }
+    let final = final_boards(app, first)?
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = app.store.bot(bot_id)
+    let files = app.store.files(bot_id)
+    if final is .Some(f) {
+        let entries = helpers.dict.items_at(record, "boards")
+        let older: Vec<str> = []
+        let missing: Vec<str> = []
+        let n = 0i64
+        for board in helpers.dict.items_at(f, "boards") {
+            n = n + 1
+            let named = helpers.dict.words_at(board, "title")
+            let title = if named == "" { "Whiteboard" } else { named }
+            // The last entry with the number, as a dict of them keeps.
+            let at: Option<u64> = .None
+            for i in 0..entries.len() { if helpers.dict.int_at(entries[i], "n") == n { at = .Some(i) } }
+            if !helpers.bot_store.exists(files.picture(n)) || !helpers.bot_store.exists(files.source(n)) { at = .None }
+            let .Some(i) = at else { missing.push(title); continue }
+            let entry = entries[i].clone()
+            if helpers.dict.same(helpers.json.at(entry, "board"), board) { continue }
+            let own = helpers.dict.words_at(entry, "title")
+            older.push(if own == "" { title } else { own })
+            helpers.dict.set(mut entry, "final", board.clone())
+            let _ = try Vec.replace(mut entries, i, move entry)
+        }
+        if helpers.dict.has(record, "boards") { helpers.dict.set(mut record, "boards", helpers.json.list(move entries)) }
+        helpers.dict.set(mut record, "boards_older", helpers.json.texts(older))
+        helpers.dict.set(mut record, "boards_missing", helpers.json.texts(missing))
+        helpers.dict.set(mut record, "boards_seq", helpers.json.at(f, "seq"))
+        helpers.dict.set_flag(mut record, "boards_unchecked", false)
+        helpers.dict.set_text(mut record, "boards_final", files.final())
+    } else {
+        // Told only for a call that had a board: one kept here, a board command, a board change the owner texted, or a board
+        // whose picture could not be kept. (Questions move `room_seq` too, so it is no sign of a board.)
+        let had = helpers.json.is_on(record, "boards") || helpers.json.is_on(record, "board_commands")
+            || helpers.dict.int_at(record, "room_written") != 0 || helpers.json.is_on(record, "board_failed")
+        helpers.dict.set_flag(mut record, "boards_unchecked", had)
+    }
+    app.store.put(record)?
+    record
+}
+
+// The bot's pictures.
+
+fn decoded(text: str) -> Option<std.bytes.Bytes> {
+    let out: Vec<u8> = [0u8 for _ in 0..text.len() / 4 * 3 + 3]
+    let n = std.enc.base64_decode_into(text, .Standard, mut out.items.slice_mut(0, text.len() / 4 * 3 + 3)) ?? return .None
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(out.view_of()[0..n])
+    .Some(b)
+}
+
+/// Keeps a board the bot drew: its picture, its Excalidraw file, and its place in the record's list. Gives the picture's path
+/// and the board's title.
+fn keep_drawn(store: helpers.bot_store.Store, bot_id: str, n: i64, shown: std.json.Value) -> (str, str) needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let board = helpers.json.at(shown, "board")
+    if !helpers.json.is_on(shown, "png") || !helpers.json.is_on(shown, "scene") || !board.is_object() { fail undrawn("the bot drew no board") }
+    let files = store.files(bot_id)
+    let .Some(png) = decoded(helpers.dict.words_at(shown, "png")) else { fail undrawn("the board picture was not readable") }
+    helpers.bot_store.write(files.picture(n), png.view_of())?
+    let scene = helpers.json.at(shown, "scene")
+    if scene is .Str { value } { helpers.bot_store.write(files.source(n), value)? } else { helpers.bot_store.write_json(files.source(n), scene)? }
+    let named = helpers.dict.words_at(board, "title")
+    let title = if named == "" { "Whiteboard" } else { named }
+    let held = store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = store.bot(bot_id)
+    let entry = helpers.json.Obj.new()
+    entry.put("n", helpers.json.number(n))
+    entry.text("title", title)
+    entry.put("board", board)
+    entry.text("updated_at", helpers.moment.now().iso())
+    let all = [b.clone() for b in helpers.dict.items_at(record, "boards") if helpers.dict.int_at(b, "n") != n]
+    all.push(entry.done())
+    all.sort_by(|a, b| helpers.dict.int_at(a, "n").cmp(helpers.dict.int_at(b, "n")))
+    helpers.dict.set(mut record, "boards", helpers.json.list(move all))
+    helpers.dict.set_number(mut record, "board", n)
+    store.put(record)?
+    (files.picture(n), title)
+}
+fn undrawn(why: str) -> helpers.bot_store.Trouble { helpers.bot_store.Trouble { kind: .Service, status: 0, said: "The bot service is unreachable: $why" } }
+
+/// Asks the bot for board n's picture and Excalidraw file, and keeps them.
+pub fn keep_board(mut app: helpers.bot_client.App, bot_id: str, n: i64) -> (str, str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let shown = app.service.get("/bots/$bot_id/board/export?n=$n")?
+    keep_drawn(app.store, bot_id, n, shown)?
+}
+
+/// The boards the bot drew once more as it left the call: those changed since it last drew them, such as a change made from
+/// the board link in the call's last seconds. A bot already gone has none left to give; one that does not answer is asked
+/// twice more before filing goes on without them (the container is deleted after this).
+pub fn keep_last_boards(mut app: helpers.bot_client.App, bot_id: str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let shown: std.json.Value = .Null
+    for attempt in 0..3u64 {
+        let got = try app.service.get("/bots/$bot_id/board/final")
+        match got {
+            .Ok(v) => { shown = v.clone(); break },
+            .Err(why) => { if why.status == 404 || attempt == 2 { return }; std.time.sleep(std.time.seconds(2)) },
+        }
+    }
+    for one in helpers.dict.items_at(shown, "boards") {
+        if !helpers.dict.has(one, "n") { continue }
+        let kept = try keep_drawn(app.store, bot_id, helpers.dict.int_at(one, "n"), one)
+        if kept is .Err(why) && why.kind != helpers.bot_store.Kind.Service { fail helpers.bot_store.other(why.said) }
+    }
+}
+
+// The whiteboard process, and what the owner asks of a board.
+
+/// What the whiteboard asks of this call's bot. Each has the service to itself, as several may be asked at once.
+pub layer ForCall(root: str, base: str, bot_id: str): helpers.brain.Call needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+    fn keep(n: i64) fails { helpers.brain.Unkept } {
+        let app = helpers.bot_client.App { store: helpers.bot_store.Store { root: root.clone() }, service: helpers.bot_client.at(base) }
+        let kept = try keep_board(mut app, bot_id, n)
+        if kept is .Err(why) { fail helpers.brain.Unkept { why: why.said.clone() } }
+    }
+    fn say(text: str) -> bool {
+        let app = helpers.bot_client.App { store: helpers.bot_store.Store { root: root.clone() }, service: helpers.bot_client.at(base) }
+        helpers.bot_chat.say_in_call(mut app, bot_id, text) ?? false
+    }
+    fn ask(text: str) -> str fails { helpers.brain.Trouble } {
+        let mistake = "SettingsError"
+        let why = "Meeting model call failed"
+        let meetings = helpers.bot_store.meetings_root() ?? fail .Other { kind: mistake, why }
+        try { helpers.chat.ask_once(meetings, text, ASK_S)? } catch {
+            helpers.chat.Unanswered.TimedOut => fail .Other { kind: "TimedOut", why },
+            helpers.chat.Unanswered.Forgotten => fail .Other { kind: "CallFailed", why },
+            helpers.chat.Unanswered.Failed => fail .Other { kind: "CallFailed", why },
+            helpers.settings.Wrong { message } => fail .Other { kind: mistake, why: message },
+            helpers.json.Broken { kind } => fail .Other { kind, why },
+        }
+    }
+}
+
+/// What starts one job of the call's whiteboard: this program again, as `bot brain-job BOT_ID`, with the job on stdin.
+fn job_words(bot_id: str) -> Vec<str> { ["bot", "brain-job", bot_id.clone()] }
+
+/// `brain BOT_ID`: the whiteboard process for one call, started by the follower. It runs until the call is over.
+pub fn follow_board(app: helpers.bot_client.App, bot_id: str) -> str
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    if !helpers.root.is_safe_key(bot_id) { fail helpers.bot_store.other("ValueError: Invalid storage key") }
+    let .Some(mine) = helpers.bot_store.try_lock(app.store.files(bot_id).lock("brain"))? else { return "" }
+    defer std.sys.Fs.close_quiet(move mine)
+    let record: std.json.Value = .Null
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        record = app.store.bot(bot_id)
+    }
+    if !helpers.json.is_on(record, "board_token") { fail helpers.bot_store.usage("That call has no whiteboard.") }
+    let root = app.store.root.clone()
+    let base = app.service.base.clone()
+    let end = ""
+    provide { ForCall(root.clone(), base.clone(), bot_id.clone()) } {
+        let brain = helpers.brain.Brain.new(root, bot_id, room_of(app, record), helpers.brain.load_model(root), job_words(bot_id))
+        end = "${brain.run()}"
+    }
+    end
+}
+
+/// `brain-job BOT_ID`, started by the call's whiteboard: one chat line, export or picture that no command waits for.
+pub fn run_job(app: helpers.bot_client.App, bot_id: str)
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { helpers.bot_store.Trouble }
+{
+    let given = std.bytes.Bytes.new()
+    try { while std.sys.Stdio.read_in(mut given)? > 0 { } } catch { e => fail unwritten(e) }
+    let root = app.store.root.clone()
+    let record = app.store.bot(bot_id)
+    if !helpers.json.is_on(record, "board_token") { fail no_board() }
+    provide { ForCall(root.clone(), app.service.base.clone(), bot_id.clone()) } {
+        try { helpers.brain.do_job(root, bot_id, room_of(app, record), helpers.brain.load_model(root), given.to_str() ?? "")? } catch { e => fail unwritten(e) }
+    }
+}
+
+fn no_board() -> helpers.bot_store.Trouble { helpers.bot_store.usage(NO_BOARD) }
+
+/// What happened to a request, or why it was refused, as the owner is told it.
+fn as_trouble(why: helpers.brain.Trouble) -> helpers.bot_store.Trouble {
+    match why {
+        .Refused { why: said } => helpers.bot_store.usage(said),
+        .Room { why: said } => helpers.bot_store.failure(said),
+        .Other { .. } => helpers.bot_store.failure("Hermes could not work out that change to the whiteboard (${why.describe()})."),
+    }
+}
+fn of_room(why: helpers.brain.RoomError) -> helpers.brain.Trouble { .Room { why: why.why.clone() } }
+fn unwritten(e: std.sys.IoError) -> helpers.bot_store.Trouble { helpers.bot_store.other("OSError: ${std.sys.IoKind.message(e.kind)}: '${e.path}'") }
+
+/// Carries a request out against the room, holding the call's board: one command at a time.
+fn carry_out(app: helpers.bot_client.App, record: std.json.Value, text: str) -> Result<Option<std.json.Value>, helpers.brain.Trouble>
+    needs { helpers.brain.Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { helpers.bot_store.Trouble }
+{
+    let root = app.store.root.clone()
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let mine = helpers.bot_store.hold(app.store.files(bot_id).lock("board"))?
+    defer std.sys.Fs.close_quiet(move mine)
+    let room = room_of(app, record)
+    let read = try room.state()
+    let state = match read { .Ok(s) => s, .Err(why) => return .Err(of_room(why)) }
+    let id = std.sys.Random.bytes(4) ?? fail helpers.bot_store.other("OSError: there are no random bytes")
+    // Each text is its own command, and so its own undo step.
+    let said = helpers.brain.Command { text: text.clone(), cmd: helpers.json.text("text-${std.enc.hex_str(id.view_of())}") }
+    let model = helpers.brain.load_model(root)
+    let jobs = helpers.brain.Jobs.new(job_words(bot_id))
+    let done = try helpers.brain.run_command(mut room, model, state, said, mut jobs)
+    helpers.brain.Jobs.leave(move jobs)
+    try { helpers.brain.note_room_written(root, bot_id, room.seq)? } catch { e => fail unwritten(e) }
+    done
+}
+
+/// `board TEXT [--event KEY]`: a whiteboard request texted by the owner, carried out at once, the same way as one said in
+/// the call.
+pub fn ask(mut app: helpers.bot_client.App, words: str, event: Option<str>) -> std.json.Value
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    let text = helpers.notes.squeeze(words)
+    if text == "" { fail helpers.bot_store.usage("Say what to put on the whiteboard.") }
+    let record: std.json.Value = .Null
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        record = helpers.bot_schedule.pick_record(app.store, event, ["in_call"])?
+    }
+    if !helpers.json.is_on(record, "board_token") { fail no_board() }
+    let root = app.store.root.clone()
+    let bot_id = helpers.dict.words_at(record, "bot_id")
+    let out: std.json.Value = .Null
+    let kind = ""
+    let board = 0i64
+    provide { ForCall(root.clone(), app.service.base.clone(), bot_id.clone()) } {
+        let done = carry_out(app, record, text)?
+        let result = match done { .Ok(r) => r, .Err(why) => fail as_trouble(why) }
+        // Frustration is no request, and Python stops there too.
+        let .Some(happened) = result else { fail helpers.bot_store.other("AttributeError: 'NoneType' object has no attribute 'get'") }
+        let o = helpers.json.Obj.new()
+        o.text("bot_id", bot_id)
+        o.put("board", helpers.json.at(happened, "board"))
+        o.put("board_url", helpers.json.at(record, "board_url"))
+        out = o.done()
+        kind = helpers.dict.words_at(happened, "kind")
+        board = helpers.dict.int_at(happened, "board")
+        if kind == "undo" {
+            let refused = helpers.dict.items_at(happened, "refused")
+            if refused.len() > 0 { fail helpers.bot_store.usage(helpers.dict.words(refused[0])) }
+            let count = helpers.dict.int_at(happened, "count")
+            let again = try { helpers.brain.after_undo(root, bot_id, helpers.json.at(happened, "changed"), count)? } catch { e => fail unwritten(e) }
+            for n in again { try { helpers.brain.keep_board(root, bot_id, n)? } catch { e => fail unwritten(e) } }
+            helpers.dict.set_flag(mut out, "undone", true)
+            helpers.dict.set_number(mut out, "boards", count)
+        } else if kind != "stop" {
+            let room = room_of(app, record)
+            try { helpers.brain.post_link(root, bot_id, mut room)? } catch { e => fail unwritten(e) }
+        }
+    }
+    if kind == "undo" { return out }
+    if kind == "stop" {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let current = app.store.bot(bot_id)
+        helpers.dict.set_flag(mut current, "presenting", false)
+        app.store.put(current)?
+        helpers.dict.set_flag(mut out, "presenting", false)
+        return out
+    }
+    let (picture, title) = keep_board(mut app, bot_id, board)?
+    let room = room_of(app, record)
+    let after = try room.state()
+    let shown = match after { .Ok(s) => s, .Err(why) => fail helpers.bot_store.other("RoomError: ${why.why}") }
+    helpers.dict.set_text(mut out, "title", title)
+    helpers.dict.set_flag(mut out, "presenting", helpers.json.is_on(shown, "presenting"))
+    helpers.dict.set(mut out, "share_error", helpers.json.at(shown, "present_error"))
+    helpers.dict.set_text(mut out, "picture", picture)
+    out
+}
+
+/// `board-link off|new|view [--event KEY]`: the call's board link, asked for by the owner. `off` stops it and cuts off
+/// everyone on it, `new` does that and makes a new one, and `view` makes a watch-only one. This never posts a new link in the
+/// meeting chat; Hermes gives it to the owner. The shared screen keeps showing the board either way.
+pub fn link(mut app: helpers.bot_client.App, mode: str, event: Option<str>) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let record: std.json.Value = .Null
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        record = helpers.bot_schedule.pick_record(app.store, event, ["joining", "waiting_room", "in_call"])?
+    }
+    if !helpers.json.is_on(record, "board_token") { fail no_board() }
+    let body = helpers.json.Obj.new()
+    body.text("mode", mode)
+    let answer = try { app.service.call("POST", "/rooms/${helpers.dict.words_at(record, "board_token")}/link", body.done())? } catch {
+        why => fail (if why.status == 409 { helpers.bot_store.usage("That call is over, so its board link already stopped working.") } else { why }),
+    }
+    let out = helpers.json.Obj.new()
+    out.put("bot_id", helpers.json.at(record, "bot_id"))
+    if mode == "view" {
+        out.put("view_url", answer.get("view_url") ?? fail helpers.bot_store.other("KeyError: 'view_url'"))
+        return out.done()
+    }
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let current = app.store.bot(helpers.dict.words_at(record, "bot_id"))
+    helpers.dict.set(mut current, "board_url", helpers.json.at(answer, "board_url"))
+    // The chat gets a link once, with the first board, and never one the owner turned off or made again: from now on the
+    // owner hands the link out.
+    helpers.dict.set_flag(mut current, "board_link_posted", true)
+    app.store.put(current)?
+    out.put("board_url", helpers.json.at(current, "board_url"))
+    out.done()
+}

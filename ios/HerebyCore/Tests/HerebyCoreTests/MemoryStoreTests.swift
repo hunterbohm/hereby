@@ -72,6 +72,22 @@ import Testing
         #expect(await store.search("final").map(\.item.itemId) == ["m1"])
     }
 
+    @Test func eachMeetingIsFoundOnceHoweverItsDropsArrive() async throws {
+        let store = try MemoryStore(directory: folder)
+        let roadmap = DropPayload.meeting(meeting("m1", "Roadmap", daysAgo: 1, summary: ["beta"]))
+        try await store.apply(drops: [("d1", 1, roadmap)], maxSeq: 1, now: now)
+        // Sent again unchanged, then under another drop id, then that drop id moves to another meeting.
+        try await store.apply(drops: [("d1", 2, roadmap)], maxSeq: 2, now: now)
+        #expect(await store.cursor() == 2)
+        #expect(await store.search("beta").map(\.item.itemId) == ["m1"])
+        try await store.apply(drops: [("d2", 3, roadmap)], maxSeq: 3, now: now)
+        #expect(await store.search("beta").map(\.item.itemId) == ["m1"])
+        try await store.apply(drops: [("d2", 4, .meeting(meeting("m2", "Venue", daysAgo: 1, summary: ["dock"])))], maxSeq: 4, now: now)
+        #expect(await store.recentMeetings().map(\.ref) == ["m2"])
+        #expect(await store.search("beta").isEmpty)
+        #expect(await store.search("dock").map(\.item.itemId) == ["m2"])
+    }
+
     @Test func anApprovedReviewIsKeptLinkedAndSearchable() async throws {
         let store = try MemoryStore(directory: folder)
         try await store.archive(ArchivedReview(review: pending, answer: answer, at: now))
@@ -90,6 +106,22 @@ import Testing
         #expect(await store.recentItems().map(\.id) == ["meeting:m1"], "the filed meeting covers its review")
     }
 
+    @Test func syncingRecordingsAgainIndexesOnlyWhatChanged() async throws {
+        let store = try MemoryStore(directory: folder)
+        func recording(_ id: String, _ title: String, _ notes: String) -> LocalRecording {
+            LocalRecording(id: id, title: title, startedAt: now, notes: notes)
+        }
+        try await store.syncRecordings([recording("rec1", "Coffee", "deposit"), recording("rec2", "Walk", "loading dock")])
+        try await store.syncRecordings([recording("rec1", "Coffee", "deposit"), recording("rec2", "Walk", "back entrance")])
+        #expect(await store.search("deposit").map(\.item.itemId) == ["rec1"])
+        #expect(await store.search("dock").isEmpty)
+        #expect(await store.search("entrance").map(\.item.itemId) == ["rec2"])
+        try await store.syncRecordings([recording("rec1", "Lunch", "deposit"), recording("rec2", "Walk", "back entrance")])
+        #expect(await store.search("lunch").map(\.item.title) == ["Lunch"])
+        #expect(await store.search("coffee").isEmpty)
+        #expect(await store.recentItems().count == 2)
+    }
+
     @Test func recordingsAreIndexedAndRemoved() async throws {
         let store = try MemoryStore(directory: folder)
         let coffee = LocalRecording(id: "rec1", title: "Coffee with Dana", startedAt: now, notes: "- deposit is 25% up front",
@@ -103,6 +135,18 @@ import Testing
         try await store.removeRecording(id: "rec2")
         #expect(await store.search("dock").isEmpty)
         #expect(await store.recentItems().isEmpty)
+    }
+
+    @Test func theListShowsEachItemWithItsOwnPeople() async throws {
+        let store = try MemoryStore(directory: folder)
+        try await store.archive(ArchivedReview(review: pending, answer: answer, at: now))
+        try await store.index(recording: LocalRecording(id: "rec1", title: "Coffee", startedAt: now.addingTimeInterval(-3600)))
+        try await store.apply(drops: [
+            ("d1", 1, .meeting(meeting("m1", "Roadmap", daysAgo: 1, summary: [], people: ["Dana Ruiz", "Sam O'Brien"]))),
+            ("d2", 2, .meeting(meeting("m2", "Venue walk", daysAgo: 2, summary: [], people: []))),
+        ], maxSeq: 2, now: now)
+        #expect(await store.recentItems().map(\.people) == [["Alex Chen"], [], ["Dana Ruiz", "Sam O'Brien"], []])
+        #expect(await store.recentItems(limit: 1).map(\.people) == [["Alex Chen"]])
     }
 
     @Test func searchIsSafeForAnyTextMatchesPrefixesAndRanksTitlesFirst() async throws {

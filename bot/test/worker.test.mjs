@@ -123,6 +123,19 @@ test("the API opens a call's room before its bot starts, and gives the bot only 
   assert.equal(refused.status, 401);
 });
 
+test('a bot that does not start is ended at once, so it holds no container and no place among the few that can run', async () => {
+  const { reached, env } = rig();
+  const ended = [];
+  env.MEET_BOT.get = (id) => ({ fetch: async () => new Response(null, { status: 503 }),
+    end: async () => { ended.push(id); throw new Error('already gone'); } });
+  const answer = await worker.fetch(new Request('https://bots.example/bots', { method: 'POST',
+    headers: { authorization: `Bearer ${SECRET}` }, body: JSON.stringify({ meeting_url: 'https://meet.google.com/abc-defg-hij' }) }), env);
+  assert.equal(answer.status, 502);
+  assert.deepEqual(await answer.json(), { error: 'bot did not start: 503' });
+  assert.equal(ended.length, 1);
+  assert.deepEqual(reached.map((room) => room.path), ['/open', '/close']);
+});
+
 test('an IPv6 address counts as its /64 however it is written, so shortening it gives no fresh limits', () => {
   for (const written of ['2001:db8::1', '2001:0db8:0:0::2', '2001:DB8:0:0:ffff:1:2:3', '2001:db8:0::']) {
     assert.equal(address(written), '2001:db8:0:0', written);

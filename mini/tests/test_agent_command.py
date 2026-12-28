@@ -102,7 +102,7 @@ def test_past_the_timeout_the_agent_is_killed_and_ask_once_times_out(agent, tmp_
     mode(monkeypatch, 'slow')
     started = time.monotonic()
     with pytest.raises(lml_hermes.TimedOut):
-        lml_hermes.ask_once(tmp_path / 'root', 'Question: q', timeout=1, hermes_runner=never)
+        lml_hermes.ask_once(tmp_path / 'root', 'Question: q', timeout=2, hermes_runner=never)
     assert time.monotonic() - started < 10
     assert gone(agent / 'agent.pid')
 
@@ -142,7 +142,9 @@ def test_live_buttons_get_the_agents_whole_answer_as_one_piece(agent, root, now)
 @pytest.mark.parametrize('name, reason', [('fail', 'agent'), ('empty', 'agent'), ('slow', 'timeout')])
 def test_a_failed_agent_is_a_quick_failure(agent, root, now, monkeypatch, name, reason):
     mode(monkeypatch, name)
-    monkeypatch.setattr(live_quick, 'DEADLINE_S', 1)
+    if name == 'slow':
+        # Room for the agent to start first on a busy machine.
+        monkeypatch.setattr(live_quick, 'DEADLINE_S', 2)
     with pytest.raises(live_quick.QuickFailed, match=reason):
         live_quick.answer({'kind': 'say'}, lambda text: None, root=root, now=now)
     if name == 'slow':

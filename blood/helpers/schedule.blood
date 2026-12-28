@@ -1,0 +1,312 @@
+/// Installing the timed jobs: which ones this host is set up for, their launchd or cron entries, and the Hermes cron jobs
+/// they replace.
+namespace helpers.schedule
+
+const LABEL: str = "sh.hereby."
+const BEGIN: str = "# BEGIN Hereby timed jobs (written by mini/install.sh)"
+const END: str = "# END Hereby timed jobs"
+
+/// An install that could not be done, in words for the user.
+pub struct Refused { pub message: str }
+
+fn say(dry_run: bool, text: str) needs { std.sys.Stdio } { tell("${if dry_run { "Would " } else { "Hereby: " }}$text") }
+fn tell(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The job names not scheduled on this host, each with why.
+fn left_out(kind: str) -> Vec<(str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, helpers.child.Unix } {
+    let out: Vec<(str, str)> = []
+    try {
+        if helpers.settings.load()?.calendar_collector.is_none() { out.push(("meeting-brief", "calendar_collector is not set in the settings file")) }
+    } catch { helpers.settings.Wrong { message } => out.push(("meeting-brief", message)) }
+    // Nothing when the iPhone features are set up, else what is missing.
+    let ready = helpers.jobs.child([helpers.root.checkout("mini/hereby-cli"), "--ready"], 30, .None)
+    let phone = helpers.notes.strip(ready.err)
+    if phone == "" { phone = "the Hereby CLI is not set up" }
+    if ready.code != 0 && helpers.child.env("HEREBY_PHONE_PUSH_CMD").is_none() { out.push(("phone-sync", phone.clone())) }
+    if ready.code != 0 { out.push(("phone-answer", phone)) }
+    else if kind != "launchd" { out.push(("phone-answer", "it needs launchd to keep it running")) }
+    let watcher = helpers.jobs.processing_script()
+    if !helpers.child.may_run(watcher) { out.push(("meeting-processing", "no meeting-processing watcher at $watcher (set HEREBY_PROCESSING_SCRIPT to use one)")) }
+    move out
+}
+
+/// `launchd` and launchctl on macOS, `cron` and crontab elsewhere. $HEREBY_SCHEDULER picks one; $LML_LAUNCHCTL and
+/// $LML_CRONTAB name the programs.
+fn scheduler() -> (str, Option<str>) needs { std.sys.Env, std.sys.Fs, helpers.child.Unix } {
+    let launchctl = helpers.child.env("LML_LAUNCHCTL")
+    let kind = helpers.child.env("HEREBY_SCHEDULER") ?? (if launchctl.is_some() || std.os.target() is .MacOs { "launchd" } else { "cron" })
+    if kind != "launchd" { return ("cron", if helpers.child.env("LML_CRONTAB") is .Some(p) { .Some(p) } else { std.sys.which("crontab", .BinaryOnly) }) }
+    if launchctl.is_none() { launchctl = std.sys.which("launchctl", .BinaryOnly) }
+    if launchctl.is_none() && helpers.child.may_run("/bin/launchctl") { launchctl = .Some("/bin/launchctl") }
+    ("launchd", launchctl)
+}
+
+/// Asks launchd to run a timed job now instead of at its next time, in the job's own session. It does not wait: launchd keeps
+/// 10 seconds between two starts of a job, and `kickstart` returns only then. Under cron it runs at its next time as usual.
+pub fn start_soon(name: str) needs { helpers.child.Unix, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process } {
+    let (kind, launchctl) = scheduler()
+    if kind == "launchd" && launchctl is .Some(program) { helpers.child.leave([program.clone(), "kickstart", "gui/${std.os.current_euid() ?? 0}/$LABEL$name"]) }
+}
+
+fn xml(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+/// A job's LaunchAgent, byte for byte as Python's `plistlib` writes it.
+fn plist(j: helpers.jobs.Job, python: str, home: str) -> str needs { std.sys.Clock, std.sys.Process } {
+    let every = j.every ?? 0
+    let rows: Vec<str> = []
+    // What a run starts and leaves going, like the notetaker's follower, must outlive the run.
+    if every != 0 { rows.push("<key>AbandonProcessGroup</key>\n\t<true/>") } else { rows.push("<key>KeepAlive</key>\n\t<true/>") }
+    rows.push("<key>Label</key>\n\t<string>$LABEL${j.name}</string>")
+    let words = std.text.join(["\n\t\t<string>${xml(w)}</string>" for w in [python.clone(), helpers_job(), "run", j.name.clone()]], "")
+    rows.push("<key>ProgramArguments</key>\n\t<array>$words\n\t</array>")
+    rows.push("<key>RunAtLoad</key>\n\t<true/>")
+    for key in ["StandardErrorPath", "StandardOutPath"] { rows.push("<key>$key</key>\n\t<string>${xml(home)}/Library/Logs/Hereby/jobs.log</string>") }
+    if every != 0 { rows.push("<key>StartInterval</key>\n\t<integer>$every</integer>") } else { rows.push("<key>ThrottleInterval</key>\n\t<integer>30</integer>") }
+    let body = std.text.join(["\t$r\n" for r in rows], "")
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n$body</dict>\n</plist>\n"
+}
+
+struct Launchd { launchctl: str, home: str, domain: str, dry_run: bool, added: Vec<str> }
+
+fn Launchd.path(l: Launchd, name: str) -> str { "${l.home}/Library/LaunchAgents/$LABEL$name.plist" }
+fn Launchd.ask(l: Launchd, words: Vec<str>) -> helpers.jobs.Done needs { std.sys.Clock, std.sys.Process } {
+    let all: Vec<str> = [l.launchctl.clone()]
+    for w in words { all.push(w.clone()) }
+    helpers.jobs.child(all, 30, .None)
+}
+fn Launchd.is_loaded(l: Launchd, name: str) -> bool needs { std.sys.Clock, std.sys.Process } { l.ask(["print", "${l.domain}/$LABEL$name"]).code == 0 }
+fn Launchd.bootout(l: Launchd, name: str) needs { std.sys.Clock, std.sys.Process } { let _ = l.ask(["bootout", "${l.domain}/$LABEL$name"]) }
+
+fn Launchd.bootstrap(l: Launchd, name: str) needs { std.sys.Clock, std.sys.Process } fails { Refused } {
+    let why = ""
+    // launchd can still be taking the old job down for a moment after bootout.
+    for wait in [0i64, 1, 3] {
+        if wait > 0 { std.time.sleep(std.time.millis(wait * 1000)) }
+        let done = l.ask(["bootstrap", l.domain.clone(), l.path(name)])
+        if done.code == 0 { return }
+        why = helpers.notes.strip(done.err)
+        if why == "" { why = "${done.code}" }
+    }
+    fail Refused { message: "launchctl could not load $LABEL$name: $why" }
+}
+
+/// Reloads the job this installer is running under once that run has ended: booting it out now would kill the update that
+/// is doing the installing. The helper has its own session, so launchd does not take it down with the job.
+fn Launchd.reload_after(l: Launchd, name: str, pid: str) needs { std.sys.Clock, std.sys.Process } {
+    let script = "while kill -0 \"$$1\" 2>/dev/null; do sleep 1; done; \"$$2\" bootout \"$$3/$$4\" 2>/dev/null; sleep 1; \"$$2\" bootstrap \"$$3\" \"$$5\" || { sleep 5; \"$$2\" bootstrap \"$$3\" \"$$5\"; }"
+    helpers.child.leave(["/bin/sh", "-c", script, "sh", pid.clone(), l.launchctl.clone(), l.domain.clone(), "$LABEL$name", l.path(name)])
+}
+
+fn Launchd.install(mut l: Launchd, j: helpers.jobs.Job, python: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Refused }
+{
+    let path = l.path(j.name)
+    let data = plist(j, python, l.home)
+    let same = helpers.files.is_file(path) && (std.sys.Fs.read_text(path) ?? "") == data
+    let loaded = l.is_loaded(j.name)
+    if same && loaded { return }
+    let every = j.every ?? 0
+    say(l.dry_run, "schedule $LABEL${j.name}${if every != 0 { " every $every seconds" } else { ", kept running" }}")
+    if l.dry_run { return }
+    helpers.files.private_dir("${l.home}/Library/Logs/Hereby")?
+    helpers.files.make_dirs("${l.home}/Library/LaunchAgents")?
+    if !same {
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.tmp"), .Truncate, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o600)?
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.rename("$path.tmp", path)?
+    }
+    if !loaded { l.added.push(j.name.clone()) }
+    if loaded && (std.sys.Env.var("HEREBY_JOB") ?? "") == j.name && helpers.child.env("HEREBY_JOB_PID") is .Some(pid) { l.reload_after(j.name, pid); return }
+    if loaded { l.bootout(j.name) }
+    l.bootstrap(j.name)?
+}
+
+/// Starts a kept-running job again: it reads what the install was given once, when it starts.
+fn Launchd.restart(l: Launchd, name: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Refused } {
+    say(l.dry_run, "restart $LABEL$name")
+    l.bootout(name)
+    l.bootstrap(name)?
+}
+
+fn Launchd.remove(l: Launchd, name: str, why: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let loaded = l.is_loaded(name)
+    if !loaded && !(std.sys.Fs.exists(l.path(name)) ?? false) { return }
+    say(l.dry_run, "remove $LABEL$name: $why")
+    if l.dry_run { return }
+    if loaded { l.bootout(name) }
+    helpers.files.remove(l.path(name))?
+}
+
+/// Takes back the entries this install added.
+fn Launchd.undo(l: Launchd) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    for name in l.added { l.bootout(name); let _ = try helpers.files.remove(l.path(name)) }
+}
+
+/// The command the entries run.
+fn helpers_job() -> str needs { std.sys.Clock, std.sys.Process } { helpers.root.checkout("mini/hereby-job") }
+
+/// Whether `crontab -l` said that the user has none: vixie-cron, cronie and macOS say the first, busybox the second. Any
+/// other failure says nothing about what is in it.
+fn has_none(said: str) -> bool {
+    if said.contains("no crontab for ") { return true }
+    let from = 0u64
+    loop {
+        let open = std.text.find_from(said, "can't open '", from) ?? return false
+        from = open + 12
+        let close = std.text.find_from(said, "'", from) ?? return false
+        if !said[from..close].contains("/") && said[close..said.len()].starts_with("': No such file or directory") { return true }
+    }
+}
+
+/// Whether a crontab line runs a job of Hereby's, wherever Hereby and Python are. The quote is `helpers.words.quote`'s.
+fn runs_job(line: str) -> bool {
+    let from = 0u64
+    loop {
+        let at = std.text.find_from(line, "/hereby-job", from) ?? return false
+        from = at + 11
+        let rest = line[from..line.len()].clone()
+        if rest.starts_with("'") { rest = rest[1..rest.len()].clone() }
+        if !rest.starts_with(" run ") { continue }
+        for c in rest[5..rest.len()].chars() { if c == 45 || c == 95 || std.text.is_alphanumeric(std.text.Char(c)) { return true }; break }
+    }
+}
+
+/// Hereby's lines in the user's crontab, between two marker lines. Each install writes them anew, also one that the user
+/// changed. Every line that runs no job of Hereby's is left as it is, also below a block whose last marker is gone.
+fn install_cron(crontab: str, wanted: Vec<helpers.jobs.Job>, python: str, dry_run: bool) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Refused } {
+    let listed = helpers.jobs.child([crontab.clone(), "-l"], 30, .None)
+    if listed.garbled { fail Refused { message: "UnicodeDecodeError: your crontab is not UTF-8 text, so it was left as it is" } }
+    if listed.code != 0 && !has_none(listed.err) {
+        let why = helpers.notes.strip(listed.err)
+        fail Refused { message: if why == "" { "exit ${listed.code}" } else { why } }
+    }
+    let current: Vec<str> = if listed.code == 0 { helpers.notes.lines(listed.out) } else { [] }
+    let lines: Vec<str> = []
+    let inside = false
+    for line in current {
+        let bare = helpers.notes.strip(line)
+        if bare == BEGIN { inside = true } else if bare == END { inside = false } else if !inside || !runs_job(line) { lines.push(line.clone()) }
+    }
+    lines.push(BEGIN.clone())
+    let command = "${helpers.words.quote(python)} ${helpers.words.quote(helpers_job())} run"
+    for j in wanted { lines.push("${j.cron} $command ${j.name} >/dev/null 2>&1") }
+    lines.push(END.clone())
+    if lines == current { return }
+    say(dry_run, "write Hereby's lines in your crontab: ${std.text.join([j.name.clone() for j in wanted], ", ")}")
+    if dry_run { return }
+    let ask = helpers.child.ask([crontab.clone(), "-"], 30)
+    ask.input = .Some("${std.text.join(lines, "\n")}\n")
+    let ran = helpers.child.run(ask)
+    let .Code(code) = ran.end else { let (class, message) = ask.exception(ran.end); fail Refused { message: "$class: $message" } }
+    if code == 0 { return }
+    let why = helpers.notes.strip(ran.err)
+    fail Refused { message: "crontab refused Hereby's lines: ${if why == "" { "$code" } else { why }}" }
+}
+
+/// Hermes's cron job of that name, read from its own file, or null.
+fn hermes_job(name: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let home = if helpers.child.env("HERMES_HOME") is .Some(set) { helpers.settings.tidy(set) } else { helpers.settings.expand_home("~/.hermes") }
+    let data = helpers.json.read("$home/cron/jobs.json")
+    let found: std.json.Value = .Null
+    if (if data.is_object() { helpers.json.at(data, "jobs") } else { data }) is .List { items } {
+        for i in 0..items.len() { if helpers.json.str_at(items.get(i).clone(), "name") is .Some(n) && n == name { found = items.get(i).clone() } }
+    }
+    found
+}
+
+/// Pauses each Hermes cron job whose work Hereby now schedules itself, or that this host is not set up for. It runs only
+/// once Hereby's own entries are in place. Nothing is deleted, so `hermes cron resume NAME` brings one back. A pause that
+/// fails is said and left for the next install, never an error: both schedulers running a job is safe, because every job
+/// holds a lock while it runs, and an installer that failed here would be rolled back by the updater with some jobs
+/// already paused.
+fn retire_hermes(dry_run: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for j in helpers.jobs.all() {
+        if j.hermes == "" { continue }
+        let row = hermes_job(j.hermes)
+        if row is .Null || helpers.json.at(row, "enabled") is .Bool { value } && !value || (helpers.json.str_at(row, "state") ?? "") == "paused" { continue }
+        say(dry_run, "pause the Hermes cron job ${j.hermes}: Hereby keeps its own schedule now")
+        if dry_run { continue }
+        let done = helpers.jobs.child(["hermes", "cron", "pause", j.hermes.clone()], 30, .None)
+        if done.code == 0 { continue }
+        let why = helpers.notes.strip(done.err)
+        std.sys.Stdio.eprintln("Could not pause the Hermes cron job ${j.hermes} (${if why == "" { "${done.code}" } else { why }}). Run `hermes cron pause ${j.hermes}`.")
+    }
+}
+
+/// Whether two objects have the same members, in any order.
+fn is_same(a: std.json.Value, b: std.json.Value) -> bool {
+    let .Object { keys, values } = a else { return false }
+    if !b.is_object() || b.len() != keys.len() { return false }
+    for i in 0..keys.len() { if b.get_view(keys.get(i)) is .Some(v) && v.to_owned() == values.get(i).clone() { } else { return false } }
+    true
+}
+
+/// The Python the jobs are scheduled with: $HEREBY_PYTHON, else the first in install.sh's order that has tomllib.
+fn new_enough() -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, helpers.child.Unix } fails { Refused } {
+    if helpers.child.env("HEREBY_PYTHON") is .Some(p) { return p }
+    for path in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", std.sys.which("python3", .BinaryOnly) ?? ""] {
+        if path == "" || !helpers.child.may_run(path) { continue }
+        if helpers.child.run(helpers.child.ask([path.clone(), "-c", "import sys; sys.exit(sys.version_info < (3, 11))"], 10)).is_ok() { return path.clone() }
+    }
+    fail Refused { message: "Hereby's helpers need Python 3.11 or newer, and none was found." }
+}
+
+/// Schedules every job this host is set up for, removes the ones it is not, then pauses the Hermes cron jobs that did the
+/// same work. Safe to run again: an entry that is already right is not touched.
+pub fn install(dry_run: bool)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, helpers.child.Unix }
+    fails { std.sys.IoError, helpers.settings.Wrong, Refused }
+{
+    // The path the installer chose, not the one it resolves to: Homebrew's is a versioned folder that the next Python
+    // upgrade removes, and every entry would then fail to start with nothing left to say so.
+    let python = new_enough()?
+    let (kind, found) = scheduler()
+    let program = found ?? fail Refused { message: "Hereby's timed jobs need launchd (macOS) or a crontab command, and this machine has neither." }
+    let missing = left_out(kind)
+    let without = [m.0.clone() for m in missing]
+    let wanted = [j.clone() for j in helpers.jobs.all() if j.every.is_some() && !without.contains(j.name)]
+    for m in missing { tell("Skipped $LABEL${m.0}: ${m.1}.") }
+    let root = helpers.root.path()?
+    let launchd = Launchd { launchctl: program.clone(), home: helpers.settings.expand_home("~"), domain: "gui/${std.os.current_euid() ?? 0}", dry_run, added: [] }
+    if kind == "launchd" {
+        try { for j in wanted { launchd.install(j, python)? } } catch {
+            // Nothing of Hermes's has been paused yet, so the old schedule still runs everything.
+            e => { launchd.undo(); fail e },
+        }
+        for m in missing { launchd.remove(m.0, m.1)? }
+    } else {
+        install_cron(program, wanted, python, dry_run)?
+    }
+    if !dry_run {
+        let kept = helpers.jobs.kept_env(root)?
+        for key in ["HEREBY_BOT_DELIVER", "HEREBY_PROCESSING_SCRIPT", "HEREBY_REPO", "HEREBY_RELAY_URL", "HEREBY_BIN", "HEREBY_REVIEW_REPO", "HEREBY_PHONE_ENV", "HEREBY_KEYCHAIN_SERVICE", "HEREBY_PHONE_PUSH_CMD", "MEETING_BOT_ROOT"] {
+            if helpers.child.env(key) is .Some(set) { kept.text(key, set) }
+        }
+        // An install that chose where the notetaker's messages go keeps that choice.
+        if helpers.json.str_at(hermes_job("meeting-bot-tick"), "deliver") is .Some(to) && to != "" && !kept.has("HEREBY_BOT_DELIVER") { kept.text("HEREBY_BOT_DELIVER", to) }
+        let env = kept.done()
+        let every = helpers.json.Obj.new()
+        for j in wanted { every.put(j.name, helpers.json.number(j.every ?? 0)) }
+        let jobs = every.done()
+        let file = "${helpers.jobs.dir(root)?}/install.json"
+        let before = helpers.json.read(file)
+        let same_env = is_same(env, helpers.json.at(before, "env"))
+        if !same_env || !is_same(jobs, helpers.json.at(before, "jobs")) {
+            let o = helpers.json.Obj.new()
+            o.put("jobs", move jobs)
+            o.put("env", move env)
+            o.text("at", helpers.moment.now().iso())
+            helpers.files.replace(file, helpers.json.encode(o.done()).view_of())?
+            if kind == "launchd" && !same_env { for j in wanted { if j.every == .Some(0) { launchd.restart(j.name)? } } }
+        }
+    }
+    retire_hermes(dry_run)
+    let done = try { helpers.settings.load()?.done_command ?? "" } catch { helpers.settings.Wrong { .. } => "" }
+    if done.contains("cron run listener-meeting-processing") {
+        tell("done_command still runs the Hermes cron job listener-meeting-processing, which starts that job again. Set done_command = \"hereby-job run meeting-processing\" in the settings file.")
+    }
+}

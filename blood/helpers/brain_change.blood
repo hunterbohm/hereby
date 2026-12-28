@@ -1,0 +1,461 @@
+/// One board command, carried out against the call's room: moving between boards by rule, a board by name at once, and
+/// every other change by the model, each edit sent to the room as soon as the model has made it.
+namespace helpers.brain
+
+/// What the change before this one did, so "that's not a circle" draws that again.
+pub struct Last { pub board: i64, pub blocks: Vec<str>, pub text: str }
+
+/// One board command: its words, its id (null for none), and what the model is also told about it, never shown on the board.
+pub struct Command { pub text: str, pub cmd: std.json.Value, pub context: str = "", pub last: Option<Last> = .None }
+
+fn caption(state: str, key: str, words: str, cmd: std.json.Value) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("t", "caption")
+    o.text("state", state)
+    o.text(key, words)
+    o.put("cmd", cmd.clone())
+    o.done()
+}
+fn finished(detail: str, cmd: std.json.Value) -> std.json.Value { caption("done", "detail", helpers.board.first(detail, 200), cmd) }
+
+/// A message to the room about board `n`, 0 for none.
+fn message(t: str, n: i64, cmd: std.json.Value) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("t", t)
+    if n != 0 { o.put("n", helpers.json.number(n)) }
+    o.put("cmd", cmd.clone())
+    o.done()
+}
+/// One edit of board `n`, as the room takes it.
+fn change(n: i64, move op: std.json.Value, cmd: std.json.Value) -> std.json.Value { let m = message("op", n, cmd); helpers.dict.set(mut m, "op", move op); m }
+fn retitle(n: i64, title: str, cmd: std.json.Value) -> std.json.Value {
+    let op = helpers.json.Obj.new()
+    op.text("op", "title")
+    op.text("text", title)
+    change(n, op.done(), cmd)
+}
+
+fn send(mut room: Room, msgs: Vec<std.json.Value>) -> Vec<std.json.Value> needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Trouble } {
+    try { room.send(msgs)? } catch { RoomError { why } => fail .Room { why } }
+}
+
+/// Sends `msgs` in one message and gives their answers. Fails when the room refused a change (a caption is only words),
+/// saying why as a sentence: the room's own reason, else `error`.
+fn must(mut room: Room, msgs: Vec<std.json.Value>, error: str) -> Vec<std.json.Value> needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let answers = send(mut room, msgs)?
+    for i in 0..msgs.len() {
+        if helpers.dict.words_at(msgs[i], "t") == "caption" || helpers.json.is_on(answers[i], "ok") { continue }
+        let said = helpers.dict.words_at(answers[i], "error")
+        fail .Refused { why: ended_with_stop(helpers.board.capital(if said == "" { error } else { said })) }
+    }
+    answers
+}
+
+/// What `run_command` gives, before what only some kinds have.
+fn outcome(kind: str, board: std.json.Value, title: std.json.Value, done: Vec<str>, refused: Vec<str>) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("kind", kind)
+    o.put("board", board.clone())
+    o.put("title", title.clone())
+    o.put("done", helpers.json.texts(done))
+    o.put("refused", helpers.json.texts(refused))
+    o.done()
+}
+
+/// The board on screen, else the one last on screen; 0 for none. A change after "stop sharing" goes to the board last
+/// shown, and puts it back on screen.
+fn shown_in(state: std.json.Value) -> i64 { let n = helpers.dict.int_at(state, "current"); if n != 0 { n } else { helpers.dict.int_at(state, "last") } }
+
+/// Carries out one board command against the room as it is (`state`: its boards, the one on screen as `current` (of two side
+/// by side, the one the next change goes to), the one last on screen as `last`, how they are on screen as `view`, and those
+/// on screen lately as `recent`), and tells the board, also when it fails. Gives what happened as Python's `run_command` does
+/// (`kind`, `board`, `title`, `done`, `refused`, ...), or none for frustration with nothing asked. A custom picture it asks
+/// for is one of the `jobs`, from the moment its block is up.
+pub fn run_command(mut room: Room, model: Model, state: std.json.Value, said: Command, mut jobs: Jobs) -> Option<std.json.Value>
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Trouble }
+{
+    if helpers.board.frustrated(said.text) { return .None }
+    let got = try carry_out(mut room, model, state, said, mut jobs)
+    match got {
+        .Ok(done) => .Some(done.clone()),
+        .Err(t) => {
+            let _ = try room.send([caption("failed", "detail", helpers.board.first(t.why(), 200), said.cmd)])
+            fail t
+        },
+    }
+}
+
+fn wanted(text: str, has_board: bool, views: bool) -> helpers.board.Intent { helpers.board.wanted(text, has_board, views) ?? helpers.board.Intent { kind: "edit", number: .None } }
+
+fn carry_out(mut room: Room, model: Model, state: std.json.Value, said: Command, mut jobs: Jobs) -> std.json.Value
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Trouble }
+{
+    let text = said.text.clone()
+    let cmd = said.cmd.clone()
+    let boards = helpers.dict.items_at(state, "boards")
+    let count = boards.len().to_i64()
+    let shown = shown_in(state)
+    let want = wanted(text, count > 0, true)
+    if want.kind == "show" || want.kind == "view" {
+        // Which boards are on screen, by rule: the screen changes with no model and no "drawing" first.
+        if helpers.board.navigate(text, boards, shown, helpers.board.numbers(state, "recent")) is .Some(move_) { return switch(mut room, move_, boards, cmd)? }
+        if want.kind == "show" && count == 0 { fail .Refused { why: "There is no whiteboard in this call yet." } }
+        // Not about the screen after all ("show how refunds work", "just add a risk"): what it is otherwise.
+        want = wanted(text, count > 0, false)
+    }
+    if want.kind == "undo" {
+        // The room puts the boards back and says so on screen itself; no model, so nothing to show meanwhile.
+        let undone = send(mut room, [message("undo", 0, cmd)])?[0].clone()
+        if !helpers.json.is_on(undone, "ok") {
+            // Not a failure to tell the owner about: the board says so, and nothing changed.
+            let none = "There is nothing to undo."
+            send(mut room, [caption("failed", "detail", none, cmd)])?
+            return undo(.Null, helpers.json.list([]), count, [], [none])
+        }
+        let changed = helpers.json.at(undone, "changed")
+        return undo(helpers.json.at(undone, "current"), if helpers.json.is_truthy(changed) { changed } else { helpers.json.list([]) }, helpers.dict.int_at(undone, "boards"), ["undo"], [])
+    }
+    send(mut room, [caption("drawing", "text", helpers.board.bare(text), cmd)])?
+    match want.kind {
+        "stop" => {
+            send(mut room, [message("stop", 0, cmd), finished("Board taken off screen", cmd)])?
+            let done = outcome("stop", helpers.json.at(state, "current"), .Null, [], [])
+            helpers.dict.drop(mut done, "title")
+            done
+        },
+        "show" => {
+            let number = want.number ?? 0
+            let n = if number != 0 { number } else if shown != 0 { shown } else { count }
+            if n == 0 { fail .Refused { why: "There is no whiteboard in this call yet." } }
+            if n < 1 || n > count { fail .Refused { why: "There is no whiteboard $n in this call." } }
+            switch(mut room, .Show { n, detail: "Board $n: ${helpers.dict.words_at(boards[(n - 1).to_u64()], "title")}" }, boards, cmd)?
+        },
+        "recap" => {
+            let made = must(mut room, [message("recap", 0, cmd)], "no recap")?[0].clone()
+            send(mut room, [finished("Recap: action items, decisions and open risks", cmd)])?
+            let done = outcome("recap", helpers.json.at(made, "n"), helpers.json.text("Recap"), ["recap"], [])
+            helpers.dict.set_text(mut done, "text", helpers.dict.words_at(made, "text"))
+            done
+        },
+        _ => change_board(mut room, model, state, said, want.kind, mut jobs)?,
+    }
+}
+
+/// What an undo did: the boards it put back, and how many are left.
+fn undo(board: std.json.Value, changed: std.json.Value, count: i64, done: Vec<str>, refused: Vec<str>) -> std.json.Value {
+    let out = outcome("undo", board, .Null, done, refused)
+    helpers.dict.drop(mut out, "title")
+    helpers.dict.set(mut out, "changed", changed.clone())
+    helpers.dict.set_number(mut out, "count", count)
+    out
+}
+
+fn title_of(boards: Vec<std.json.Value>, n: i64) -> std.json.Value { helpers.json.at(boards[(n - 1).to_u64()], "title") }
+
+/// Puts boards on screen as `navigate` asked or renames one, with what it did in the status bar, in one message to the room;
+/// nothing waits on a model. Its `kind` is `show` for one board, `view` for two or all, and `edit` for a new name, which is
+/// kept for the notes.
+fn switch(mut room: Room, to: helpers.board.Move, boards: Vec<std.json.Value>, cmd: std.json.Value) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Trouble }
+{
+    let no = "that could not be shown"
+    match to {
+        .No { why } => fail .Refused { why: why.clone() },
+        .Rename { n, title, detail } => {
+            must(mut room, [retitle(n, title, cmd), finished(detail, cmd)], "that name was refused")?
+            outcome("edit", helpers.json.number(n), helpers.json.text(title), ["title"], [])
+        },
+        .Show { n, detail } => {
+            must(mut room, [message("show", n, cmd), finished(detail, cmd)], no)?
+            outcome("show", helpers.json.number(n), title_of(boards, n), [], [])
+        },
+        .Split { a, b, n, detail } => {
+            let m = message("show", n, cmd)
+            helpers.dict.set(mut m, "split", helpers.json.list([helpers.json.number(a), helpers.json.number(b)]))
+            must(mut room, [m, finished(detail, cmd)], no)?
+            outcome("view", helpers.json.number(n), title_of(boards, n), [], [])
+        },
+        .All { n, detail } => {
+            let m = message("show", n, cmd)
+            helpers.dict.set_flag(mut m, "all", true)
+            must(mut room, [m, finished(detail, cmd)], no)?
+            outcome("view", helpers.json.number(n), title_of(boards, n), [], [])
+        },
+    }
+}
+
+/// A block a command put up, with what has gone in it since.
+struct Added { id: str, block: std.json.Value }
+
+/// One command's edits to board `n`, and what they did.
+struct Applied { n: i64, text: str, cmd: std.json.Value, ids: Vec<str>, title: str, done: Vec<str>, said: Vec<helpers.board.Done>, refused: Vec<str>, sketches: Vec<str>, touched: Vec<str>, added: Vec<Added> }
+
+fn blocks_of(board: std.json.Value) -> Vec<std.json.Value> { helpers.dict.items_at(board, "blocks").filter { b => b.is_object() } }
+fn id_of(v: std.json.Value) -> str { helpers.dict.words_at(v, "id") }
+
+fn Applied.at(a: Applied, id: str) -> Option<u64> { a.added.find_index { b => b.id == id } }
+
+/// Sends one edit to the room.
+fn Applied.put(mut a: Applied, mut room: Room, name: str, given: std.json.Value, mut jobs: Jobs)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Trouble }
+{
+    let name = name.clone()
+    let given = if name == "block" { helpers.board.corners(given, a.text) } else { given.clone() }
+    let picture: Option<Picture> = .None
+    if name == "sketch" {
+        // The block goes up now, saying it is being drawn, and the picture is drawn from now on.
+        let (p, op) = sketch_job(mut room, a.n, given, a.text, a.cmd)?
+        picture = .Some(p)
+        given = op
+        name = "block"
+    }
+    let op = given.clone()
+    helpers.dict.set_text(mut op, "op", name)
+    let result = send(mut room, [change(a.n, op, a.cmd)])?[0].clone()
+    if !helpers.json.is_on(result, "ok") {
+        let why = helpers.dict.words_at(result, "error")
+        a.refused.push(if why == "" { "refused" } else { why })
+        return
+    }
+    if picture is .Some(p) { a.sketches.push(p.id.clone()); jobs.draw(p) }
+    let block = if name == "item" { helpers.dict.words_at(given, "block") } else if name == "block" { id_of(given) } else { "" }
+    if block != "" && !a.touched.contains(block) { a.touched.push(block.clone()) }
+    let at = a.at(block)
+    if name == "block" && (helpers.json.str_at(given, "type") ?? "sketch") != "sketch" && (at.is_some() || !a.ids.contains(block)) {
+        let i = at ?? { a.added.push(Added { id: block.clone(), block: std.json.Value.parse(r#"{"items": []}"#) ?? .Null }); a.added.len() - 1 }
+        let more = given.clone()
+        helpers.dict.drop(mut more, "after")
+        helpers.dict.update(mut a.added[i].block, more)
+    } else if name == "item" && at is .Some(i) {
+        let item = given.clone()
+        helpers.dict.drop(mut item, "block")
+        helpers.dict.drop(mut item, "after")
+        helpers.dict.push(mut a.added[i].block, "items", item)
+    }
+    a.done.push(name.clone())
+    // One sent again as it was has nothing to say.
+    if helpers.json.is_on(result, "same") { return }
+    let what = helpers.dict.words_at(result, "what")
+    a.said.push(helpers.board.Done { what: if what == "" { name.clone() } else { what }, added: helpers.dict.words_at(result, "added"), block: helpers.dict.words_at(result, "block"), joined: helpers.json.is_on(result, "joined") })
+    if name == "title" && helpers.json.is_on(given, "text") { a.title = helpers.dict.words_at(given, "text") }
+}
+
+/// A member as Python writes it in a sentence.
+fn told(v: std.json.Value, key: str) -> str { if helpers.json.at(v, key).is_null() { "None" } else { helpers.dict.words_at(v, key) } }
+fn name_of(found: Vec<std.json.Value>) -> str { std.text.join(["the ${told(b, "type")} “${told(b, "title")}” (id ${told(b, "id")})" for b in found], ", ") }
+
+/// Why the model is asked once more after its edits. The fast model can stop once the block asked to see is up, before what
+/// goes in it ("draw a flow chart for refunds" left an empty flow in 1 of 2 runs), or make no edit for "try again" about a
+/// block that is no picture. Either way it is asked once more, saying which block. A picture is drawn again without it
+/// (`fallback_picture`).
+fn retry_reason(a: Applied, base: std.json.Value, before: Vec<str>, fixing: bool) -> Option<str> {
+    let empty = [b.block.clone() for b in a.added if !helpers.json.is_on(b.block, "items")]
+    if empty.len() > 0 && helpers.board.visual_ask(a.text) { return .Some("${name_of(empty)} is up but empty: add what goes in it now") }
+    if !fixing || a.done.len() > 0 { return .None }
+    let blocks = blocks_of(base)
+    let about = if before.len() > 0 { blocks.filter { b => before.contains(id_of(b)) } } else { blocks.slice(std.num.max(blocks.len(), 1) - 1, blocks.len()) }
+    let wrong = about.filter { b => helpers.dict.words_at(b, "type") != "sketch" }
+    if wrong.len() > 0 { .Some("${name_of(wrong)} came out wrong: fix it now with block and item calls on its ids") } else { .None }
+}
+
+/// `run_command` for a change made by the model: a new board ("new"), or a change to one ("edit").
+fn change_board(mut room: Room, model: Model, state: std.json.Value, said: Command, kind: str, mut jobs: Jobs) -> std.json.Value
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Trouble }
+{
+    let text = said.text.clone()
+    let cmd = said.cmd.clone()
+    let kind = kind.clone()
+    let boards = helpers.dict.items_at(state, "boards")
+    let shown = shown_in(state)
+    let fixing = helpers.board.correction(text)
+    let named: Option<helpers.board.Template> = if kind == "new" { helpers.board.template(text, boards.len() > 0) } else { .None }
+    // An empty board already there is used instead of a new tab, so asking again never leaves empty boards behind.
+    let spare: Option<i64> = if kind == "new" { helpers.board.spare_board(boards, shown, text, if named is .Some(t) { helpers.dict.words_at(t.board, "title") } else { "" }) } else { .None }
+    let n = 0i64
+    let base: std.json.Value = .Null
+    // The title of the board this command made, by name.
+    let started = ""
+    // Which board changed, said in the status bar when two are on screen.
+    let where_ = ""
+    if named is .Some(t) {
+        // A board by name is ready at once; the model adds only what the request asks for on top.
+        base = t.board.clone()
+        started = helpers.dict.words_at(base, "title")
+        let fresh = helpers.dict.items_at(base, "blocks")
+        if spare is .Some(at) {
+            n = at
+            let old = helpers.json.at(boards[(n - 1).to_u64()], "title")
+            // Put on screen again, which also asks the call for the share again when it refused it before.
+            let msgs: Vec<std.json.Value> = [message("show", n, cmd)]
+            let sets = fresh.len() > 0 || old != helpers.json.text(started)
+            if sets { let m = message("set", n, cmd); helpers.dict.set(mut m, "board", base.clone()); msgs.push(m) }
+            must(mut room, msgs, "the whiteboard could not be shown")?
+            if !sets && !t.more {
+                send(mut room, [finished("Ready: say “Hey Hermes, draw …”", cmd)])?
+                return outcome("show", helpers.json.number(n), old, [], [])
+            }
+        } else {
+            let m = message("new", 0, cmd)
+            helpers.dict.set(mut m, "board", base.clone())
+            n = helpers.dict.int_at(must(mut room, [m], "no new board")?[0], "n")
+        }
+        if !t.more {
+            let blocks = if fresh.len() > 0 { ": ${std.text.join([helpers.dict.words_at(b, "title") for b in fresh], ", ")}" } else { "" }
+            send(mut room, [finished("Started “$started”$blocks", cmd)])?
+            return outcome("new", helpers.json.number(n), helpers.json.text(started), ["template"], [])
+        }
+        kind = "edit"
+    } else if spare is .Some(at) {
+        send(mut room, [message("show", at, cmd)])?
+        n = at
+        base = boards[(n - 1).to_u64()].clone()
+    } else if kind == "new" || shown == 0 || shown > boards.len().to_i64() {
+        n = helpers.dict.int_at(must(mut room, [message("new", 0, cmd)], "no new board")?[0], "n")
+        base = std.json.Value.parse(r#"{"v": 2, "title": "Whiteboard", "blocks": []}"#) ?? .Null
+        kind = "new"
+    } else {
+        // The board it names, the one a correction is about, or the one on screen; one not on screen comes on screen, alone, to
+        // be changed there.
+        let to = helpers.board.board_to_change(text, state, if said.last is .Some(l) { l.board } else { 0 })
+        n = to.n
+        where_ = to.at.clone()
+        base = boards[(n - 1).to_u64()].clone()
+        if to.show { send(mut room, [message("show", n, cmd)])? }
+    }
+    let ids = [id_of(b) for b in helpers.dict.items_at(base, "blocks")]
+    // The blocks the last change drew, when it was on this board and they are still there.
+    let before: Vec<str> = []
+    let context = said.context.clone()
+    if said.last is .Some(l) {
+        if l.board == n { before = l.blocks.filter { b => ids.contains(b) } }
+        if fixing && before.len() > 0 {
+            let about = "(the change before this one was \"${l.text}\", which drew ${std.text.join(before, ", ")})"
+            context = if context == "" { about } else { "$context $about" }
+        }
+    }
+    let bare = helpers.board.bare(text)
+    let now = if context == "" { bare.clone() } else { "$bare $context" }
+    let a = Applied {
+        n, text: text.clone(), cmd: cmd.clone(), ids, title: helpers.dict.words_at(base, "title"), done: [], said: [], refused: [], sketches: [], touched: [],
+        // A board by name's own blocks count as put up by this command.
+        added: if started != "" { [Added { id: id_of(b), block: b.clone() } for b in blocks_of(base) if id_of(b) != ""] } else { [] },
+    }
+    a.ask(mut room, model, base, if context == "" { text } else { now }, mut jobs)?
+    if retry_reason(a, base, before, fixing) is .Some(why) {
+        let so_far = base.clone()
+        helpers.dict.set_text(mut so_far, "title", a.title)
+        let blocks = blocks_of(base).filter { b => a.at(id_of(b)).is_none() }
+        for b in a.added { blocks.push(b.block.clone()) }
+        helpers.dict.set(mut so_far, "blocks", helpers.json.list(blocks))
+        a.ask(mut room, model, so_far, "$now ($why. Change nothing else.)", mut jobs)?
+    }
+    // Asked to see something, or told the last picture is wrong, and the model drew nothing: a picture all the same.
+    if a.done.len() == 0 { if fallback_picture(base, text, before, fixing) is .Some(p) { a.put(mut room, "sketch", p, mut jobs)? } }
+    if a.done.len() == 0 {
+        fail .Refused { why: if a.refused.len() > 0 { a.refused[0].clone() } else { "Hermes found nothing to change. Say it again, like “Hey Hermes, add …”" } }
+    }
+    let title = a.title.clone()
+    if title == "" || title == helpers.board.UNNAMED {
+        // A board is named for what it shows once it shows something: its first block's name.
+        let first = ""
+        for d in a.said { if first == "" { first = d.block.clone() } }
+        for b in helpers.dict.items_at(base, "blocks") { if first == "" { first = helpers.dict.words_at(b, "title") } }
+        let name = helpers.board.short(first, 60)
+        if name != "" && helpers.json.is_on(send(mut room, [retitle(n, name, cmd)])?[0], "ok") { title = name }
+    }
+    let detail = helpers.board.sentence(a.said, if kind == "new" || started != "" { .Some(title.clone()) } else { .None }, a.refused.len())
+    if where_ != "" { detail = "$detail on $where_" }
+    send(mut room, [finished(detail, cmd)])?
+    let out = outcome(if started == "" { kind } else { "new" }, helpers.json.number(n), helpers.json.text(title), a.done, a.refused)
+    helpers.dict.set(mut out, "sketches", helpers.json.texts(a.sketches))
+    helpers.dict.set(mut out, "blocks", helpers.json.texts(a.touched))
+    out
+}
+
+/// Asks the model for the edits of `board` that `command` needs, and makes each one as it comes.
+fn Applied.ask(mut a: Applied, mut room: Room, model: Model, board: std.json.Value, command: str, mut jobs: Jobs)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Trouble }
+{
+    let broke: Option<Trouble> = .None
+    model.edits(board, command, |e| {
+        let put = try a.put(mut room, e.name, e.given, mut jobs)
+        if put is .Err(t) { broke = .Some(t.clone()); return false }
+        true
+    })?
+    if move broke is .Some(t) { fail t }
+}
+
+/// The custom picture to draw when the model made no edit for a command. In a real call "draw a circle" and "can you show the
+/// visualization of Palestine and Israel?" got neither, so the board said there was nothing to change. A request to draw
+/// something always gets a picture: the drawing model draws what was asked. "That's not a circle" draws the last picture
+/// again, or, on an empty board, what it says the picture should be. A request that names nothing to draw ("draw it") gets
+/// none.
+fn fallback_picture(board: std.json.Value, text: str, before: Vec<str>, fixing: bool) -> Option<std.json.Value> {
+    let blocks = blocks_of(board)
+    let said = helpers.board.bare(text)
+    let out = helpers.json.Obj.new()
+    if fixing {
+        // The picture the last change drew, or with no word of it (a Hermes that started over), the last on the board.
+        let sketches = blocks.filter { b => helpers.dict.words_at(b, "type") == "sketch" && (before.len() == 0 || before.contains(id_of(b))) }
+        if sketches.len() > 0 {
+            out.text("id", id_of(sketches[if before.len() > 0 { 0 } else { sketches.len() - 1 }]))
+            out.text("brief", "Said about this picture: \"$said\". Draw it again so that it is right.")
+            return .Some(out.done())
+        }
+    }
+    let what = helpers.board.subject(text)
+    if what == "" || !(helpers.board.visual_ask(text) || fixing && blocks.len() == 0) { return .None }
+    let words = std.text.split_whitespace(what)
+    let stem = helpers.board.first(helpers.board.ident(std.text.lower(std.text.join(words.slice(0, std.num.min(words.len(), 3)), "-"))), 20)
+    if stem == "" { stem = "picture" }
+    let taken = [id_of(b) for b in blocks]
+    let id = stem.clone()
+    let n = 0u64
+    while taken.contains(id) { n = n + 1; id = "$stem$n" }
+    out.text("id", id)
+    out.text("title", std.text.join(words.slice(0, std.num.min(words.len(), 4)), " "))
+    out.text("brief", "$what, as asked in the meeting: \"$said\"")
+    .Some(out.done())
+}
+
+/// A custom picture asked for on board `n`: what draws it, and the block op that puts it up as being drawn (or, for one
+/// already there, marks it as being drawn again). A change to a picture is drawn from the picture as it is now, so the room
+/// is asked for it. A new picture the model gave no title is named for what was asked (`ask`).
+fn sketch_job(mut room: Room, n: i64, given: std.json.Value, ask: str, cmd: std.json.Value) -> (Picture, std.json.Value)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } fails { Trouble }
+{
+    let id = helpers.board.ident(helpers.dict.words_at(given, "id"))
+    if id == "" { id = "sketch" }
+    let brief = helpers.board.short(helpers.dict.words_at(given, "brief"), 1000)
+    let title = helpers.board.short(helpers.dict.words_at(given, "title"), 40)
+    let state = try { room.state()? } catch { RoomError { why } => fail .Room { why } }
+    let boards = helpers.dict.items_at(state, "boards")
+    let current: std.json.Value = .Null
+    if n >= 1 && n <= boards.len().to_i64() { for b in blocks_of(boards[(n - 1).to_u64()]) { if current.is_null() && id_of(b) == id { current = b.clone() } } }
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(4) ?? fail .Other { kind: "OSError", why: "there are no random bytes" })
+    let op = helpers.json.Obj.new()
+    op.text("id", id)
+    if helpers.dict.words_at(current, "type") == "sketch" {
+        // What the block says it shows: what it was drawn from, then the change (the room keeps the last 400 characters).
+        let was = helpers.dict.words_at(current, "brief")
+        let said = helpers.notes.strip("$was Then: $brief")
+        let long = std.text.char_count(said)
+        op.text("brief", if long > 400 { said[helpers.board.first(said, long - 400).len()..said.len()].clone() } else { said })
+        op.text("drawing", nonce)
+        if title != "" { op.text("title", title) }
+        let old = helpers.dict.words_at(current, "title")
+        let name = if title != "" { title } else if old != "" { old } else { "Sketch" }
+        return (Picture { id, n, nonce, title: name, brief, previous: helpers.dict.words_at(current, "svg"), shows: was, cmd: cmd.clone() }, op.done())
+    }
+    if title == "" { title = helpers.board.short(helpers.board.subject(ask), 40) }
+    if title == "" { title = "Sketch" }
+    op.text("type", "sketch")
+    op.text("title", title)
+    op.text("brief", brief)
+    op.text("drawing", nonce)
+    if helpers.json.is_on(given, "after") { op.put("after", helpers.json.at(given, "after")) }
+    (Picture { id, n, nonce, title, brief, previous: "", shows: "", cmd: cmd.clone() }, op.done())
+}

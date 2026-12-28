@@ -1,0 +1,181 @@
+/// What no command waits for: chat lines, exports of a board for the notes, and custom pictures being drawn. Each is a
+/// process of its own, this program run once more, so a slow one never holds up the next command.
+namespace helpers.brain
+
+/// How often a picture still being written is shown as it is so far.
+const SKETCH_EVERY_NS: u64 = 1_200_000_000
+/// A board someone changed from the link is kept for the notes once their changes stop for this long.
+const KEEP_AFTER_S: u64 = 3
+
+/// `soon`: the board it will keep, once it has waited KEEP_AFTER_S from `at`.
+struct Running { child: std.sys.IoChild, soon: i64, at: u64 }
+
+/// The processes under way. Each is this program run with `words`, which reads its job from stdin and hands it to `do_job`.
+pub linear struct Jobs { priv words: Vec<str>, priv running: Vec<Running> }
+
+pub fn Jobs.new(words: Vec<str>) -> Jobs { Jobs { words: words.clone(), running: [] } }
+
+/// Lets what is under way finish on its own, after this process ends too.
+pub fn Jobs.leave(move j: Jobs) needs { std.sys.Process } {
+    let Jobs { words, running } = move j
+    for r in move running { let Running { child, .. } = move r; 
+        let left = std.sys.IoChild.detach(move child)
+        if move left is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+
+/// Drops what is under way.
+fn Jobs.stop(move j: Jobs) needs { std.sys.Process } {
+    let Jobs { words, running } = move j
+    for r in move running { let Running { child, .. } = move r; std.sys.IoChild.abort(move child) }
+}
+
+/// Forgets the processes that have ended, and drops the one still waiting to keep board `soon`, if any.
+fn Jobs.tidy(mut j: Jobs, soon: i64) needs { std.sys.Clock, std.sys.Process } {
+    for r in move std.mem.replace(mut j.running, []) {
+        let Running { child, soon: n, at } = move r
+        let ended = std.sys.IoChild.try_wait(mut child) ?? .None
+        if ended.is_some() { let _ = try std.sys.IoChild.wait(move child); continue }
+        if n != 0 && n == soon && std.sys.Clock.now() - at < KEEP_AFTER_S * 1_000_000_000 { std.sys.IoChild.abort(move child); continue }
+        j.running.push(Running { child: move child, soon: n, at })
+    }
+}
+
+fn Jobs.start(mut j: Jobs, job: std.json.Value, soon: i64) needs { std.sys.Clock, std.sys.Process } {
+    j.tidy(soon)
+    // Nobody reads what it prints, and whoever reads this process's output must not wait for it.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let me = std.sys.Process.self_path() ?? return
+    let cmd = std.sys.Command { program: me, args: j.words.clone(), cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let child = std.sys.spawn_io(cmd, options) ?? return
+    let _ = try std.sys.IoChild.write_all(mut child, job.encode())
+    std.sys.IoChild.close_stdin(mut child)
+    j.running.push(Running { child: move child, soon, at: std.sys.Clock.now() })
+}
+
+fn job(name: str, move of: std.json.Value) -> std.json.Value { let o = helpers.json.Obj.new(); o.put(name, move of); o.done() }
+
+fn Jobs.say(mut j: Jobs, text: str) needs { std.sys.Clock, std.sys.Process } { j.start(job("say", helpers.json.text(text)), 0) }
+fn Jobs.keep(mut j: Jobs, n: i64) needs { std.sys.Clock, std.sys.Process } { j.start(job("keep", helpers.json.number(n)), 0) }
+fn Jobs.post_link(mut j: Jobs) needs { std.sys.Clock, std.sys.Process } { j.start(job("link", helpers.json.flag(true)), 0) }
+
+/// Someone changed board `n` from the link: it is kept once their changes stop.
+fn Jobs.keep_soon(mut j: Jobs, n: i64) needs { std.sys.Clock, std.sys.Process } { if n >= 1 { j.start(job("keep_soon", helpers.json.number(n)), n) } }
+
+/// A custom picture to draw on board `n`. `previous` is the SVG it changes and `shows` what that one was drawn from. The room
+/// takes a drawing only with the block's newest `nonce`.
+struct Picture { id: str, n: i64, nonce: str, title: str, brief: str, previous: str, shows: str, cmd: std.json.Value }
+
+fn Jobs.draw(mut j: Jobs, p: Picture) needs { std.sys.Clock, std.sys.Process } {
+    let o = helpers.json.Obj.new()
+    o.text("id", p.id)
+    o.text("nonce", p.nonce)
+    o.text("title", p.title)
+    o.text("brief", p.brief)
+    o.text("previous", p.previous)
+    o.text("shows", p.shows)
+    o.put("n", helpers.json.number(p.n))
+    o.put("cmd", p.cmd.clone())
+    j.start(job("draw", o.done()), 0)
+}
+
+/// One job that `Jobs` started for this call. `root` is the meeting bot's folder.
+pub fn do_job(root: str, bot_id: str, move room: Room, model: Model, job: str)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let asked = std.json.Value.parse(job) ?? .Null
+    let named = helpers.dict.keys_of(asked)
+    if named.len() == 0 { return }
+    match named[0] {
+        "say" => { let _ = Call.say(helpers.dict.words_at(asked, "say")) },
+        "keep" => keep_board(root, bot_id, helpers.dict.int_at(asked, "keep"))?,
+        "keep_soon" => {
+            std.time.sleep(std.time.seconds(KEEP_AFTER_S.to_i64()))
+            keep_board(root, bot_id, helpers.dict.int_at(asked, "keep_soon"))?
+        },
+        "link" => post_link(root, bot_id, mut room)?,
+        "draw" => {
+            let p = helpers.json.at(asked, "draw")
+            let picture = Picture {
+                id: helpers.dict.words_at(p, "id"), n: helpers.dict.int_at(p, "n"), nonce: helpers.dict.words_at(p, "nonce"), title: helpers.dict.words_at(p, "title"),
+                brief: helpers.dict.words_at(p, "brief"), previous: helpers.dict.words_at(p, "previous"), shows: helpers.dict.words_at(p, "shows"), cmd: helpers.json.at(p, "cmd"),
+            }
+            if draw(mut room, model, picture) { keep_board(root, bot_id, picture.n)? }
+        },
+        _ => (),
+    }
+}
+
+fn Picture.send(p: Picture, mut room: Room, fields: Vec<(str, std.json.Value)>) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { RoomError }
+{
+    let op = helpers.json.Obj.new()
+    op.text("op", "sketch")
+    op.text("id", p.id)
+    op.text("drawing", p.nonce)
+    for (key, value) in fields { op.put(key, value.clone()) }
+    room.send([change(p.n, op.done(), p.cmd)])?[0].clone()
+}
+
+/// Whether the picture was asked for again, undone or taken away since: this drawing is no longer wanted, and nothing is
+/// said. A room from before the refusal's code (a rolling deploy of bot/) says so only in words.
+fn is_unwanted(answer: std.json.Value) -> bool {
+    let error = helpers.dict.words_at(answer, "error")
+    !helpers.json.is_on(answer, "ok") && (helpers.json.str_at(answer, "code") == .Some("stale_drawing") || error.contains("asked for again") || error.contains("there is no picture"))
+}
+
+/// Writes a custom picture into its block: a new one shown as it comes (its first part at once, then every SKETCH_EVERY_NS),
+/// then whole; a change to one only whole, so the picture there stays up until the new one is ready, and stays if it fails.
+/// It stops at once when the picture was asked for again since. On a failure the block says so. True when it was drawn.
+fn draw(mut room: Room, model: Model, p: Picture) -> bool
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let got = try paint(mut room, model, p)
+    let why = match got { .Ok(drawn) => return drawn, .Err(t) => match t { .Other { .. } => "the model did not answer", _ => t.why() } }
+    let told = try p.send(mut room, [("failed", helpers.json.text(helpers.board.first(why, 80)))])
+    if told is .Ok(_) { let _ = try room.send([ended(p, "failed", "Hermes could not draw ${p.title}. Say it again.")]) }
+    false
+}
+
+fn ended(p: Picture, state: str, detail: str) -> std.json.Value {
+    let said = caption(state, "detail", detail, p.cmd)
+    helpers.dict.set_flag(mut said, "sketch", true)
+    said
+}
+
+/// False when the picture is no longer wanted.
+fn paint(mut room: Room, model: Model, p: Picture) -> bool
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Trouble }
+{
+    let text = ""
+    let shown = ""
+    let last: Option<u64> = .None
+    let over = false
+    let broke: Option<str> = .None
+    model.draw(p, |piece| {
+        text.push(piece)
+        if p.previous != "" { return true }
+        if last is .Some(at) && std.sys.Clock.now() - at < SKETCH_EVERY_NS { return true }
+        let partial = helpers.board.svg_start(text) ?? ""
+        if partial == "" || partial == shown || !helpers.board.draws_something(partial) { return true }
+        last = .Some(std.sys.Clock.now())
+        let answer = try p.send(mut room, [("svg", helpers.json.text(partial))])
+        match answer {
+            .Ok(a) => over = is_unwanted(a),
+            .Err(e) => broke = .Some(e.why.clone()),
+        }
+        shown = partial
+        !over && broke.is_none()
+    })?
+    if broke is .Some(why) { fail .Room { why } }
+    if over { return false }
+    let svg = helpers.board.svg_of(text) ?? fail .Refused { why: "no picture came back" }
+    let answer = try { p.send(mut room, [("svg", helpers.json.text(svg)), ("done", helpers.json.flag(true))])? } catch { RoomError { why } => fail .Room { why } }
+    if is_unwanted(answer) { return false }
+    if !helpers.json.is_on(answer, "ok") {
+        let why = helpers.dict.words_at(answer, "error")
+        fail .Refused { why: if why == "" { "the picture was refused" } else { why } }
+    }
+    let _ = try { room.send([ended(p, "done", helpers.board.first("Drew ${p.title}", 200))])? } catch { RoomError { why } => fail .Room { why } }
+    true
+}

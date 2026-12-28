@@ -171,7 +171,7 @@ def stream(text, emit, *, image=None, deadline_s=DEADLINE_S, opener=urllib.reque
     deadline = time.monotonic() + deadline_s
     chosen = lml_screen.settings()
     try:
-        key = lml_screen.credential(chosen['secret'], 5)
+        key = lml_screen.key(chosen, 5)
     except lml_screen.ScreenFailed:
         raise QuickFailed('credential') from None
     auth = {'authorization': 'Bearer ' + key} if chosen['auth'] == 'bearer' else {'x-api-key': key}

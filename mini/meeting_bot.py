@@ -14,7 +14,7 @@ account. This module is the mini's side. State lives in $MEETING_BOT_ROOT (defau
   board-model.json  how the whiteboard reaches its model directly (board_brain.py); without it, through Hermes's chat
   voice-usage.jsonl  the minutes of call audio each call streamed to Deepgram for spoken commands, one line per call
   tick.json      what the last full check learned (calendar check time, last problem)
-  outbox.jsonl   what the follower has for the owner until the next tick hands it on
+  outbox.jsonl   what the follower has for the owner until a tick has sent it
   follow.log     what the last follower printed, which is only ever a failure
 
 Every file about one call carries its bot id (CallFiles), and forget_call removes them all. A finished call goes after
@@ -23,6 +23,7 @@ Hereby's retention_days (settings.toml, 14 by default), and at once when its not
 
 Hermes runs `meeting-bot tick` once a minute; it returns at once, handing on the outbox and starting the follower,
 `meeting-bot follow`, which does the checking and keeps watching while a call is joining, under way or about to start.
+A call sent for while it is already on (`optin`, `join`) has the tick run at once.
 
 During a call the whiteboard is driven by a process of its own, `meeting-bot brain <bot id>` (board_brain.py), which
 the follower starts once the bot is in the call; it takes board commands from the call's board room the moment they are
@@ -52,8 +53,9 @@ from pathlib import Path
 
 import board_brain
 import meeting_board
-from lml_common import (atomic_write, dt, forgotten, locked, now_local, private_dir, read_json, read_jsonl, root_path,
-                        safe_key)
+from live_meeting_health import deliver
+from lml_common import (atomic_write, dt, file_size, forgotten, locked, now_local, private_dir, read_json, read_jsonl,
+                        root_path, safe_key)
 
 HERE = Path(__file__).resolve().parent
 MEET = re.compile(r'^https://meet\.google\.com/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:[/?#]\S*)?$')
@@ -135,6 +137,14 @@ class WholeAudioOnly(ServiceError):
     """A bot from before the copies during the call: it sends its whole recording or nothing."""
 
 
+class NoKey(ServiceError):
+    """The key cannot be read, so nothing can be asked of the service."""
+
+    def __init__(self):
+        Failure.__init__(self, 'The bot service key is not in the login Keychain (account hermes, service meeting-bot-api-token).')
+        self.status = 0
+
+
 def api_key():
     if os.environ.get('MEETING_BOT_API_KEY'):
         return os.environ['MEETING_BOT_API_KEY']
@@ -144,7 +154,7 @@ def api_key():
     except (OSError, subprocess.TimeoutExpired):
         result = None
     if result is None or result.returncode or not result.stdout.strip():
-        raise Failure('The bot service key is not in the login Keychain (account hermes, service meeting-bot-api-token).')
+        raise NoKey
     return result.stdout.strip()
 
 
@@ -180,8 +190,11 @@ class Service:
         return board_brain.Room(self.base, token, self._key)
 
     def call(self, method, path, body=None):
-        with self._open(self._request(method, path, body), 30) as response:
-            raw = response.read()
+        try:
+            with self._open(self._request(method, path, body), 30) as response:
+                raw = response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise ServiceError(0, str(exc) or type(exc).__name__) from None
         try:
             return json.loads(raw) if raw.strip() else None
         except ValueError:
@@ -462,6 +475,19 @@ def spawn_follower(app):
         os.close(log)
 
 
+def start_tick():
+    """Has the once-a-minute job run now. The follower comes from that job, not from this command, which the panel runs
+    over ssh, outside the user's login session."""
+    import hereby_jobs
+    hereby_jobs.start_soon('meeting-bot-tick')
+
+
+def watch_now(app):
+    """A call that needs the follower now does not wait up to a minute for the next tick to start one."""
+    if watching(app) is not None and not follower_running(app):
+        app.start_tick()
+
+
 def spawn_filer(app, bot_id):
     log = os.open(call_log(app, bot_id, 'filing'), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
@@ -479,11 +505,13 @@ class App:
     schedule: object = schedule_events
     answer: object = answer_any
     model: object = board_model
+    send: object = deliver
     convert: object = convert_audio
     transcribe: object = transcribe
     spawn: object = None
     spawn_brain: object = None
     spawn_follower: object = None
+    start_tick: object = start_tick
     receive: tuple = (str(HERE / 'live-meeting-receive'),)
     done: tuple = (str(HERE / 'live-meeting-done'),)
     now: object = now_local
@@ -630,12 +658,6 @@ def create_bot(app, *, url, chat, trigger, event):
     return record
 
 
-def start_bot(app, *, url, chat, trigger, event):
-    record = create_bot(app, url=url, chat=chat, trigger=trigger, event=event)
-    app.store.put(record)
-    return record
-
-
 def delete_bot(app, record):
     """Shut a bot's container down for good. A bot the service no longer knows counts as gone."""
     try:
@@ -712,7 +734,8 @@ def view(app, key):
 
 
 def cmd_optin(app, args):
-    """Record the choice and return. The follower starts the bot (LEAD before, or at once if the call has begun)."""
+    """Record the choice and return. The follower starts the bot (LEAD before, or at once if the call has begun); one is
+    started now when the call is that close (watch_now)."""
     with app.store.lock():
         optins = app.store.optins()
         key = find_entry(optins, args.key)
@@ -728,7 +751,9 @@ def cmd_optin(app, args):
         key = event['key']
         optins[key] = optin_entry(event, False, app.now().isoformat())
         app.store.put_optins(optins)
-        return view(app, key)
+        shown = view(app, key)
+    watch_now(app)
+    return shown
 
 
 def cmd_optout(app, args):
@@ -771,11 +796,17 @@ def cmd_join(app, args):
     url = args.url.strip()
     if not can_join(url):
         raise Usage('Only Google Meet and Zoom links can be joined for now.')
-    with app.store.lock():
-        for record in app.store.bots():
-            if record['phase'] not in TERMINAL and same_meeting(record['meeting_url'], url):
-                raise Usage(f"The notetaker is already on that meeting (bot {record['bot_id']}).")
-        record = start_bot(app, url=url, chat=args.chat, trigger='join', event=None)
+    # POST /bots runs without the state lock, as in ensure_bot. Joins still go one at a time, so a second one for the same
+    # meeting sees the first's bot.
+    with locked(app.store.root / 'locks' / 'join.lock'):
+        with app.store.lock():
+            for record in app.store.bots():
+                if record['phase'] not in TERMINAL and same_meeting(record['meeting_url'], url):
+                    raise Usage(f"The notetaker is already on that meeting (bot {record['bot_id']}).")
+        record = create_bot(app, url=url, chat=args.chat, trigger='join', event=None)
+        with app.store.lock():
+            app.store.put(record)
+    watch_now(app)
     return {'bot_id': record['bot_id'], 'hermes': hermes_field({'chat': args.chat}, record)}
 
 
@@ -947,14 +978,21 @@ def addressed(app, message, record):
 
 
 def fetch_status(app, record):
-    """A running bot's status from the service, or None when the service no longer knows it. Asked without the state
-    lock, so the panel's commands and the whiteboard never wait on the service."""
+    """A running bot's status from the service, or None when the bot is gone. Asked without the state lock, so the
+    panel's commands and the whiteboard never wait on the service."""
     try:
         return app.service.call('GET', f"/bots/{record['bot_id']}/status") or {}
     except ServiceError as exc:
-        if exc.status != 404:
+        if not bot_gone(app, record, exc):
             raise
         return None
+
+
+def bot_gone(app, record, exc):
+    """Whether a failed request means the bot is gone: the service no longer knows it, or it is past ROOM_LIFETIME, when
+    none is left. A bot leaves its call after 4 hours at most (MAX_CALL_MS, bot/container/driver.mjs), and its container
+    then stops 20 minutes after the last request that reached it (sleepAfter, bot/src/index.js)."""
+    return exc.status == 404 or app.now() >= dt(record['created_at']) + ROOM_LIFETIME
 
 
 def apply_status(app, record, status, messages, chats):
@@ -1533,22 +1571,20 @@ def answer_chats(app, chats):
 
 
 def cmd_tick(app, args):
-    """Hermes's once-a-minute job: hands on what the follower left for the owner, and starts the follower unless it is
-    still running. It returns at once, whatever the calls are doing. Hermes counts an 'every 1m' job's next run from when
-    its last run finished and looks for due jobs once a minute, and a cron-expression job is due at the next minute after
-    the last run finished: either way a run that takes more than a few seconds misses the next look, and a tick that
-    watched the calls for 45 seconds ran only every 2 minutes (a rehearsal on 2026-11-21: the board 72 seconds after the
-    bot was let in). The follower does the slow work."""
-    text = take_outbox(app)
+    """Hereby's once-a-minute job (`hereby-job run meeting-bot-tick`): starts the follower unless it is still running,
+    then sends the owner what the follower left for them. It never waits on the calls: a tick that watched them for 45
+    seconds ran only every 2 minutes (a rehearsal on 2026-11-21: the board 72 seconds after the bot was let in). The
+    follower does the slow work."""
     if not follower_running(app):
         app.spawn_follower()
-    return text
+    send_outbox(app)
+    return ''
 
 
 def cmd_follow(app, args):
     """The follower (started by the tick): a full check, then, while a call needs watching, a look every few seconds and
     a full check every minute, until nothing is joining, in a call, or about to start. What the owner should be told
-    goes in the outbox, which the next tick hands on (the tick's output is what Hermes texts the owner)."""
+    goes in the outbox, which the next tick sends."""
     with try_lock(follow_lock(app)) as got:
         if not got:
             return ''
@@ -1647,7 +1683,7 @@ def outbox_path(app):
 
 
 def post(app, text):
-    """Keep `text` for the owner until the next tick hands it on."""
+    """Keep `text` for the owner until a tick has sent it."""
     if not text:
         return
     with locked(app.store.root / 'locks' / 'outbox.lock'):
@@ -1658,12 +1694,21 @@ def post(app, text):
             os.close(fd)
 
 
-def take_outbox(app):
-    """What the follower kept for the owner since the last tick, oldest first, as one text; the outbox is emptied."""
-    with locked(app.store.root / 'locks' / 'outbox.lock'):
-        lines = read_jsonl(outbox_path(app))
-        outbox_path(app).unlink(missing_ok=True)
-    return '\n'.join(str(line['text']) for line in lines if isinstance(line, dict) and line.get('text'))
+def send_outbox(app):
+    """Send the owner what the follower kept for them, oldest first, as one text. It leaves the outbox only once it has
+    gone, so what could not be sent goes with the next tick. The follower may add to the outbox meanwhile."""
+    path, locks = outbox_path(app), app.store.root / 'locks'
+    with try_lock(locks / 'sending.lock') as got:
+        with locked(locks / 'outbox.lock'):
+            lines, size = read_jsonl(path), file_size(path)
+        if not got or not size:
+            return
+        text = '\n'.join(str(line['text']) for line in lines if line.get('text'))
+        if text and not app.send(text):
+            raise Failure('a message for you could not be sent')
+        with locked(locks / 'outbox.lock'):
+            later = path.read_bytes()[size:]
+            atomic_write(path, later) if later else path.unlink()
 
 
 # The whiteboard. The call's board room on the bot service holds its boards; the whiteboard process (board_brain.py) and
@@ -1733,8 +1778,11 @@ def say_in_call(app, bot_id, text):
             return False
         record['said'].append({'at': z(app.now()), 'text': text})
         app.store.put(record)
-    with chat_lock(app, bot_id):
-        app.service.call('POST', f'/bots/{bot_id}/chat', {'message': text})
+    try:
+        with chat_lock(app, bot_id):
+            app.service.call('POST', f'/bots/{bot_id}/chat', {'message': text})
+    except ServiceError:
+        return False
     return True
 
 
@@ -1816,18 +1864,76 @@ def announce_once(app, record, messages):
 
 # Filing a finished call. Runs detached (`meeting-bot file <bot id>`), so a long transcription never holds the tick.
 
-def mac_recorded(app, key, own_sid):
-    """The sid of a session Hereby recorded for this calendar event, if one reached the mini."""
-    if not key:
+# How far a Mac session of the same call may start from the bot's recording, and the longest silence in it. The bot is
+# sent LEAD before the start, and the Mac app names a calendar event from 2 minutes before its start (Schedule.current,
+# mac/Sources/LMLCore).
+MAC_SLACK = timedelta(minutes=2)
+# How long before the bot's recording a Mac session of the same call may end. The Mac app ends a call when it last heard
+# it (Detector, mac/Sources/LMLCore), and the bot leaves after 2 minutes alone (ALONE_MS, bot/container/driver.mjs).
+MAC_ENDS = timedelta(minutes=3)
+# A Mac session closes within 2 minutes of its call, and is here within another minute. Before Hereby filed a call at once,
+# it closed 5 minutes later, in case the call came back.
+MAC_CLOSES = timedelta(minutes=8)
+MAC_LOOK_S = 15
+
+
+def mac_recorded(app, record):
+    """The sid of the session in which Hereby's Mac app recorded this whole call, if one reached the mini. The bot's
+    recording is then deleted unheard, so any doubt is a no. A Mac session names every calendar event that was on while
+    it recorded, whatever call it heard, so it counts only when it names this event alone and heard the call
+    (mac_heard). One still open is waited for until MAC_CLOSES after the call."""
+    try:
+        start, end = audio_start(record), audio_end(record)
+    except (KeyError, TypeError, ValueError):
         return None
     root = root_path()
-    for path in sorted((root / 'sessions').glob('*')):
-        meta = read_json(path / 'meta.json', {})
-        if (isinstance(meta, dict) and key in (meta.get('cal_keys') or []) and not meta.get('bot_id') and meta.get('source') != 'bot'
-                and not meta.get('test')
-                and path.name != own_sid and not forgotten(root, path.name)):
-            return path.name
-    return None
+    while record.get('event_key'):
+        still_open = False
+        for path in sorted((root / 'sessions').glob('*')):
+            meta = read_json(path / 'meta.json', {})
+            if (not isinstance(meta, dict) or meta.get('cal_keys') != [record['event_key']] or meta.get('test')
+                    or meta.get('bot_id') or meta.get('source', 'listener') != 'listener'
+                    or meta.get('kind', 'call') != 'call' or forgotten(root, path.name)):
+                continue
+            if not mac_began(meta, record, start):
+                continue
+            if mac_heard(path, meta, start, end):
+                return path.name
+            still_open = still_open or meta.get('state') == 'active'
+        if not still_open or app.now() >= end + MAC_CLOSES:
+            return None
+        app.sleep(MAC_LOOK_S)
+
+
+def mac_began(meta, record, start):
+    """Whether a Mac session began with the call the bot recorded from `start`. One begun before the app would name the
+    event began as another call."""
+    try:
+        return dt(record['start']) - MAC_SLACK <= dt(meta['started_at']) <= start + MAC_SLACK
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def mac_heard(path, meta, start, end):
+    """Whether a Mac session that began with the call is closed and holds it to its `end`. One with a long silence may be
+    a call the owner left and came back to, and one without the other side's words did not hear them. The slack at each
+    end never adds up to most of a short call. A time that is missing or unreadable is a no."""
+    rows = read_jsonl(path / 'transcript.jsonl')
+    if meta.get('state') != 'closed' or not any(row.get('ch') == 'them' and str(row.get('text') or '').strip() for row in rows):
+        return False
+    try:
+        began, ended = dt(meta['started_at']), dt(meta['ended_at'])
+        if ended < end - MAC_ENDS or ended - began < (end - start) / 2:
+            return False
+        spoken = sorted((dt(row['ts0']), dt(row['ts1'])) for row in rows)
+    except (KeyError, TypeError, ValueError):
+        return False
+    heard = spoken[0][1]
+    for since, until in spoken:
+        if since - heard > MAC_SLACK:
+            return False
+        heard = max(heard, until)
+    return True
 
 
 def save_chat_log(app, record):
@@ -1850,6 +1956,14 @@ def audio_start(record):
         if change.get('state') == 'in_call' and change.get('at'):
             return dt(change['at'])
     return dt(record.get('start') or record['created_at'])
+
+
+def audio_end(record):
+    """When the bot left the call, or, for one that was lost, when that was noticed: never before the audio ends."""
+    for change in record['changes']:
+        if change.get('state') in ('ended', 'failed') and change.get('at'):
+            return dt(change['at'])
+    return dt(record['ended_at'])
 
 
 def kept_boards(app, record):
@@ -1883,7 +1997,7 @@ def file_call(app, record):
     keep_last_boards(app, bot_id)
     record = check_boards(app, bot_id) or record
     save_chat_log(app, record)
-    mac = mac_recorded(app, record.get('event_key'), record.get('sid'))
+    mac = mac_recorded(app, record)
     if mac:
         # Hereby's own recording becomes the notes, so the whiteboards go with it. A recording forgotten meanwhile
         # refuses them, and they stay here.
@@ -1897,7 +2011,8 @@ def file_call(app, record):
         # The call's notes are Hereby's recording: forgetting that session forgets what was kept here.
         return 'mac', mac
     work = app.store.audio_dir(bot_id)
-    ogg, wav = work / 'call.ogg', work / 'call.wav'
+    # call.wav is the conversion under way, or one that was stopped; only a finished one gets the other name.
+    ogg, converting, wav = work / 'call.ogg', work / 'call.wav', work / 'converted.wav'
     if not wav.exists():
         try:
             pull_audio(app, bot_id)
@@ -1905,14 +2020,15 @@ def file_call(app, record):
             app.service.download(f'/bots/{bot_id}/audio', ogg)
         except ServiceError as exc:
             # A bot that is gone leaves the audio copied here during the call.
-            if not (exc.status == 404 and audio_here(app, bot_id) >= MIN_AUDIO_BYTES):
+            if not (bot_gone(app, record, exc) and audio_here(app, bot_id) >= MIN_AUDIO_BYTES):
                 raise
         # The audio is safe here, so the container can go.
         try:
             delete_bot(app, record)
         except ServiceError:
             pass
-        app.convert(ogg, wav)
+        app.convert(ogg, converting)
+        os.replace(converting, wav)
     produced = app.transcribe(wav, audio_start(record), work)
     if produced is None:
         shutil.rmtree(work, ignore_errors=True)
@@ -1920,8 +2036,10 @@ def file_call(app, record):
     sid, folder = produced
     transcript = (folder / 'transcript.jsonl').read_bytes()
     meta = json.loads((folder / 'meta.json').read_text(encoding='utf-8'))
-    # source "bot" is what meeting processing reads as Hermes's own notetaker (check_listener.SOURCES).
-    meta.update(source='bot', cal_keys=[record['event_key']] if record.get('event_key') else [], apps=['google_meet'],
+    # source "bot" is what meeting processing reads as Hermes's own notetaker (check_listener.SOURCES). A Zoom call has the
+    # app name the Mac app gives one.
+    meta.update(source='bot', cal_keys=[record['event_key']] if record.get('event_key') else [],
+                apps=['us.zoom.xos' if ZOOM.match(record['meeting_url']) else 'google_meet'],
                 bot_id=bot_id, meeting_url=record['meeting_url'])
     if record.get('title'):
         meta['title'] = record['title']

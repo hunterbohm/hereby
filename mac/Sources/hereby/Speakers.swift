@@ -1,20 +1,20 @@
 import AVFoundation
 import FluidAudio
 import LMLCore
-import os
 
 /// The other side of a call at 16 kHz, kept on disk only until its speakers are labeled. A gap in the tap is
-/// written as silence so a second into the file stays a second after `start`.
+/// written as silence so a second into the file stays a second after `start`. A WAV written by hand, because one made by
+/// AVAudioFile can only be read once closed, and then takes no more: a held call is labeled, and may still come back.
 actor ThemRecording {
     static let rate = 16_000.0
     let url: URL
     private(set) var start: Date?
-    private var file: AVAudioFile?
+    private var file: FileHandle?
     private var converter: AVAudioConverter?
     private var inputRate = 0.0
-    private var frames: AVAudioFramePosition = 0
+    private var frames = 0
     private var failed = false
-    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+    private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true)!
     init(url: URL) { self.url = url }
 
     func append(_ chunk: AudioChunk) {
@@ -22,28 +22,41 @@ actor ThemRecording {
         do {
             if file == nil {
                 try PrivateFiles.directory(url.deletingLastPathComponent())
-                file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: Self.rate,
-                    AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false],
-                    commonFormat: .pcmFormatFloat32, interleaved: false)
-                _ = chmod(url.path, 0o600)
+                try PrivateFiles.write(header(), to: url)
+                file = try FileHandle(forWritingTo: url)
+                try file?.seekToEnd()
                 start = chunk.at
             }
+            // What the old converter still holds came before any gap, so it goes in before the silence.
+            if chunk.sampleRate != inputRate, let converter { self.converter = nil; try write(converter.next(nil)) }
             let gap = chunk.at.timeIntervalSince(start!) - Double(frames) / Self.rate
-            if gap > 0.5 { try silence(AVAudioFrameCount(gap * Self.rate)) }
+            if gap > 0.5 { try silence(Int(gap * Self.rate)) }
             try write(convert(chunk))
         } catch {
             failed = true; file = nil
             FileHandle.standardError.write(Data("them_audio_failed\n".utf8))
         }
     }
-    /// Closes the file and returns its first sample's time, or nil, with the file deleted, when nothing usable was written.
+    /// Makes what was heard so far a whole audio file, which more can still be added to, and returns its first sample's
+    /// time, or nil when nothing usable was written.
+    func save() -> Date? {
+        guard !failed, let file else { return nil }
+        do {
+            if let converter { try write(converter.next(nil)) }
+            converter = nil; inputRate = 0
+            try file.seek(toOffset: 0); try file.write(contentsOf: header()); try file.seekToEnd()
+        } catch { return nil }
+        return frames > 0 ? start : nil
+    }
+    /// `save`, and closes the file, or deletes it when nothing usable was written.
     func finish() -> Date? {
-        file = nil
-        guard !failed, frames > 0 else { delete(); return nil }
+        let start = save()
+        try? file?.close(); file = nil
+        if start == nil { delete() }
         return start
     }
     func delete() {
-        file = nil; failed = true
+        try? file?.close(); file = nil; failed = true
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -57,33 +70,32 @@ actor ThemRecording {
         }
         input.frameLength = input.frameCapacity
         chunk.samples.withUnsafeBufferPointer { input.floatChannelData![0].update(from: $0.baseAddress!, count: $0.count) }
-        let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(ceil(Double(input.frameLength) * Self.rate / inputRate)) + 128)!
-        // A copyable lock, not Mutex: Swift 6.4 crashes capturing a noncopyable value in this block.
-        let pending = OSAllocatedUnfairLock<AVAudioPCMBuffer?>(uncheckedState: input)
-        var error: NSError?
-        converter.convert(to: output, error: &error) { _, status in
-            pending.withLockUnchecked { next in
-                guard let buffer = next else { status.pointee = .noDataNow; return nil }
-                next = nil; status.pointee = .haveData; return buffer
-            }
-        }
-        if let error { throw error }
-        return output
+        return try converter.next(input)
     }
-    private func silence(_ count: AVAudioFrameCount) throws {
+    private func silence(_ count: Int) throws {
         var left = count
         while left > 0 {
-            let size = min(left, AVAudioFrameCount(Self.rate) * 10)
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size)!
-            buffer.frameLength = size
-            buffer.floatChannelData![0].update(repeating: 0, count: Int(size))
-            try write(buffer); left -= size
+            let size = min(left, Int(Self.rate) * 10)
+            try write(Data(count: size * 2)); left -= size
         }
     }
     private func write(_ buffer: AVAudioPCMBuffer) throws {
         guard buffer.frameLength > 0 else { return }
-        try file?.write(from: buffer)
-        frames += AVAudioFramePosition(buffer.frameLength)
+        try write(Data(bytes: buffer.int16ChannelData![0], count: Int(buffer.frameLength) * 2))
+    }
+    private func write(_ samples: Data) throws {
+        try file?.write(contentsOf: samples)
+        frames += samples.count / 2
+    }
+    /// A WAV header for the `frames` written so far: 16-bit mono at `rate`.
+    private func header() -> Data {
+        var data = Data()
+        func add(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        func add(_ value: UInt16) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        let size = UInt32(clamping: frames * 2), rate = UInt32(Self.rate)
+        data += Data("RIFF".utf8); add(size + 36); data += Data("WAVEfmt ".utf8); add(UInt32(16)); add(UInt16(1)); add(UInt16(1))
+        add(rate); add(rate * 2); add(UInt16(2)); add(UInt16(16)); data += Data("data".utf8); add(size)
+        return data
     }
 }
 

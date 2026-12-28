@@ -8,9 +8,15 @@ SMALL = dict((w, i) for i, w in enumerate('zero one two three four five six seve
                                          'fourteen fifteen sixteen seventeen eighteen nineteen'.split()))
 TENS = dict((w, 10 * i) for i, w in enumerate('twenty thirty forty fifty sixty seventy eighty ninety'.split(), 2))
 SCALE = {'hundred': 100, 'thousand': 1000, 'million': 1000000}
-WORD_NUMBER = re.compile(r'\b(?:(?P<tens>' + '|'.join(TENS) + r')(?:[- ](?P<ones>' + '|'.join(list(SMALL)[1:10]) +
-                         r'))?|(?P<small>' + '|'.join(SMALL) + r'))(?:\s+(?P<scale>' + '|'.join(SCALE) + r'))?\b'
-                         r'(?P<unit>\s*(?:%|percent\b|dollars?\b|pounds?\b|euros?\b))?', re.I)
+WORD_NUMBER = (r'(?:(?P<tens>' + '|'.join(TENS) + r')(?:[- ](?P<ones>' + '|'.join(list(SMALL)[1:10]) +
+               r'))?|(?P<small>' + '|'.join(SMALL) + r'))(?:\s+(?P<scale>' + '|'.join(SCALE) + r'))?\b'
+               r'(?P<unit>\s*(?:%|percent\b|dollars?\b|pounds?\b|euros?\b))?')
+# "a hundred and five" is one number, "one hundred and two hundred" is two.
+HUNDREDS = r'(?:(?P<hundreds>a|' + '|'.join(list(SMALL)[1:]) + r')\s+hundred\s+(?:and\s+)?(?!(?:[\w-]+\s+){1,2}hundred\b))?'
+JOINED = re.compile(r'\b' + HUNDREDS + WORD_NUMBER, re.I)
+# "between about one hundred and five thousand" is two as well, so nothing is joined in the words after these.
+APART = re.compile(r'\b(?:between|both)\b[^.,;:?!]*', re.I)
+SEPARATE = re.compile(r'\b' + WORD_NUMBER, re.I)
 
 
 @dataclass(frozen=True)
@@ -38,12 +44,22 @@ def unit_of(raw, context, suffix):
     return 'number'
 
 
+def word_matches(text):
+    start = 0
+    for apart in APART.finditer(text):
+        yield from JOINED.finditer(text, start, apart.start())
+        yield from SEPARATE.finditer(text, *apart.span())
+        start = apart.end()
+    yield from JOINED.finditer(text, start)
+
+
 def word_numbers(text):
-    for match in WORD_NUMBER.finditer(text):
+    for match in word_matches(text):
         words = {k: (v or '').lower() for k, v in match.groupdict().items()}
-        if words['small'] == 'one' and not words['scale'] and not words['unit']:
+        if words['small'] == 'one' and not words.get('hundreds') and not words['scale'] and not words['unit']:
             continue
         value = Decimal(TENS.get(words['tens'], 0) + SMALL.get(words['ones'], 0) + SMALL.get(words['small'], 0))
+        value += 100 * {'a': 1, **SMALL}.get(words.get('hundreds'), 0)
         value *= SCALE.get(words['scale'], 1)
         raw = match.group().rstrip()
         end = match.start() + len(raw)
@@ -97,7 +113,7 @@ def annotate(text, references, *, partial=False, compare=True):
     result, cursor = [], 0
     own = numbers(text)
     pairs = [(a, b, source) for source_text, source in references if source_text != text
-             for a, b in differing_pairs(own, numbers(source_text))] if compare else []
+             for a, b in differing_pairs(own, numbers(source_text))] if compare and own else []
     for number in own:
         result.extend([text[cursor:number.start], number.raw])
         if partial:

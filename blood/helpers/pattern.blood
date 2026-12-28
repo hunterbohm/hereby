@@ -1,0 +1,487 @@
+/// Regular expressions as Python's `re` reads and matches them, for the patterns this program ports. Blood's own regex
+/// package has no lazy repeats and looks behind nothing. It tries one way at a time and steps back, as `re` does, so the
+/// same pattern finds the same text. Not here: groups named again (`\1`), and possessive or atomic groups.
+namespace helpers.pattern
+
+@derive(std.Eq, Copy)
+pub enum Kind { Digit, Word, Space }
+
+pub struct Set { pub inside: bool, pub ranges: Vec<(u32, u32)>, pub kinds: Vec<(Kind, bool)> }
+
+@derive(Copy)
+pub enum Step {
+    Char { c: u32 },
+    /// Any character but a line end, and any at all with DOTALL.
+    Any { all: bool },
+    In { set: u64 },
+    /// Goes on at `first`, and at `other` when that comes to nothing. Both count from this step.
+    Split { first: i64, other: i64 },
+    Jump { by: i64 },
+    Save { slot: u64 },
+    /// Leaves a repeat, past the jump after this step, when nothing was read since the same slot was saved.
+    Moved { slot: u64 },
+    TextStart, TextEnd, LineStart, LineEnd, LastEnd,
+    Edge { is: bool },
+    /// The `len` steps after this one must match here, or must not, without reading. `back` characters earlier for a look behind.
+    Look { ahead: bool, want: bool, back: u64, len: i64 },
+    Done,
+}
+
+pub struct Pattern {
+    pub steps: Vec<Step>,
+    pub sets: Vec<Set>,
+    pub names: Vec<(str, u64)>,
+    pub groups: u64,
+    pub slots: u64,
+    pub fold: bool,
+}
+
+/// Where a pattern was found: the start and end of each group, and -1 for one that took no part.
+pub struct Found { pub at: Vec<i64> }
+
+pub struct Bad { pub why: str, pub at: u64 }
+
+struct Reader { text: str, at: u64, sets: Vec<Set>, names: Vec<(str, u64)>, groups: u64, marks: u64, lines: bool, all: bool, fold: bool }
+
+/// Steps, and how many characters they always read, when that is fixed.
+struct Part { steps: Vec<Step>, width: Option<u64> }
+
+fn Reader.peek(r: Reader) -> u32 { if r.at < r.text.len() { std.text.decode_char(r.text, r.at).c } else { 0 } }
+fn Reader.more(r: Reader) -> bool { r.at < r.text.len() }
+fn Reader.next(mut r: Reader) -> u32 fails { Bad } {
+    if r.at >= r.text.len() { fail Bad { why: "ends too soon", at: r.at } }
+    let d = std.text.decode_char(r.text, r.at)
+    r.at = r.at + d.len
+    d.c
+}
+fn Reader.takes(mut r: Reader, s: str) -> bool {
+    if r.at + s.len() > r.text.len() { return false }
+    let b: [u8] = r.text
+    let w: [u8] = s
+    for i in 0..w.len { if b[r.at + i] != w[i] { return false } }
+    r.at = r.at + s.len()
+    true
+}
+
+fn read_any(mut r: Reader) -> Part fails { Bad } {
+    let ways: Vec<Part> = [read_run(mut r)?]
+    while r.takes("|") { ways.push(read_run(mut r)?) }
+    let width = ways[0].width
+    for w in ways { if w.width != width { width = .None } }
+    // Each way but the last is a split past it, and a jump to the end.
+    let steps: Vec<Step> = []
+    let last = ways.len() - 1
+    let total = 0u64
+    for i in 0..ways.len() { total = total + ways[i].steps.len() + (if i < last { 2 } else { 0 }) }
+    for i in 0..ways.len() {
+        if i < last { steps.push(.Split { first: 1, other: ways[i].steps.len().to_i64() + 2 }) }
+        for s in ways[i].steps { steps.push(s) }
+        if i < last { steps.push(.Jump { by: (total - steps.len()).to_i64() }) }
+    }
+    Part { steps, width }
+}
+
+fn read_run(mut r: Reader) -> Part fails { Bad } {
+    let steps: Vec<Step> = []
+    let width: Option<u64> = .Some(0)
+    while r.more() && r.peek() != 124 && r.peek() != 41 {
+        let one = read_atom(mut r)?
+        let whole = read_repeat(mut r, move one)?
+        for s in whole.steps { steps.push(s) }
+        width = if width is .Some(a) && whole.width is .Some(b) { Option.Some(a + b) } else { Option.None }
+    }
+    Part { steps, width }
+}
+
+fn number(mut r: Reader) -> Option<u64> {
+    let n = 0u64
+    let any = false
+    while r.more() && r.peek() >= 48 && r.peek() <= 57 { n = n * 10 + (r.peek() - 48).to_u64(); r.at = r.at + 1; any = true }
+    if any { .Some(n) } else { .None }
+}
+
+fn read_repeat(mut r: Reader, move one: Part) -> Part fails { Bad } {
+    let part = move one
+    loop {
+        if !r.more() { return move part }
+        let from = r.at
+        let least = 0u64
+        let most: Option<u64> = .None
+        if r.takes("*") { }
+        else if r.takes("+") { least = 1 }
+        else if r.takes("?") { most = .Some(1) }
+        else if r.takes("{") {
+            let low = number(mut r)
+            let ranged = r.takes(",")
+            let high = if ranged { number(mut r) } else { low }
+            // A brace that is no count stands for itself.
+            if !r.takes("}") || (low.is_none() && high.is_none()) { r.at = from; return move part }
+            least = low ?? 0
+            most = high
+        } else { return move part }
+        let lazy = r.takes("?")
+        if r.more() && (r.peek() == 43 || r.peek() == 42) { fail Bad { why: "repeats a repeat", at: r.at } }
+        part = repeated(mut r, part, least, most, lazy)
+    }
+}
+
+fn branch(lazy: bool, inside: i64, past: i64) -> Step { if lazy { .Split { first: past, other: inside } } else { .Split { first: inside, other: past } } }
+
+fn repeated(mut r: Reader, one: Part, least: u64, most: Option<u64>, lazy: bool) -> Part {
+    let steps: Vec<Step> = []
+    for _ in 0..least { for s in one.steps { steps.push(s) } }
+    let n = one.steps.len().to_i64()
+    if most is .Some(top) {
+        // Each further one is tried only after the one before it.
+        let left = if top > least { top - least } else { 0 }
+        for i in 0..left {
+            steps.push(branch(lazy, 1, (left - i).to_i64() * (n + 1)))
+            for s in one.steps { steps.push(s) }
+        }
+        return Part { steps, width: if one.width is .Some(w) && top == least { Option.Some(w * least) } else { Option.None } }
+    }
+    let reads = if one.width is .Some(w) { w > 0 } else { false }
+    if reads {
+        steps.push(branch(lazy, 1, n + 2))
+        for s in one.steps { steps.push(s) }
+        steps.push(.Jump { by: -(n + 1) })
+    } else {
+        let mark = r.marks
+        r.marks = r.marks + 1
+        steps.push(branch(lazy, 1, n + 4))
+        steps.push(.Save { slot: MARKS + mark })
+        for s in one.steps { steps.push(s) }
+        steps.push(.Moved { slot: MARKS + mark })
+        steps.push(.Jump { by: -(n + 3) })
+    }
+    Part { steps, width: .None }
+}
+
+/// Slots from here on are marks. They are moved down behind the groups once those are counted.
+const MARKS: u64 = 1_000_000
+
+fn one(step: Step) -> Part { Part { steps: [step], width: .Some(1) } }
+fn none(step: Step) -> Part { Part { steps: [step], width: .Some(0) } }
+
+fn kind_of(c: u32) -> Option<(Kind, bool)> {
+    match c {
+        100u32 => .Some((Kind.Digit, true)), 68u32 => .Some((Kind.Digit, false)),
+        119u32 => .Some((Kind.Word, true)), 87u32 => .Some((Kind.Word, false)),
+        115u32 => .Some((Kind.Space, true)), 83u32 => .Some((Kind.Space, false)),
+        _ => .None,
+    }
+}
+
+/// The character an escape stands for.
+fn escaped(mut r: Reader, c: u32) -> u32 fails { Bad } {
+    match c {
+        110u32 => 10, 114u32 => 13, 116u32 => 9, 102u32 => 12, 118u32 => 11, 97u32 => 7, 48u32 => 0,
+        120u32 => hex(mut r, 2)?, 117u32 => hex(mut r, 4)?, 85u32 => hex(mut r, 8)?,
+        _ => { if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { fail Bad { why: "has an escape this does not know", at: r.at } }; c },
+    }
+}
+
+fn hex(mut r: Reader, digits: u64) -> u32 fails { Bad } {
+    let n = 0u32
+    for _ in 0..digits {
+        let c = r.next()?
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { fail Bad { why: "has a bad hex escape", at: r.at } }
+        n = n * 16 + d
+    }
+    n
+}
+
+fn read_set(mut r: Reader) -> Part fails { Bad } {
+    let set = Set { inside: !r.takes("^"), ranges: [], kinds: [] }
+    let first = true
+    loop {
+        let c = r.next()?
+        if c == 93 && !first { break }
+        first = false
+        if c == 92 {
+            let e = r.next()?
+            if kind_of(e) is .Some(k) { set.kinds.push(k); continue }
+            c = if e == 98 { 8 } else { escaped(mut r, e)? }
+        }
+        let to = c
+        // A `-` makes a range unless it comes last.
+        if r.peek() == 45 && r.at + 1 < r.text.len() && r.text.byte(r.at + 1) != 93u8 {
+            r.at = r.at + 1
+            to = r.next()?
+            if to == 92 { let e = r.next()?; to = escaped(mut r, e)? }
+        }
+        set.ranges.push((c, to))
+    }
+    r.sets.push(move set)
+    one(.In { set: r.sets.len() - 1 })
+}
+
+fn read_atom(mut r: Reader) -> Part fails { Bad } {
+    let c = r.next()?
+    match c {
+        46u32 => one(.Any { all: r.all }),
+        91u32 => read_set(mut r)?,
+        40u32 => read_group(mut r)?,
+        94u32 => none(if r.lines { Step.LineStart } else { Step.TextStart }),
+        36u32 => none(if r.lines { Step.LineEnd } else { Step.LastEnd }),
+        92u32 => {
+            let e = r.next()?
+            if kind_of(e) is .Some((k, is)) { r.sets.push(Set { inside: true, ranges: [], kinds: [(k, is)] }); return one(.In { set: r.sets.len() - 1 }) }
+            match e {
+                98u32 => none(.Edge { is: true }),
+                66u32 => none(.Edge { is: false }),
+                65u32 => none(.TextStart),
+                90u32 => none(.TextEnd),
+                _ => { let lit = escaped(mut r, e)?; one(.Char { c: lit }) },
+            }
+        },
+        42u32 | 43u32 | 63u32 => fail Bad { why: "repeats nothing", at: r.at },
+        _ => one(.Char { c }),
+    }
+}
+
+/// The rest of a group, after what kind it is.
+fn closed(mut r: Reader) -> Part fails { Bad } {
+    let (lines, all) = (r.lines, r.all)
+    let inside = read_any(mut r)?
+    if !r.takes(")") { fail Bad { why: "leaves a group open", at: r.at } }
+    r.lines = lines
+    r.all = all
+    move inside
+}
+
+fn read_group(mut r: Reader) -> Part fails { Bad } {
+    let look: Option<(bool, bool)> = if r.takes("?=") { .Some((true, true)) } else if r.takes("?!") { .Some((true, false)) }
+        else if r.takes("?<=") { .Some((false, true)) } else if r.takes("?<!") { .Some((false, false)) } else { .None }
+    if look is .Some((ahead, want)) {
+        let inside = closed(mut r)?
+        let back = if ahead { 0 } else { inside.width ?? fail Bad { why: "looks behind for more than one width", at: r.at } }
+        let steps: Vec<Step> = [.Look { ahead, want, back, len: inside.steps.len().to_i64() + 1 }]
+        for s in inside.steps { steps.push(s) }
+        steps.push(.Done)
+        return Part { steps, width: .Some(0) }
+    }
+    if r.takes("?:") { return closed(mut r)? }
+    if r.takes("?P<") {
+        let from = r.at
+        while r.next()? != 62 { }
+        r.names.push((r.text[from..r.at - 1].clone(), r.groups + 1))
+    } else if r.takes("?") {
+        // Flags for the whole pattern, written at its start.
+        loop {
+            match r.next()? {
+                105u32 => r.fold = true, 109u32 => r.lines = true, 115u32 => r.all = true, 117u32 => (),
+                41u32 => return Part { steps: [], width: .Some(0) },
+                _ => fail Bad { why: "has a group this does not know", at: r.at },
+            }
+        }
+    }
+    r.groups = r.groups + 1
+    let slot = r.groups * 2
+    let inside = closed(mut r)?
+    let steps: Vec<Step> = [.Save { slot }]
+    for s in inside.steps { steps.push(s) }
+    steps.push(.Save { slot: slot + 1 })
+    Part { steps, width: inside.width }
+}
+
+/// Reads a pattern. `flags` holds any of `i` (IGNORECASE), `m` (MULTILINE) and `s` (DOTALL).
+pub fn read(text: str, flags: str) -> Pattern fails { Bad } {
+    let r = Reader { text: text.clone(), at: 0, sets: [], names: [], groups: 0, marks: 0, lines: flags.contains("m"), all: flags.contains("s"), fold: flags.contains("i") }
+    let whole = read_any(mut r)?
+    if r.more() { fail Bad { why: "closes a group it did not open", at: r.at } }
+    let base = (r.groups + 1) * 2
+    let steps: Vec<Step> = []
+    for s in whole.steps {
+        steps.push(match s {
+            .Save { slot } => if slot >= MARKS { Step.Save { slot: slot - MARKS + base } } else { s },
+            .Moved { slot } => Step.Moved { slot: slot - MARKS + base },
+            _ => s,
+        })
+    }
+    steps.push(.Done)
+    Pattern { steps, sets: r.sets.clone(), names: r.names.clone(), groups: r.groups, slots: base + r.marks, fold: r.fold }
+}
+
+/// A pattern written in this program, which is known to be good.
+pub fn of(text: str, flags: str) -> Pattern {
+    let got = try read(text, flags)
+    assert got.is_ok()
+    match got { .Ok(p) => p, .Err(_) => Pattern { steps: [.Done], sets: [], names: [], groups: 0, slots: 2, fold: false } }
+}
+
+// Matching
+
+fn is_word(c: u32) -> bool { c == 95 || (if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { std.text.is_alphanumeric(std.text.Char(c)) }) }
+fn is_space(c: u32) -> bool { (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || (c >= 128 && std.text.is_whitespace(std.text.Char(c))) }
+fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+fn low(c: u32) -> u32 { if c < 128 { if c >= 65 && c <= 90 { c + 32 } else { c } } else { std.text.fold_char(std.text.Char(c)) } }
+
+fn Set.has(s: Set, c: u32) -> bool {
+    for (a, b) in s.ranges { if c >= a && c <= b { return true } }
+    for (k, is) in s.kinds { if (match k { .Digit => is_digit(c), .Word => is_word(c), .Space => is_space(c) }) == is { return true } }
+    false
+}
+
+fn Set.holds(s: Set, c: u32, fold: bool) -> bool {
+    let has = s.has(c) || fold && (s.has(low(c)) || s.has(std.text.upper_char(std.text.Char(c))))
+    has == s.inside
+}
+
+@derive(Copy)
+enum Back { Try { step: u64, at: u64 }, Put { slot: u64, was: i64 } }
+
+fn char_before(s: str, at: u64) -> u32 { std.text.decode_char(s, std.text.char_start_before(s, at)).c }
+
+fn is_edge(s: str, at: u64, end: u64) -> bool {
+    let before = at > 0 && is_word(char_before(s, at))
+    let after = at < end && is_word(std.text.decode_char(s, at).c)
+    before != after
+}
+
+/// What a match must do besides fitting the pattern: nothing, read all of the text, or read something.
+@derive(std.Eq, Copy)
+enum Must { Fit, Cover, Read }
+
+/// Runs the steps from `step` with the text read up to `from`, and gives where they stopped.
+fn run(p: Pattern, s: str, end: u64, step: u64, from: u64, must: Must, mut slots: Vec<i64>) -> Option<u64> {
+    let back: Vec<Back> = []
+    let pc = step
+    let at = from
+    loop {
+        let ok = true
+        match p.steps[pc] {
+            .Done => if must == Must.Cover && at != end || must == Must.Read && at == from { ok = false } else { return .Some(at) },
+            .Char { c } => {
+                if at >= end { ok = false } else {
+                    let d = std.text.decode_char(s, at)
+                    if d.c == c || p.fold && low(d.c) == low(c) { at = at + d.len; pc = pc + 1 } else { ok = false }
+                }
+            },
+            .Any { all } => {
+                if at >= end || !all && s.byte(at) == 10u8 { ok = false } else { at = at + std.text.decode_char(s, at).len; pc = pc + 1 }
+            },
+            .In { set } => {
+                if at >= end { ok = false } else {
+                    let d = std.text.decode_char(s, at)
+                    if p.sets[set].holds(d.c, p.fold) { at = at + d.len; pc = pc + 1 } else { ok = false }
+                }
+            },
+            .Split { first, other } => { back.push(.Try { step: (pc.to_i64() + other).to_u64(), at }); pc = (pc.to_i64() + first).to_u64() },
+            .Jump { by } => pc = (pc.to_i64() + by).to_u64(),
+            .Save { slot } => { back.push(.Put { slot, was: slots[slot] }); slots[slot] = at.to_i64(); pc = pc + 1 },
+            .Moved { slot } => pc = if slots[slot] == at.to_i64() { pc + 2 } else { pc + 1 },
+            .TextStart => if at == 0 { pc = pc + 1 } else { ok = false },
+            .TextEnd => if at == end { pc = pc + 1 } else { ok = false },
+            .LineStart => if at == 0 || s.byte(at - 1) == 10u8 { pc = pc + 1 } else { ok = false },
+            .LineEnd => if at == end || s.byte(at) == 10u8 { pc = pc + 1 } else { ok = false },
+            .LastEnd => if at == end || at + 1 == end && s.byte(at) == 10u8 { pc = pc + 1 } else { ok = false },
+            .Edge { is } => if is_edge(s, at, end) == is { pc = pc + 1 } else { ok = false },
+            .Look { ahead, want, back: chars, len } => {
+                let start: Option<u64> = .Some(at)
+                if !ahead { for _ in 0..chars { start = if start is .Some(i) && i > 0 { Option.Some(std.text.char_start_before(s, i)) } else { Option.None } } }
+                let kept = slots.clone()
+                let got: Option<u64> = if start is .Some(i) { run(p, s, if ahead { end } else { at }, pc + 1, i, .Fit, mut slots) } else { .None }
+                let met = got is .Some(to) && (ahead || to == at)
+                if met != want { ok = false }
+                if met && want { for i in 0..slots.len() { if slots[i] != kept[i] { back.push(.Put { slot: i, was: kept[i] }) } } } else { slots = move kept }
+                if ok { pc = (pc.to_i64() + len + 1).to_u64() }
+            },
+        }
+        if ok { continue }
+        // The last choice that has another way is taken again, with the groups as they were then.
+        loop {
+            let last = back.pop() ?? return .None
+            match last {
+                .Put { slot, was } => slots[slot] = was,
+                .Try { step: there, at: then } => { pc = there; at = then; break },
+            }
+        }
+    }
+}
+
+fn Pattern.at(p: Pattern, s: str, from: u64, end: u64, must: Must) -> Option<Found> {
+    let slots: Vec<i64> = [-1i64 for _ in 0..p.slots]
+    let to = run(p, s, end, 0, from, must, mut slots)?
+    slots[0] = from.to_i64()
+    slots[1] = to.to_i64()
+    .Some(Found { at: slots.slice(0, (p.groups + 1) * 2) })
+}
+
+/// `re.match`: the pattern at the start of the text.
+pub fn Pattern.starts(p: Pattern, s: str) -> Option<Found> { p.at(s, 0, s.len(), .Fit) }
+
+/// `re.fullmatch`.
+pub fn Pattern.covers(p: Pattern, s: str) -> Option<Found> { p.at(s, 0, s.len(), .Cover) }
+
+/// `re.search`.
+pub fn Pattern.find(p: Pattern, s: str) -> Option<Found> { p.find_in(s, 0, s.len()) }
+pub fn Pattern.is_in(p: Pattern, s: str) -> bool { p.find(s).is_some() }
+
+/// `search(text, from, end)`: what is before `from` is still seen by `\b` and a look behind, and nothing after `end` is.
+pub fn Pattern.find_in(p: Pattern, s: str, from: u64, end: u64) -> Option<Found> { p.next(s, from, end, .Fit) }
+
+/// The first match at or after `from`. `must` is for one at `from` itself.
+fn Pattern.next(p: Pattern, s: str, from: u64, end: u64, must: Must) -> Option<Found> {
+    let i = from
+    while i <= end {
+        if p.at(s, i, end, if i == from { must } else { .Fit }) is .Some(f) { return .Some(f) }
+        if i == end { break }
+        i = i + std.text.decode_char(s, i).len
+    }
+    .None
+}
+
+/// `re.finditer` over `from..end`. Where nothing was read, the next match there must read something.
+pub fn Pattern.all_in(p: Pattern, s: str, from: u64, end: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let i = from
+    let must = Must.Fit
+    loop {
+        let f = p.next(s, i, end, must) ?? break
+        i = f.end()
+        must = if f.start() == i { .Read } else { .Fit }
+        out.push(f)
+    }
+    move out
+}
+pub fn Pattern.all(p: Pattern, s: str) -> Vec<Found> { p.all_in(s, 0, s.len()) }
+
+/// What the group read, and none when it took no part. Group 0 is the whole match.
+pub fn Found.get(f: Found, s: str, group: u64) -> Option<str> {
+    let (a, b) = (f.at[group * 2], f.at[group * 2 + 1])
+    if a < 0 || b < 0 { .None } else { .Some(s[a.to_u64()..b.to_u64()].clone()) }
+}
+pub fn Found.text(f: Found, s: str) -> str { f.get(s, 0) ?? "" }
+pub fn Found.start(f: Found) -> u64 { f.at[0].to_u64() }
+pub fn Found.end(f: Found) -> u64 { f.at[1].to_u64() }
+
+/// The group with this name.
+pub fn Pattern.named(p: Pattern, f: Found, s: str, name: str) -> Option<str> {
+    for (n, group) in p.names { if n == name { return f.get(s, group) } }
+    .None
+}
+
+/// `re.sub`, with what each match becomes.
+pub fn Pattern.swap(p: Pattern, s: str, become: |Found| -> str) -> str {
+    let out = std.bytes.Bytes.new()
+    let from = 0u64
+    for f in p.all(s) {
+        out.push_str(s[from..f.start()])
+        out.push_str(become(f))
+        from = f.end()
+    }
+    out.push_str(s[from..s.len()])
+    out.to_str() ?? ""
+}
+/// `re.sub` with a plain text.
+pub fn Pattern.swap_with(p: Pattern, s: str, with: str) -> str { p.swap(s, |_| with.clone()) }
+
+/// `re.split`, for a pattern without groups.
+pub fn Pattern.cut(p: Pattern, s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    for f in p.all(s) { out.push(s[from..f.start()].clone()); from = f.end() }
+    out.push(s[from..s.len()].clone())
+    move out
+}

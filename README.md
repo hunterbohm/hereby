@@ -9,7 +9,7 @@ This repository holds three runtime surfaces that share protocol contracts and t
 | Folder | What it is | How it ships |
 |---|---|---|
 | `mac/` (+ `import/`, `handoff/`) | Mac menu bar app and iPhone importer | Signed, notarized GitHub Releases (`mac/scripts/release.sh`); installed Macs auto-update every 6 hours when not on a call. |
-| `mini/` (+ `hermes/`) | Python helpers and Hermes skills on the receiver host | `mini/auto_update.py` (installed by `mini/install.sh` as a 5-minute Hermes cron job) fast-forwards to green-CI `origin/main` when no recording or bot is active, self-checks, and rolls back on failure. |
+| `mini/` (+ `hermes/`) | Python helpers and Hermes skills on the receiver host | `mini/auto_update.py` (one of Hereby's own timed jobs, which `mini/install.sh` schedules with launchd on macOS or the user's crontab elsewhere) fast-forwards to green-CI `origin/main` every 5 minutes when no recording or bot is active, self-checks, and rolls back on failure. |
 | `bot/` | Meeting bot Cloudflare Worker, Chrome container, and live whiteboard | `.github/workflows/deploy-bot.yml` deploys on green-CI merges to `main` touching `bot/` (test copy -> smoke check -> active-call guard -> production -> automatic rollback on failure). See `bot/README.md`. |
 
 ## What it records
@@ -43,7 +43,7 @@ Recording, transcription and speaker labeling all run on the Mac. Hereby has no 
 | Done command | The command in `done_command`, run on the Mac when meetings stay on it. | When a meeting is filed. | The meeting's folder path. | The default, `handoff/hereby-handoff.sh`, only prints the transcript's path and connects to nothing. |
 | iPhone call importer | `ssh <ssh_host>`, only with `hereby-import --push`. Its two LaunchAgents pass `--push`. | When a run finds a call it has not sent yet. The agents run when they load, every 15 minutes, and when the inbox folder or Apple Notes' database changes; a run with nothing new connects to nothing. | Each imported call's `meta.json` and `transcript.jsonl`, then a done signal. Never audio. | Run `hereby-import` without `--push`, or do not load its agents. It never downloads a speech model. |
 
-Links you click in the panel, such as a meeting's join link or a System Settings page, open in your browser or in System Settings; Hereby itself fetches nothing for them. Building from source also downloads FluidAudio from github.com once, and the Python tests download Python and pytest through `uv`.
+Links you click in the panel, such as a meeting's join link or a System Settings page, open in your browser or in System Settings; Hereby itself fetches nothing for them. Building from source also downloads FluidAudio from github.com once, and the Python tests download Python, pytest and pytest-xdist through `uv`.
 
 GitHub keeps download counts for each release file, which the author can see as totals. That is the only trace a Hereby install leaves with its author.
 
@@ -51,8 +51,30 @@ GitHub keeps download counts for each release file, which the author can see as 
 
 `mini/` and `bot/` run only if you install them, on machines and accounts you own. They make their own requests:
 
-- **`mini/`, on your second machine.** It receives the Mac's files over ssh and runs `done_command` there when a meeting is filed. Ask and nudges run through Hermes, which calls the model provider you set up in it and sends alerts on the channel you set up in it; with `agent_command` set there, that command answers instead. Live answers send the question, transcript lines, the meeting's brief (calendar, vault and email context), and the screen picture when the Mac sent one, straight to the model gateway named under `screen` in `~/.config/live-meeting/config.json` (by default `http://127.0.0.1:8317` on that machine); with `agent_command` set on that machine, only Read screen uses that gateway. Nudges first send new transcript lines and the meeting's brief there, text only, to decide whether to speak up. The whiteboard's edits go to the gateway in `board-model.json`, or through Hermes (or `agent_command`) when that file is absent. Ask about any meeting reads your filed meeting notes and runs `kb search` there. Meeting briefs run your `calendar_collector` script, which reads your calendar and your recent email threads with the meeting's people; their subjects and snippets go into the brief, which later goes into Ask and nudge prompts. `mini/auto_update.py` runs `git fetch` against the clone's `origin` and asks GitHub's API (`gh api`) whether CI passed, every 5 minutes. `meeting-bot` calls the bot service at the address you put in its `service-url` file.
+- **`mini/`, on your second machine.** It receives the Mac's files over ssh and runs `done_command` there when a meeting is filed. Hereby schedules its own timed jobs there (see [Timed jobs on the second machine](#timed-jobs-on-the-second-machine)); Hermes schedules none of them. Ask and nudges ask Hermes, which calls the model provider you set up in it; with `agent_command` set there, that command answers instead. A nudge shows only in Hereby's live call window on the Mac; it is never sent to a phone. Alerts and the notetaker's messages go out with `hermes send`, on the channel you set up in Hermes. Live answers send the question, transcript lines, the meeting's brief (calendar, vault and email context), and the screen picture when the Mac sent one, straight to the model gateway named under `screen` in `~/.config/live-meeting/config.json` (by default `http://127.0.0.1:8317` on that machine; its key is in the file `key_file` names there, else comes from `~/.local/bin/cc-secret`); with `agent_command` set on that machine, only Read screen uses that gateway. Nudges first send new transcript lines and the meeting's brief there, text only, to decide whether to speak up. The whiteboard's edits go to the gateway in `board-model.json`, or through Hermes (or `agent_command`) when that file is absent. Ask about any meeting reads your filed meeting notes and runs `kb search` there. Meeting briefs run your `calendar_collector` script, which reads your calendar and your recent email threads with the meeting's people; their subjects and snippets go into the brief, which later goes into Ask and nudge prompts. `mini/auto_update.py` runs `git fetch` against the clone's `origin` and asks GitHub's API (`gh api`) whether CI passed, every 5 minutes. With the iPhone features set up, the iPhone jobs talk to Hereby Relay at `HEREBY_RELAY_URL`. `meeting-bot` calls the bot service at the address you put in its `service-url` file.
 - **`bot/`, on your Cloudflare account.** A Worker starts a Chrome container that signs in to Google as your notetaker account and joins a Google Meet or Zoom call. When a Deepgram key is set, it streams the call's audio to Deepgram (`wss://api.deepgram.com/v1/listen`) while anyone else is in the call, to catch spoken commands. The live whiteboard page loads its scripts and fonts from `cdn.jsdelivr.net`, and the Chrome container fetches the camera tile's fonts from there too. Your mini downloads the call's recording from the Worker. See `bot/README.md`.
+
+### Timed jobs on the second machine
+
+`mini/install.sh` links the commands and schedules Hereby's timed jobs with the machine's own scheduler: one LaunchAgent each on macOS (`~/Library/LaunchAgents/sh.hereby.<name>.plist`), or a marked block in the user's crontab anywhere else. Each entry runs `hereby-job run <name>`. Run the installer again at any time; an entry that is already right is left alone, and `--dry-run` prints what it would do.
+
+| Job | When | What it does | Scheduled when |
+|---|---|---|---|
+| `meeting-bot-tick` | every minute | Starts the notetaker for calls you picked and passes on its messages. | always |
+| `health` | every minute | Tells you when a call is about to start, or has started, and Hereby is not recording it. | always |
+| `auto-update` | every 5 minutes | `mini/auto_update.py`, above. | always |
+| `meeting-brief` | every 5 minutes | Reads your calendar and writes the brief for a meeting about to start. | `calendar_collector` is set |
+| `phone-sync` | every 5 minutes | Collects iPhone recordings from Hereby Relay and pushes briefs and filed meetings to it. | the Hereby CLI is installed, `HEREBY_RELAY_URL` is set and this machine is signed in to it (`hereby login`) |
+| `phone-answer` | kept running, macOS only | Answers questions asked from the iPhone. | the same |
+| `meeting-processing` | every hour | A net under `done_command`: runs your meeting-processing watcher and asks Hermes to file a meeting only when the watcher lists one still waiting. | the watcher script exists (`HEREBY_PROCESSING_SCRIPT`) |
+
+The nudge check has no timer. `live-meeting-receive` starts it when new transcript lines arrive during a call, so it runs only while a call is live.
+
+A job this machine is not set up for is not scheduled, and an entry left from an earlier install is removed. To run processing at the end of every meeting as well, set `done_command = "hereby-job run meeting-processing"`.
+
+When a job fails three runs in a row, or stops running, you get one message about it, sent the same way as the health alerts (`hermes send` to the channel `HEREBY_BOT_DELIVER` names, `photon` unless you set it at install; `local` keeps messages in `jobs/messages.log` and sends nothing). You are not told again until that job has worked once, and at most once a day for any one job. Each job's last result and log are in `jobs/` under the storage root (`~/.local/state/live-meeting/jobs` by default).
+
+**Coming from an install that used Hermes cron.** Hereby's jobs used to be Hermes cron jobs (`meeting-bot-tick`, `hereby-auto-update`, `hereby-phone-sync`, `listener-meeting-processing`, `live-meeting-brief`, `live-meeting-nudge`). The installer pauses each of them once Hereby's own entry for the same work is in place. It deletes nothing: `hermes cron resume <name>` brings one back, and `launchctl bootout gui/$(id -u)/sh.hereby.<name>` stops Hereby's entry.
 
 ## Consent
 
@@ -135,7 +157,9 @@ During a call, every question in the overlay also sends a picture of the screen 
 
 ## When a meeting ends
 
-A call counts as over when its meeting app stops using audio for 2 minutes. Hereby then stops listening and waits 5 more minutes before it files the call. If the same call comes back in that time (the same meeting app, and no new calendar meeting), it records into the same transcript, so a dropped call that you rejoin stays one meeting. A different call, Stop, Pause, quitting, or the Mac going to sleep files the waiting call at once, with the time the first call ended.
+A call counts as over once no meeting app has used audio for 15 seconds, or 2 minutes after the call left the microphone if a meeting app still plays something, such as a browser tab. Hereby then stops listening and files the call at once. A calendar event's end time does not end a call, so one that runs late or starts early is filed the same way. Its calendar event matters in one case: until it ends, a meeting app that only plays audio counts as being on a call, so one you only listen to is kept.
+
+If the same call comes back within 7 minutes (the same meeting app, and no new calendar meeting), it records into the same transcript and is filed again when it ends: the done command runs a second time for the same session folder, and `resumed` in its `meta.json` counts how often that happened. A done command should update what it filed the first time. A different call, Stop, Pause, quitting, or the Mac going to sleep ends that wait.
 
 Hereby runs `handoff/hereby-handoff.sh <session folder>`, which prints the path of that meeting's transcript once. Your agent reads the transcript and does the rest. To run something else, set `done_command` in the settings file. See `handoff/README.md`.
 
@@ -148,10 +172,11 @@ mac/scripts/test.sh
 import/scripts/test.sh
 ```
 
-The Python tests need [uv](https://docs.astral.sh/uv/), which is not part of the Command Line Tools. Install it with `brew install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`. On first run it downloads Python 3.12 and pytest, so it needs a network connection. Then:
+The Python tests need [uv](https://docs.astral.sh/uv/), which is not part of the Command Line Tools. Install it with `brew install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`. On first run it downloads Python 3.12, pytest and pytest-xdist, so it needs a network connection. Then:
 
 ```sh
-mini/run_tests.sh
+mini/run_tests.sh                          # every test, in four processes
+mini/run_tests.sh mini/tests/test_jobs.py  # only these, in one
 ```
 
 The script uses `timeout` or `gtimeout` when one is installed and runs without a time limit when neither is.

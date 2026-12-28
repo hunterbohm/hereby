@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import os
+import shlex
+import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
 
-from lml_common import atomic_write, dt, load_sessions, locked, now_local, read_json, root_path
+from lml_common import atomic_write, dt, load_sessions, locked, now_local, private_dir, read_json, root_path
 
 LEAD = timedelta(minutes=10)
 GRACE = timedelta(minutes=3)
@@ -98,9 +101,10 @@ def live_alerts(calls, issue, sent, now):
             for start, key, event in calls if key not in sent]
 
 
-def check(root, now, *, dry_run=False):
-    """The text to send, else ''. Once per meeting each: a call starts within 10 minutes and Hereby is not
-    ready, a call has been underway 3 minutes with no live recording, or a recording gets no mic or system audio."""
+def check(root, now, send, *, dry_run=False):
+    """Sends what is wrong now, once per meeting each: a call starts within 10 minutes and Hereby is not ready, a call
+    has been underway 3 minutes with no live recording, or a recording gets no mic or system audio. False when `send`
+    did not get it out: it is not marked as sent, so the next run sends whatever is still wrong then."""
     root = Path(root)
     schedule = read_json(root / 'schedule.json', {})
     soon, calls = due(schedule, now), underway(schedule, now)
@@ -112,18 +116,38 @@ def check(root, now, *, dry_run=False):
         return ((alerts(soon, issue, sent, now) if issue else []) + (live_alerts(calls, live_issue, sent, now) if live_issue else [])
                 + ([capture] if capture and capture[0] not in sent else []))
     if not issue and not live_issue and not capture:
-        return ''
+        return True
     if dry_run:
         text = '\n'.join(line for _, line in pending(alerted(root, now)))
         if text:
             print('[ALERT WOULD SEND] ' + text, file=sys.stderr, flush=True)
-        return ''
+        return True
     with locked(root / '.health.lock'):
         sent = alerted(root, now)
         new = pending(sent)
         if new:
+            if not send('\n'.join(line for _, line in new)):
+                return False
             atomic_write(root / 'health.json', {'alerted': {**sent, **{key: now.isoformat() for key, _ in new}}})
-    return '\n'.join(line for _, line in new)
+    return True
+
+
+def deliver(text):
+    """Hereby's one way to tell the user something: `hermes send` to the channel $HEREBY_BOT_DELIVER names (photon
+    when unset). `local` sends nothing and keeps the line in <root>/jobs/messages.log. True when it went. The text goes
+    in on standard input, so it is never in a process list."""
+    target = os.environ.get('HEREBY_BOT_DELIVER') or 'photon'
+    if target == 'local':
+        path = private_dir(root_path() / 'jobs') / 'messages.log'
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'a', encoding='utf-8') as stream:
+            stream.write(f'{now_local().isoformat(timespec="seconds")} {" ".join(text.split())}\n')
+        return True
+    argv = [*shlex.split(os.environ.get('LML_LLM_CMD', 'hermes')), 'send', '--to', target, '--quiet', '--file', '-']
+    try:
+        return subprocess.run(argv, input=text, capture_output=True, text=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def main():
@@ -131,13 +155,14 @@ def main():
     parser.add_argument('--print', action='store_true', dest='print_only')
     args = parser.parse_args()
     try:
-        text = check(root_path(), now_local(), dry_run=args.print_only)
+        sent = check(root_path(), now_local(), deliver, dry_run=args.print_only)
     except Exception as exc:
-        # Stdout is texted to the user, so the failure goes to stderr only, with exit 1 for the cron's failure log.
+        # Exit 1 is for the job's failure count (`hereby-job run health`).
         print(f'Hereby health check failed ({type(exc).__name__}).', file=sys.stderr)
         return 1
-    if text:
-        print(text, flush=True)
+    if not sent:
+        print('a message for you could not be sent', file=sys.stderr)
+        return 1
     return 0
 
 

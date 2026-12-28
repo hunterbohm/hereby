@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Checks and builds blood/build/hereby-helpers. A failed build leaves no old program behind to be tested by mistake.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PATH="$HOME/.blood/bin:$PATH"
+case "$(blood --version)" in "blood 0.0.19 "*) ;; *) echo "scripts/build: this repo is pinned to Blood 0.0.19" >&2; exit 1 ;; esac
+rm -f build/hereby-helpers
+mkdir -p build
+blood pkg fetch >/dev/null
+blood check
+blood build helpers.main --release -o build/hereby-helpers

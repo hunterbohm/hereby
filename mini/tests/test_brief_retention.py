@@ -2,14 +2,16 @@ import json
 import os
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from conftest import event, make_session
 from live_meeting_brief import (MAX_BYTES, Sources, Vault, build_brief, load_vault, main, maintenance, recorder_settings,
                                 run, vault_context)
-from lml_common import atomic_write, config, dt, forgotten, read_json
+from lml_common import atomic_write, config, dt, forgotten, read_json, read_jsonl
 from lml_events import current, owned, window_start
+from lml_hermes import CallFailed
 from lml_notes import front_matter
 from lml_records import Record, records
 
@@ -188,6 +190,23 @@ Private irrelevant notes.
     assert not any('completed action' in r.text or 'irrelevant' in r.text for r in items)
 
 
+def test_one_unreadable_note_or_short_project_row_does_not_stop_the_briefs(root, now, hermes, tmp_path):
+    vault, project_map = tmp_path / 'vault', tmp_path / 'map.tsv'
+    contacts = vault / '06 - Contacts'
+    atomic_write(contacts / 'Work/Kim.md', '---\ntypes: [person]\nemail: kim@example.test\n---\nKim works here.')
+    atomic_write(contacts / 'Work/Broken.md', b'---\ntypes: [person]\nemail: sam@example.test\n---\ncaf\xe9')
+    atomic_write(contacts / 'Meetings/broken.md', b'caf\xe9')
+    atomic_write(contacts / 'Meetings/earlier.md',
+                 '---\ndate: 2026-10-01\npeople: ["[[Kim]]"]\nproject: "[[Budget]]"\n---\n## Summary\nEarlier.')
+    atomic_write(vault / 'Projects/Budget.md', 'PROJECT STATE')
+    atomic_write(project_map, b'vault_note\tclient\troute\ttarget\tcode_surface\tnote\n'
+                              b'Projects/Other.md\tCaf\xe9\tx\t-\t\tx\nProjects/Budget.md\n')
+    run(root=root, now=now, sources=sources_for([raw_event(now)], vault=lambda: load_vault(vault, project_map)),
+        settings={'retention_days': 14}, runner=hermes)
+    brief = (root / 'briefs/upcoming.md').read_text()
+    assert 'Kim works here.' in brief and 'Earlier.' in brief and 'PROJECT STATE' in brief
+
+
 def test_front_matter_block_lists():
     meta, body = front_matter('---\ntypes:\n  - person\npeople:\n  - "[[Kim]]"\n---\nBody')
     assert meta['types'] == ['person'] and meta['people'] == ['[[Kim]]'] and body == 'Body'
@@ -233,6 +252,25 @@ def test_maintenance_retries_failed_deletions_without_mirror(root, now, hermes):
     assert not (root / 'deletions' / (sid + '.json')).exists()
 
 
+@pytest.mark.parametrize('broken', ['no hermes', 'a chat that will not delete'])
+def test_briefs_go_on_while_an_old_session_cannot_be_deleted(root, now, hermes, broken):
+    def failing(argv, timeout):
+        if broken == 'no hermes' or 'delete' in argv:
+            return SimpleNamespace(returncode=127, stdout='', stderr='')
+        return hermes(argv, timeout)
+    old = make_session(root, now, sid='20260920-100000-abcd', state='closed', ended_at=(now - timedelta(days=20)).isoformat())
+    hermes.ids = {'old-chat'}
+    settings = {'retention_days': 14}
+    for _ in range(2):
+        with pytest.raises((RuntimeError, CallFailed)):
+            run(root=root, now=now, sources=sources_for([raw_event(now)]), settings=settings, runner=failing)
+        assert 'upcoming' in [e['key'] for e in read_json(root / 'schedule.json')['events']]
+        assert (root / 'briefs/upcoming.md').exists()
+    assert [line['sid'] for line in read_jsonl(root / 'forgotten.jsonl')] == [old.name]
+    run(root=root, now=now, sources=sources_for([raw_event(now)]), settings=settings, runner=hermes)
+    assert not old.exists() and not hermes.ids
+
+
 def test_idless_calendar_key_never_contains_title(root, now, hermes):
     raw = raw_event(now)
     raw.pop('id')
@@ -264,6 +302,43 @@ def test_plain_shared_commitments_become_dated_records(now):
     brief = build_brief(e, sources, now, ([], [], []))
     assert any(r.source == 'shared:commitments' and r.date == '2026-10-01' and 'pricing sheet' in r.text for r in records(brief))
 
+
+
+def test_a_deletion_that_keeps_failing_does_not_stop_the_others(root, now, hermes):
+    def refusing(argv, timeout):
+        if argv[3:4] == ['stuck-chat']:
+            hermes.calls.append((argv, timeout))
+            return SimpleNamespace(returncode=1, stdout='', stderr='database is locked')
+        return hermes(argv, timeout)
+
+    def old_session(sid, chat):
+        old = make_session(root, now, sid=sid, state='closed', ended_at=(now - timedelta(days=20)).isoformat())
+        atomic_write(root / 'hermes_map' / (sid + '.jsonl'), json.dumps({'id': chat}) + '\n')
+        return old
+
+    def tries():
+        tried = [argv[3] for argv, _ in hermes.calls if 'delete' in argv]
+        hermes.calls.clear()
+        return tried.count('stuck-chat')
+    expired = [old_session(f'20260920-10000{n}-abcd', 'stuck-chat' if n % 2 else f'chat-{n}') for n in range(6)]
+    query = root / 'queries/orphan-query'
+    atomic_write(query, 'SECRET')
+    os.utime(query, (0, 0))
+    with pytest.raises(RuntimeError):
+        maintenance(root, now, settings={'retention_days': 14}, runner=refusing)
+    assert not any(path.exists() for path in expired) and not query.exists()
+    assert tries() == 3 and len(list((root / 'deletions').iterdir())) == 3
+    # The run is not done for the day, and one the user forgets now goes although the three before it still fail.
+    assert not (root / 'maintenance.json').exists()
+    forgotten_now = make_session(root, now, sid='20261013-090000-abcd', state='closed')
+    with open(root / 'forgotten.jsonl', 'a') as stream:
+        stream.write(json.dumps({'sid': forgotten_now.name, 'at': now.isoformat()}) + '\n')
+    with pytest.raises(RuntimeError):
+        maintenance(root, now, settings={'retention_days': 14}, runner=refusing)
+    assert not forgotten_now.exists() and tries() == 3
+    maintenance(root, now, settings={'retention_days': 14}, runner=hermes)
+    assert not list((root / 'deletions').iterdir())
+    assert read_json(root / 'maintenance.json')['date'] == now.date().isoformat()
 
 
 def test_retention_deletes_expired_mapping_without_mirror(root, now, hermes):

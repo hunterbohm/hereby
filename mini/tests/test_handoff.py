@@ -9,9 +9,9 @@ import pytest
 
 import lml_settings
 from lml_common import atomic_write, read_json
+from test_sync_commands import argv
 
 REPO = Path(__file__).resolve().parents[2]
-MINI = REPO / 'mini'
 SCRIPT = REPO / 'handoff' / 'hereby-handoff.sh'
 SID = '20261023-163204-440d'
 TRANSCRIPT = b'{"seq": 1, "text": "hello"}\n{"seq": 2, "text": "world"}\n'
@@ -46,7 +46,7 @@ def settings_file(tmp_path, text):
 
 
 def done(size):
-    return subprocess.run([str(MINI / 'live-meeting-done'), SID, str(size)], capture_output=True, text=True, timeout=20)
+    return subprocess.run(argv('live-meeting-done', SID, size), capture_output=True, text=True, timeout=20)
 
 
 def handoff(session):
@@ -135,6 +135,39 @@ def test_a_command_still_running_after_the_grace_is_left_detached(tmp_path, sess
     settings_file(tmp_path, 'done_command = "sleep 3"\n')
     assert done(finish(session)).returncode == 0
     assert (session / 'done.json').exists()
+
+
+def test_the_command_finds_done_json_at_its_first_look(tmp_path, session):
+    """A watcher files only meetings with a done.json; one that ran before it was there left the meeting for later."""
+    seen = tmp_path / 'seen.json'
+    settings_file(tmp_path, f'done_command = "cp {{session}}/done.json {seen}"\n')
+    assert done(finish(session)).returncode == 0
+    assert list(read_json(seen)) == ['at']
+
+
+def test_a_done_signal_cut_off_before_its_command_ran_is_run_again(tmp_path, session):
+    command, recorded = recording_command(tmp_path)
+    settings_file(tmp_path, f'done_command = {json.dumps(command)}\n')
+    size = finish(session)
+    atomic_write(session / 'done.json', {'at': '2026-10-23T16:52:00-05:00'})
+    assert done(size).returncode == 0
+    assert recorded() == [[]] and read_json(session / 'done.json')['transcript_bytes'] == size
+
+
+def test_a_call_that_came_back_is_filed_again_once_even_with_nothing_more_said(tmp_path, session):
+    command, recorded = recording_command(tmp_path)
+    settings_file(tmp_path, f'done_command = {json.dumps(command)}\n')
+    size = finish(session)
+    assert done(size).returncode == 0
+    atomic_write(session / 'meta.json', {'sid': SID, 'state': 'active', 'resumed': 1})
+    assert done(size).returncode == 3
+    atomic_write(session / 'meta.json', {'sid': SID, 'state': 'closed', 'resumed': 1})
+    assert done(size).returncode == 0 and done(size).returncode == 0
+    assert recorded() == [[], []] and read_json(session / 'done.json')['resumed'] == 1
+    longer = finish(session, transcript=TRANSCRIPT + b'{"seq": 3, "text": "back"}\n')
+    atomic_write(session / 'meta.json', {'sid': SID, 'state': 'closed', 'resumed': 2})
+    assert done(longer).returncode == 0
+    assert recorded() == [[], [], []] and read_json(session / 'done.json')['transcript_bytes'] == longer
 
 
 def test_the_script_prints_the_transcript_path_once(session):

@@ -4,6 +4,7 @@ import shlex
 import time
 from dataclasses import dataclass
 from datetime import date
+from itertools import islice
 from pathlib import Path
 
 import lml_settings
@@ -85,8 +86,21 @@ def days(question, today):
     return found
 
 
-def _words(text):
-    return {_stem(_bare(word)) for word in set(WORD.findall(text.casefold()))}
+def _fold(text):
+    """`text` casefolded, a line at a time: a line of plain ASCII folds many times faster than one that is not."""
+    return ''.join(map(str.casefold, text.splitlines(True)))
+
+
+def _said(stem, folded):
+    """Whether a word of this casefolded text has this stem. A stem starts its word, so only the places that hold it are
+    looked at; splitting every transcript into words took 3 seconds per 1,000 notes."""
+    at = folded.find(stem)
+    while at >= 0:
+        before = folded[:at].rstrip("'’")[-1:] if at and folded[at - 1] in "'’" else folded[at - 1:at]
+        if not WORD.match(before) and _stem(_bare(WORD.match(folded, at)[0])) == stem:
+            return True
+        at = folded.find(stem, at + 1)
+    return False
 
 
 def _read(path):
@@ -96,13 +110,13 @@ def _read(path):
         return ''
 
 
-def meetings(folder, today):
-    """Filed meeting notes on or before today that hold anything beyond empty template headings."""
-    for path in sorted(Path(folder).glob('*.md')):
+def meetings(folder, today, read=_read):
+    """Filed meeting notes on or before today that hold anything beyond empty template headings, the newest day first."""
+    for path in sorted(sorted(Path(folder).glob('*.md')), key=lambda path: path.name[:10], reverse=True):
         day = path.name[:10]
         if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day) or day > today:
             continue
-        meta, body = front_matter(_read(path))
+        meta, body = front_matter(read(path))
         split = re.search(r'(?m)^## Transcript[ \t]*$', body)
         notes, transcript = (body[:split.start()], body[split.end():]) if split else (body, '')
         if not re.sub(r'(?m)^#.*$|!\[\[[^\]]*\]\]', '', notes).strip() and not transcript.strip():
@@ -113,15 +127,21 @@ def meetings(folder, today):
 
 
 def ranked(found, wanted, named=()):
-    stems = [_stem(word) for word in wanted]
-    scored = []
+    """The best NOTES meetings: 3 for each word in the title or the people, else 2 in the notes, else 1 in the transcript.
+    `found` comes newest first, so a meeting that could not pass the ones kept, even with every missing word in its
+    transcript, is left there: reading transcripts is nearly all of the time this takes."""
+    best = []
     for meeting in found:
-        head, notes, spoken = _words(meeting.title + ' ' + meeting.people), _words(meeting.notes), _words(meeting.transcript)
-        score = sum(3 if word in head else 2 if word in notes else 1 if word in spoken else 0 for word in stems)
-        score += DATE_SCORE if meeting.date in named else 0
+        score, missing = DATE_SCORE if meeting.date in named else 0, [_stem(word) for word in wanted]
+        for points, text in ((3, meeting.title + ' ' + meeting.people), (2, meeting.notes), (1, meeting.transcript)):
+            if not missing or len(best) == NOTES and (score + points * len(missing), meeting.date) <= best[-1][0]:
+                break
+            folded = _fold(text)
+            left = [stem for stem in missing if not _said(stem, folded)]
+            score, missing = score + points * (len(missing) - len(left)), left
         if score:
-            scored.append((score, meeting.date, meeting))
-    return [meeting for _, _, meeting in sorted(scored, key=lambda item: item[:2], reverse=True)[:NOTES]]
+            best = sorted([*best, ((score, meeting.date), meeting)], key=lambda item: item[0], reverse=True)[:NOTES]
+    return [meeting for _, meeting in best]
 
 
 def evidence(meeting, wanted):
@@ -134,9 +154,10 @@ def evidence(meeting, wanted):
             parts.append(f'{name}:\n{text[:SECTION_CHARS]}')
     stems = {_stem(word) for word in wanted}
     lines = (meeting.notes + '\n' + meeting.transcript).splitlines()
-    mentions = [line.strip()[:MENTION_CHARS] for line in lines if line.strip() and _words(line) & stems]
+    mentions = list(islice((line.strip()[:MENTION_CHARS] for line in lines
+                            if any(_said(stem, line.casefold()) for stem in stems)), MENTIONS))
     if mentions:
-        parts.append('Lines that mention the question:\n' + '\n'.join(dict.fromkeys(mentions[:MENTIONS])))
+        parts.append('Lines that mention the question:\n' + '\n'.join(dict.fromkeys(mentions)))
     return '\n'.join(parts)
 
 
@@ -151,7 +172,7 @@ def knowledge(wanted, runner, timeout):
     return '' if first is None else '\n'.join(lines[first:]).strip()[:KB_CHARS]
 
 
-def answer(question, *, root=None, vault=None, now=None, runner=None, hermes_runner=run_command,
+def answer(question, *, root=None, vault=None, now=None, runner=None, hermes_runner=None,
            kb_runner=run_command, clock=time.monotonic):
     """Answer a question about any past meeting from the filed notes and the knowledge base, read-only.
 

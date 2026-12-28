@@ -1,0 +1,50 @@
+/// The folder meetings are kept in, and what may be named in it.
+namespace helpers.root
+
+/// Whether `key` may name a file or folder of ours: never a path or a pattern.
+pub fn is_safe_key(key: str) -> bool {
+    if key == "" || key == "." || key == ".." { return false }
+    for bad in ["/", "\\", "*", "?", "[", "]", "\0", "\n", "\r"] { if key.contains(bad) { return false } }
+    true
+}
+
+/// $LML_ROOT, else the settings' storage_root.
+pub fn path() -> str needs { std.sys.Env, std.sys.Fs } fails { helpers.settings.Wrong } {
+    let set = std.sys.Env.var("LML_ROOT")
+    if set is .Some(p) { return helpers.settings.expand_home(p) }
+    helpers.settings.load()?.storage_root.clone()
+}
+
+/// Whether this folder holds made-up meetings: its name says so, and it is not the one the settings name.
+pub fn is_for_tests(root: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { helpers.settings.Wrong } {
+    let used = helpers.settings.load()?.storage_root
+    let mine = std.sys.Fs.resolve(root) ?? root.clone()
+    let name = std.path.file_name(mine) ?? ""
+    mine != (std.sys.Fs.resolve(used) ?? used.clone()) && std.text.lower(name).contains("test")
+}
+
+/// The file at `part` in the checkout this program was built in, as blood/build/hereby-helpers.
+pub fn checkout(part: str) -> str needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? return part.clone()
+    let up = std.path.parent(std.path.parent(std.path.parent(me) ?? "") ?? "") ?? ""
+    "$up/$part"
+}
+
+/// Whether the session was deleted here. A deleted session takes no more files.
+pub fn is_forgotten(root: str, sid: str) -> bool needs { std.sys.Fs } {
+    for row in helpers.json.read_lines("$root/forgotten.jsonl") { if helpers.json.str_at(row, "sid") is .Some(s) && s == sid { return true } }
+    false
+}
+
+/// Whether the user deleted it, rather than retention_days. A line that does not say counts as the user's.
+pub fn is_forgotten_by_user(root: str, sid: str) -> bool needs { std.sys.Fs } {
+    for row in helpers.json.read_lines("$root/forgotten.jsonl") {
+        if helpers.json.str_at(row, "sid") is .Some(s) && s == sid && !helpers.json.is_on(row, "expired") { return true }
+    }
+    false
+}
+
+/// Holds the session against `forget`, which waits for everyone who has it.
+pub fn share(root: str, sid: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    helpers.files.lock("$root/locks/$sid.lock", .Shared)?
+}

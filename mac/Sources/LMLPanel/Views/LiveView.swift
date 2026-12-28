@@ -270,9 +270,9 @@ struct ConversationView: View, Equatable {
             .accessibilityLabel("Marked at \(stamp(at))")
         case .warning(let warning):
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "iphone").font(.system(size: 12)).foregroundStyle(Palette.warn).frame(width: 14)
+                Image(systemName: "exclamationmark.bubble").font(.system(size: 12)).foregroundStyle(Palette.warn).frame(width: 14)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(Text("Texted to your phone").fontWeight(.medium))\(Text(" · \(warning.n) of 3").foregroundStyle(.secondary))")
+                    Text("\(Text("Heads up").fontWeight(.medium))\(Text(" · \(warning.n) of 3").foregroundStyle(.secondary))")
                         .font(Fonts.sub)
                     Text(warning.text).fixedSize(horizontal: false, vertical: true)
                 }

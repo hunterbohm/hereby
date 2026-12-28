@@ -248,7 +248,7 @@ struct StoreActionTests {
         #expect(h.store.anyAsk?.status == .answered("Last call with Dana covered the SOP library and Poland. You owe him 2 tasks."))
     }
 
-    @Test func eachTextedWarningShowsOnceAtItsTimeEvenWhenALaterFeedDropsIt() {
+    @Test func eachNudgeShowsOnceAtItsTimeEvenWhenALaterFeedDropsIt() {
         var snapshot = recording()
         snapshot.lines = [line("them", "first")]
         snapshot.feed = FeedBuilder.feed(at: at("15:11"), live: FeedBuilder.live(sid, warnings: [(at("15:10:30"), "You said Friday.")]))

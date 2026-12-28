@@ -1,4 +1,5 @@
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -10,9 +11,9 @@ import any_answer
 from conftest import HermesStub
 from live_meeting_brief import maintenance
 from lml_common import atomic_write, dt, read_jsonl
-from lml_hermes import CallFailed, TimedOut
+from lml_hermes import CallFailed, TimedOut, meeting_lock
+from test_sync_commands import argv
 
-MINI = Path(__file__).resolve().parents[1]
 MEETINGS = '06 - Contacts/Meetings'
 NOW = dt('2026-10-24T12:00:00-05:00')
 KB_OUTPUT = '''kb: 299,846 rows. Last ingest 2026-10-24 16:51 UTC (0.3h ago).
@@ -118,6 +119,37 @@ def test_the_most_relevant_notes_go_first_and_at_most_three(tmp_path, vault):
     titles = [line for line in hermes.prompts[0].splitlines() if line.startswith('### ')]
     assert titles == ['### Weekly Sync — Sam & Dana (2026-10-06)', '### Weekly Sync — Sam & Dana (2026-09-29)',
                       '### Weekly Sync — Sam & Dana (2026-09-14)']
+
+
+PIECES = ["price", "prices", "price's", "'price", "’prices’", "o’price", "boss", "bosses", "gas", "gass", "class", "s", "'",
+          "’", " ", " ", " ", "\n", "-", "_", "Straße", "STRASSE", "ſun", "SUN", "ﬁne", "fine", "CAFÉ’S", "café", "2026", "日本"]
+
+
+def by_every_word(found, wanted, named):
+    """The ranking spelled out: split every meeting into words, score them all, sort."""
+    def words(text):
+        return {any_answer._stem(any_answer._bare(word)) for word in any_answer.WORD.findall(text.casefold())}
+    scored = []
+    for one in found:
+        head, notes, spoken = words(one.title + ' ' + one.people), words(one.notes), words(one.transcript)
+        score = sum(3 if stem in head else 2 if stem in notes else 1 if stem in spoken else 0
+                    for stem in map(any_answer._stem, wanted))
+        scored.append((score + (any_answer.DATE_SCORE if one.date in named else 0), one.date, one))
+    return [one for score, _, one in sorted(scored, key=lambda item: item[:2], reverse=True) if score][:any_answer.NOTES]
+
+
+@pytest.mark.parametrize('order', ['newest first', 'any order'])
+def test_stopping_early_finds_the_same_meetings_as_reading_every_word(order):
+    rng = random.Random(7)
+
+    def text(count):
+        return ''.join(rng.choice(PIECES) + rng.choice(['', ' ']) for _ in range(count))
+    for _ in range(300):
+        found = [any_answer.Meeting(f'2026-10-{rng.randint(1, 20):02d}', text(2), text(2), text(8), text(30)) for _ in range(20)]
+        if order == 'newest first':
+            found.sort(key=lambda one: one.date, reverse=True)
+        wanted, named = any_answer.terms(text(5)), rng.choice([set(), {'2026-10-05'}])
+        assert any_answer.ranked(found, wanted, named) == by_every_word(found, wanted, named)
 
 
 def test_an_empty_reply_is_a_failure(tmp_path, vault):
@@ -249,10 +281,39 @@ print(json.dumps({'type': 'result', 'text': 'Dana waits on the visa (Weekly Sync
     env = {**{k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}, 'LML_ROOT': str(tmp_path / 'live-meeting-test'),
            'LML_LLM_CMD': f'{sys.executable} {llm}', 'LML_KB_CMD': f'{sys.executable} {kb}', 'MEETING_VAULT': str(vault),
            'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
-    result = subprocess.run([str(MINI / 'live-meeting-ask'), '--any'], input='What did Dana and I decide about Poland?\n'.encode(),
+    result = subprocess.run(argv('live-meeting-ask', '--any'), input='What did Dana and I decide about Poland?\n'.encode(),
                             capture_output=True, env=env, timeout=60)
     assert (result.returncode, result.stdout) == (0, b'Dana waits on the visa (Weekly Sync, Oct 6).\n'), result.stderr
-    assert deleted.read_text() == 'sessions delete any-1 --yes\n'
+    with meeting_lock(tmp_path / 'live-meeting-test', 'any', exclusive=True):  # held until the chat is deleted
+        assert deleted.read_text() == 'sessions delete any-1 --yes\n'
+
+
+@pytest.mark.parametrize('code', [0, 1])
+def test_the_answer_does_not_wait_for_its_chat_to_be_deleted_and_forget_does(tmp_path, vault, code):
+    root, bin_dir, deleted = tmp_path / 'live-meeting-test', tmp_path / 'bin', tmp_path / 'deleted'
+    bin_dir.mkdir()
+    (bin_dir / 'hermes').write_text(f'''#!{sys.executable}
+import json, sys, time
+if 'delete' in sys.argv:
+    time.sleep(1.5)
+    open({str(deleted)!r}, 'a').write(' '.join(sys.argv[1:]))
+    sys.exit({code})
+print('Session: any-1', file=sys.stderr)
+print(json.dumps({{'type': 'result', 'text': 'Answer.'}}))
+''')
+    (bin_dir / 'hermes').chmod(0o755)
+    env = {**{k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'LML_LLM_CMD')}, 'LML_ROOT': str(root),
+           'LML_KB_CMD': f'{sys.executable} -c pass', 'MEETING_VAULT': str(vault), 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
+    # The pipes close with the answer: ssh would hold the Mac's call open for as long as anything kept them.
+    result = subprocess.run(argv('live-meeting-ask', '--any'), input=b'Poland?', capture_output=True, env=env, timeout=60)
+    assert (result.returncode, result.stdout) == (0, b'Answer.\n') and not deleted.exists()
+    assert [entry['id'] for entry in read_jsonl(root / 'hermes_map/any.jsonl')] == ['any-1']
+    with pytest.raises(TimeoutError), meeting_lock(root, 'any', exclusive=True, wait_seconds=0):
+        pass
+    with meeting_lock(root, 'any', exclusive=True):
+        assert deleted.read_text() == 'sessions delete any-1 --yes'
+        # One that would not go is noted again.
+        assert len(read_jsonl(root / 'hermes_map/any.jsonl')) == 1 + code
 
 
 @pytest.mark.parametrize('answer_line,code,stdout,stderr', [
@@ -267,5 +328,5 @@ def test_command_exits_1_with_the_message_on_stderr_when_the_answer_fails(tmp_pa
     env = {**{k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}, 'LML_ROOT': str(tmp_path / 'live-meeting-test'),
            'LML_LLM_CMD': f'{sys.executable} {llm}', 'LML_KB_CMD': f'{sys.executable} -c pass', 'MEETING_VAULT': str(vault),
            'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
-    result = subprocess.run([str(MINI / 'live-meeting-ask'), '--any'], input=b'Poland?', capture_output=True, env=env, timeout=60)
+    result = subprocess.run(argv('live-meeting-ask', '--any'), input=b'Poland?', capture_output=True, env=env, timeout=60)
     assert (result.returncode, result.stdout, result.stderr) == (code, stdout, stderr)

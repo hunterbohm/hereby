@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-package_dir="$(cd "$(dirname "$0")/.." && pwd)"
+# PACKAGE_DIR (absolute) tests another Swift package here, such as ios/HerebyCore.
+package_dir="${PACKAGE_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 mkdir -p "$package_dir/.tmp"
 export TMPDIR="$package_dir/.tmp"
 export CLANG_MODULE_CACHE_PATH="$package_dir/.cache/clang"

@@ -1,0 +1,359 @@
+/// Filing a finished call. It runs on its own (`bot file BOT_ID`), so a long transcription never holds the follower. The notes
+/// are not written here: a call is transcribed with Hereby's importer (`hereby-import file`) and handed to Hereby's own filing
+/// path with `receive` and `done`, carrying the calendar event key.
+namespace helpers.bot_file
+
+const ATTEMPTS: i64 = 3
+const RETRY_S: i64 = 120
+/// How far a Mac session of the same call may start from the bot's recording, and the longest silence in it. The bot is
+/// sent 2 minutes before the start, and the Mac app names a calendar event from 2 minutes before its start
+/// (Schedule.current, mac/Sources/LMLCore).
+const MAC_SLACK: i64 = 120 * helpers.moment.SECOND
+/// How long before the bot's recording a Mac session of the same call may end. The Mac app ends a call when it last heard
+/// it (Detector, mac/Sources/LMLCore), and the bot leaves after 2 minutes alone (ALONE_MS, bot/container/driver.mjs).
+const MAC_ENDS: i64 = 180 * helpers.moment.SECOND
+/// A Mac session closes within 2 minutes of its call, and is here within another minute. Before Hereby filed a call at
+/// once, it closed 5 minutes later, in case the call came back.
+const MAC_CLOSES_S: i64 = 8 * 60
+const MAC_LOOK_S: i64 = 15
+
+// Running the programs that do the work.
+
+/// Runs a program that must end well within `seconds`, with `given` on its stdin.
+fn run_step(name: str, words: Vec<str>, given: [u8]) needs { std.sys.Clock, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let me = std.sys.Process.self_path() ?? fail helpers.bot_store.other("OSError: this program cannot find itself")
+    let cmd = std.sys.Command { program: me.clone(), args: words.clone(), cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 300_000_000_000 }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let started = try std.sys.spawn_io(cmd, options)
+    let child = match move started { .Ok(c) => c, .Err(e) => fail helpers.bot_store.other("OSError: ${std.sys.IoKind.message(e.kind)}: '$me'") }
+    // One that ends without reading it all says so with its exit status.
+    let _ = try std.sys.IoChild.write_all(mut child, given)
+    std.sys.IoChild.close_stdin(mut child)
+    let err = std.bytes.Bytes.new()
+    while (std.sys.IoChild.read_stderr_some(mut child, mut err) ?? 0) > 0 { }
+    let _ = helpers.child.soon(mut child)
+    let ended = std.sys.IoChild.wait(move child) ?? fail helpers.bot_store.other("TimeoutExpired: Command '$name' timed out after 300 seconds")
+    let code = helpers.hermes.status_of(ended)
+    if code != 0 { fail helpers.bot_store.failure("$name exited $code: ${helpers.notes.first(helpers.notes.strip(std.text.from_utf8_lossy(err.view_of())), 200)}") }
+}
+
+fn receive(sid: str, file: str, bytes: [u8]) needs { std.sys.Clock, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    run_step("live-meeting-receive", ["receive", sid.clone(), file.clone(), "0"], bytes)?
+}
+
+/// Runs another program to its end. Not starting it, or not ending in time, is a failure of its own.
+fn run(words: Vec<str>, seconds: u64) -> helpers.child.Ran needs { std.sys.Clock, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let ask = helpers.child.ask(words, seconds)
+    let got = helpers.child.run(ask)
+    if got.end is .Code(_) { return got }
+    let (kind, why) = ask.exception(got.end)
+    fail helpers.bot_store.other("$kind: $why")
+}
+fn code_of(r: helpers.child.Ran) -> i32 { if r.end is .Code(c) { c } else { 0 } }
+
+/// The bot's Ogg Opus as a 16 kHz mono WAV, which AVFoundation (so hereby-import) can open.
+fn convert(from: str, to: str) needs { helpers.child.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let ffmpeg = helpers.child.env("MEETING_BOT_FFMPEG")
+    if ffmpeg.is_none() {
+        let folders = std.text.split(std.sys.Env.var("PATH").unwrap_or(""), ":")
+        for more in ["/opt/homebrew/bin", "/usr/local/bin"] { folders.push(more.clone()) }
+        for folder in folders { if ffmpeg.is_none() && folder != "" && helpers.child.may_run("$folder/ffmpeg") { ffmpeg = .Some("$folder/ffmpeg") } }
+    }
+    let .Some(program) = ffmpeg else { fail helpers.bot_store.failure("ffmpeg is not installed on the mini, so the call audio cannot be converted.") }
+    let got = run([program, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", from.clone(), "-ac", "1", "-ar", "16000", to.clone()], 1800)?
+    if code_of(got) != 0 || !helpers.bot_store.exists(to) {
+        let lines = helpers.notes.lines(helpers.notes.strip(got.err))
+        fail helpers.bot_store.failure("ffmpeg could not convert the call audio: ${if lines.len() == 0 { "no reason" } else { helpers.notes.first(lines[lines.len() - 1], 200) }}")
+    }
+}
+
+fn importer() -> str needs { helpers.child.Unix, std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let support = helpers.settings.expand_home("~/Library/Application Support")
+    let found = helpers.child.env("LML_IMPORT_BIN")
+    if found is .Some(p) && helpers.child.may_run(p) { return p }
+    // The second path is where installs from before the rename keep it until import/scripts/install.sh runs again.
+    for p in ["$support/Hereby/bin/hereby-import", "$support/LiveMeetingListener/bin/lml-import"] { if helpers.child.may_run(p) { return p.clone() } }
+    std.sys.which("hereby-import", .BinaryOnly) ?? fail helpers.bot_store.failure("hereby-import is not installed on the mini (build it with import/scripts/install.sh).")
+}
+
+/// Makes a Hereby session of an audio file with `hereby-import file`, and gives its id; none when nobody spoke.
+///
+/// hereby-import writes sessions/<sid>/{transcript.jsonl,meta.json} under --root, keeps a ledger there so a rerun on the same
+/// audio finds the same session, and prints one JSON line per file. Without --push it sends nothing anywhere.
+fn transcribe(audio: str, started: helpers.moment.Moment, root: str) -> Option<str>
+    needs { helpers.child.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    helpers.bot_store.private_dir(root)?
+    let utc = std.time.format_civil(helpers.moment.Moment { us: started.us, offset: 0 }.civil(), "%FT%TZ")
+    let got = run([importer()?, "file", audio.clone(), "--root", root.clone(), "--started", utc], 4 * 3600)?
+    let outcomes: Vec<std.json.Value> = []
+    for line in helpers.notes.lines(got.out) { let v = std.json.Value.parse(line) ?? continue; if v.is_object() { outcomes.push(v) } }
+    let failed: std.json.Value = .Null
+    for o in outcomes { if failed.is_null() && helpers.dict.words_at(o, "outcome") == "failed" { failed = o.clone() } }
+    let code = code_of(got)
+    if !failed.is_null() || code != 0 && outcomes.len() == 0 {
+        let reason = helpers.dict.words_at(failed, "reason")
+        if reason == "" { reason = helpers.notes.last(helpers.notes.strip(got.err), 200) }
+        fail helpers.bot_store.failure("hereby-import failed: ${if reason == "" { "$code" } else { reason }}")
+    }
+    let last = if outcomes.len() > 0 { outcomes[outcomes.len() - 1].clone() } else { std.json.Value.Null }
+    let outcome = helpers.dict.words_at(last, "outcome")
+    if outcome == "skipped" && helpers.dict.words_at(last, "reason") == "no speech" { return .None }
+    let sid = helpers.dict.words_at(last, "sid")
+    if !(outcome == "imported" || outcome == "skipped") || sid == "" {
+        fail helpers.bot_store.failure("hereby-import did not produce a session (${if outcome == "" { "no output" } else { outcome }}).")
+    }
+    .Some(sid)
+}
+
+// When the call was.
+
+/// When the audio file begins: the bot starts recording the moment its notice shows in the call's chat, or, for a bot from
+/// before the notice, the moment it is in the call.
+fn audio_start(record: std.json.Value) -> helpers.moment.Moment fails { helpers.bot_store.Trouble } {
+    let notice = helpers.json.at(record, "notice")
+    if helpers.dict.words_at(notice, "state") == "posted" && helpers.json.is_on(notice, "at") { return helpers.bot_store.moment(notice, "at")? }
+    for c in helpers.dict.items_at(record, "changes") {
+        if helpers.dict.words_at(c, "state") == "in_call" && helpers.json.is_on(c, "at") { return helpers.bot_store.moment(c, "at")? }
+    }
+    helpers.bot_store.moment(record, if helpers.json.is_on(record, "start") { "start" } else { "created_at" })?
+}
+
+/// When the bot left the call, or, for one that was lost, when that was noticed: never before the audio ends.
+fn audio_end(record: std.json.Value) -> helpers.moment.Moment fails { helpers.bot_store.Trouble } {
+    for c in helpers.dict.items_at(record, "changes") {
+        let state = helpers.dict.words_at(c, "state")
+        if (state == "ended" || state == "failed") && helpers.json.is_on(c, "at") { return helpers.bot_store.moment(c, "at")? }
+    }
+    helpers.bot_store.moment(record, "ended_at")?
+}
+
+// The Mac's own recording.
+
+/// The session in which Hereby's Mac app recorded this whole call, if one reached the mini. The bot's recording is then
+/// deleted unheard, so any doubt is a no. A Mac session names every calendar event that was on while it recorded, whatever
+/// call it heard, so it counts only when it names this event alone and heard the call. One still open is waited for until
+/// MAC_CLOSES_S after the call.
+fn mac_recorded(record: std.json.Value) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let start = audio_start(record) ?? return .None
+    let end = audio_end(record) ?? return .None
+    let root = helpers.bot_store.meetings_root()?
+    let key = helpers.json.at(record, "event_key")
+    if !helpers.json.is_truthy(key) { return .None }
+    let only = helpers.json.list([key])
+    loop {
+        let is_open = false
+        for sid in helpers.files.names("$root/sessions", "") {
+            let path = "$root/sessions/$sid"
+            let meta = helpers.json.read("$path/meta.json")
+            if !meta.is_object() || !helpers.dict.same(helpers.json.at(meta, "cal_keys"), only) || helpers.json.is_on(meta, "test") || helpers.json.is_on(meta, "bot_id")
+                || !is_or_unset(meta, "source", "listener") || !is_or_unset(meta, "kind", "call") || helpers.root.is_forgotten(root, sid) { continue }
+            if !mac_began(meta, record, start) { continue }
+            if mac_heard(path, meta, start, end) { return .Some(sid.clone()) }
+            if helpers.dict.words_at(meta, "state") == "active" { is_open = true }
+        }
+        if !is_open || helpers.moment.now().us >= end.add_s(MAC_CLOSES_S).us { return .None }
+        std.time.sleep(std.time.seconds(MAC_LOOK_S))
+    }
+}
+fn is_or_unset(v: std.json.Value, key: str, want: str) -> bool { !helpers.dict.has(v, key) || (helpers.json.str_at(v, key) ?? "") == want }
+
+/// Whether a Mac session began with the call the bot recorded from `start`. One begun before the app would name the event
+/// began as another call.
+fn mac_began(meta: std.json.Value, record: std.json.Value, start: helpers.moment.Moment) -> bool {
+    let from = helpers.bot_store.moment(record, "start") ?? return false
+    let began = helpers.bot_store.moment(meta, "started_at") ?? return false
+    from.us - MAC_SLACK <= began.us && began.us <= start.us + MAC_SLACK
+}
+
+/// Whether a Mac session that began with the call is closed and holds it to its `end`. One with a long silence may be a call
+/// the owner left and came back to, and one without the other side's words did not hear them. The slack at each end never
+/// adds up to most of a short call. A time that is missing or unreadable is a no.
+fn mac_heard(path: str, meta: std.json.Value, start: helpers.moment.Moment, end: helpers.moment.Moment) -> bool needs { std.sys.Fs } {
+    let rows = helpers.json.read_lines("$path/transcript.jsonl")
+    let hears = false
+    for r in rows { if (helpers.json.str_at(r, "ch") ?? "") == "them" && helpers.notes.strip(helpers.dict.words_at(r, "text")) != "" { hears = true } }
+    if !hears || helpers.dict.words_at(meta, "state") != "closed" { return false }
+    let began = helpers.bot_store.moment(meta, "started_at") ?? return false
+    let ended = helpers.bot_store.moment(meta, "ended_at") ?? return false
+    if ended.us < end.us - MAC_ENDS || (ended.us - began.us) * 2 < end.us - start.us { return false }
+    let spoken: Vec<(i64, i64)> = []
+    for r in rows {
+        let from = helpers.bot_store.moment(r, "ts0") ?? return false
+        let to = helpers.bot_store.moment(r, "ts1") ?? return false
+        spoken.push((from.us, to.us))
+    }
+    spoken.sort_by(|a, b| if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
+    let heard = spoken[0].1
+    for s in spoken {
+        if s.0 - heard > MAC_SLACK { return false }
+        heard = std.num.max(heard, s.1)
+    }
+    true
+}
+
+// Handing the call on.
+
+/// Keeps the meeting chat, with what Hermes said in it, in order.
+fn save_chat_log(store: helpers.bot_store.Store, record: std.json.Value) needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let rows: Vec<std.json.Value> = []
+    for m in helpers.dict.items_at(record, "chat_log") { let row = m.clone(); helpers.dict.set_flag(mut row, "from_bot", false); rows.push(row) }
+    for m in helpers.dict.items_at(record, "said") {
+        let row = helpers.json.Obj.new()
+        row.text("sender", "Hermes")
+        row.put("text", helpers.json.at(m, "text"))
+        row.put("at", helpers.json.at(m, "at"))
+        row.put("from_bot", helpers.json.flag(true))
+        rows.push(row.done())
+    }
+    if rows.len() == 0 { return }
+    rows.sort_by(|a, b| helpers.dict.words_at(a, "at").cmp(helpers.dict.words_at(b, "at")))
+    let text = std.bytes.Bytes.new()
+    for row in rows { text.push_bytes(helpers.json.encode(row).view_of()); text.push_byte(10u8) }
+    helpers.bot_store.write(store.files(helpers.dict.words_at(record, "bot_id")).chat_log(), text.view_of())?
+}
+
+/// Hands the whiteboards to a Hereby session: board-<n>.png and .excalidraw, and boards.json naming them with each board's
+/// text, action items and decisions, which meeting processing files into the meeting's notes.
+fn send_boards(store: helpers.bot_store.Store, record: std.json.Value, sid: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let files = store.files(helpers.dict.words_at(record, "bot_id"))
+    let listed: Vec<std.json.Value> = []
+    for entry in helpers.dict.items_at(record, "boards") {
+        let n = helpers.dict.int_at(entry, "n")
+        if !helpers.bot_store.exists(files.picture(n)) || !helpers.bot_store.exists(files.source(n)) { continue }
+        receive(sid, "board-$n.png", helpers.bot_store.read(files.picture(n))?.view_of())?
+        receive(sid, "board-$n.excalidraw", helpers.bot_store.read(files.source(n))?.view_of())?
+        let o = helpers.json.Obj.new()
+        o.put("n", helpers.json.at(entry, "n"))
+        o.put("title", helpers.json.at(entry, "title"))
+        o.text("picture", "board-$n.png")
+        o.text("source", "board-$n.excalidraw")
+        let row = o.done()
+        helpers.dict.update(mut row, helpers.board.board_text(helpers.json.at(entry, if helpers.json.is_on(entry, "final") { "final" } else { "board" })))
+        listed.push(row)
+    }
+    if listed.len() == 0 { return }
+    let all = helpers.json.Obj.new()
+    all.put("boards", helpers.json.list(move listed))
+    receive(sid, "boards.json", helpers.json.encode(all.done()).view_of())?
+}
+
+/// Brings the rest of the call's audio here. After it the container can go.
+fn fetch_audio(mut app: helpers.bot_client.App, record: std.json.Value, bot_id: str, ogg: str)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let copied = try helpers.bot_follow.pull_audio(mut app, bot_id, false)
+    let .Err(why) = copied else { return }
+    if why.kind == helpers.bot_store.Kind.WholeAudioOnly { app.service.download("/bots/$bot_id/audio", ogg)?; return }
+    // A bot that is gone leaves the audio copied here during the call.
+    if !why.is_service() || !helpers.bot_call.is_gone(record, why)? || helpers.bot_call.audio_here(app.store, bot_id) < helpers.bot_call.MIN_AUDIO_BYTES { fail why.clone() }
+}
+
+/// Every step for one finished call. Gives what came of it (`filed`, `mac` or `silent`) and the session its notes are in.
+/// Each step can be done again.
+fn file_call(mut app: helpers.bot_client.App, bot_id: str) -> (str, Option<str>)
+    needs { helpers.child.Unix, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    helpers.bot_board.keep_last_boards(mut app, bot_id)?
+    let record = helpers.bot_board.check_boards(app, bot_id)?
+    save_chat_log(app.store, record)?
+    let work = app.store.files(bot_id).audio()
+    if mac_recorded(record)? is .Some(mac) {
+        // Hereby's own recording becomes the notes, so the whiteboards go with it. A recording forgotten meanwhile refuses
+        // them, and they stay here.
+        let sent = try send_boards(app.store, record, mac)
+        if sent is .Err(why) && why.kind == helpers.bot_store.Kind.Other { fail why.clone() }
+        helpers.bot_schedule.delete_bot(mut app, record)?
+        // The audio copied here during the call is not needed.
+        helpers.bot_store.remove(work)
+        // The call's notes are Hereby's recording: forgetting that session forgets what was kept here.
+        return ("mac", .Some(mac))
+    }
+    helpers.bot_store.private_dir(work)?
+    // call.wav is the conversion under way, or one that was stopped; only a finished one gets the other name.
+    let wav = "$work/converted.wav"
+    if !helpers.bot_store.exists(wav) {
+        fetch_audio(mut app, record, bot_id, "$work/call.ogg")?
+        // The audio is safe here, so the container can go.
+        let gone = try helpers.bot_schedule.delete_bot(mut app, record)
+        if gone is .Err(why) && !why.is_service() { fail why.clone() }
+        convert("$work/call.ogg", "$work/call.wav")?
+        helpers.bot_store.rename("$work/call.wav", wav)?
+    }
+    let made = transcribe(wav, audio_start(record)?, "$work/import")?
+    let .Some(sid) = made else { helpers.bot_store.remove(work); return ("silent", .None) }
+    let folder = "$work/import/sessions/$sid"
+    let transcript = helpers.bot_store.read("$folder/transcript.jsonl")?
+    let meta = std.json.Value.parse_bytes(helpers.bot_store.read("$folder/meta.json")?.view_of()) ?? fail helpers.bot_store.other("JSONDecodeError: $folder/meta.json is not JSON")
+    // Source "bot" is what meeting processing reads as Hermes's own notetaker (check_listener.SOURCES). A Zoom call has the
+    // app name the Mac app gives one.
+    let url = helpers.dict.words_at(record, "meeting_url")
+    helpers.dict.set_text(mut meta, "source", "bot")
+    helpers.dict.set(mut meta, "cal_keys", helpers.json.list(if helpers.json.is_on(record, "event_key") { [helpers.json.at(record, "event_key")] } else { [] }))
+    helpers.dict.set(mut meta, "apps", helpers.json.texts([if helpers.bot_schedule.is_zoom(url) { "us.zoom.xos" } else { "google_meet" }]))
+    helpers.dict.set_text(mut meta, "bot_id", bot_id)
+    helpers.dict.set_text(mut meta, "meeting_url", url)
+    if helpers.json.is_on(record, "title") { helpers.dict.set(mut meta, "title", helpers.json.at(record, "title")) }
+    receive(sid, "transcript.jsonl", transcript.view_of())?
+    // Before meta.json, which ends the session: meeting processing may list it from then on.
+    send_boards(app.store, record, sid)?
+    receive(sid, "meta.json", helpers.json.encode(meta).view_of())?
+    run_step("live-meeting-done", ["done", sid.clone(), "${transcript.len()}"], [])?
+    helpers.bot_store.remove(work)
+    ("filed", .Some(sid))
+}
+
+fn answer(bot_id: str, filing: str) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("bot_id", bot_id)
+    o.text("filing", filing)
+    o.done()
+}
+
+/// `file BOT_ID`, started by the follower once a call has ended, or by hand for a call whose audio was kept.
+pub fn file(mut app: helpers.bot_client.App, bot_id: str) -> std.json.Value
+    needs { helpers.child.Unix, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    if !helpers.root.is_safe_key(bot_id) { fail helpers.bot_store.other("ValueError: Invalid storage key") }
+    let files = app.store.files(bot_id)
+    let .Some(mine) = helpers.bot_store.try_lock(files.lock("filing"))? else { return answer(bot_id, "already running") }
+    defer std.sys.Fs.close_quiet(move mine)
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let record = app.store.bot(bot_id)
+        if record.is_null() { fail helpers.bot_store.usage("Unknown bot $bot_id.") }
+        if helpers.bot_store.phase(record) == "failed" && helpers.bot_store.exists(files.audio()) {
+            helpers.dict.set_text(mut record, "phase", "ended")
+            for key in ["error", "filing"] { helpers.dict.set(mut record, key, .Null) }
+            app.store.put(record)?
+        }
+        if helpers.bot_store.phase(record) != "ended" { return answer(bot_id, helpers.bot_store.phase(record)) }
+    }
+    let done = try file_call(mut app, bot_id)
+    let held = app.store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = app.store.bot(bot_id)
+    match done {
+        .Ok((outcome, sid)) => {
+            helpers.dict.set_text(mut record, "phase", "filed")
+            helpers.dict.set_text(mut record, "outcome", outcome)
+            helpers.dict.set(mut record, "sid", helpers.json.maybe(sid))
+            app.store.put(record)?
+            answer(bot_id, outcome)
+        },
+        .Err(why) => {
+            let kept = helpers.json.at(record, "filing")
+            let filing = if kept.is_object() { kept } else { helpers.json.empty() }
+            let attempts = helpers.dict.int_at(filing, "attempts") + 1
+            helpers.dict.set_number(mut filing, "attempts", attempts)
+            helpers.dict.set_text(mut filing, "error", why.said)
+            helpers.dict.set_text(mut filing, "next_at", helpers.moment.now().add_s(RETRY_S).iso())
+            helpers.dict.set(mut record, "filing", filing)
+            if attempts >= ATTEMPTS { helpers.bot_call.fail_filing(app.store, mut record, why.said)? }
+            app.store.put(record)?
+            // Whatever it was, what is told of it is the error alone, with exit 2.
+            fail helpers.bot_store.failure(why.said)
+        },
+    }
+}

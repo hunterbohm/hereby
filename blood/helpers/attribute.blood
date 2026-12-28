@@ -1,0 +1,188 @@
+/// Who said each part of a transcript. The user's microphone also hears the other side through the speakers.
+namespace helpers.attribute
+
+const ECHO_TOLERANCE: f64 = 1.0
+const ECHO_SHARE: f64 = 0.8
+
+/// A part of a row with who said it. `value` is the part as the files hold it, with what was added here.
+pub struct Part {
+    pub value: std.json.Value,
+    pub from: helpers.moment.Moment,
+    pub to: helpers.moment.Moment,
+    pub ch: str,
+    pub text: str,
+    pub seq: std.json.Value,
+    pub partial: bool,
+    pub boundary: bool,
+}
+
+struct Span { from: i64, to: i64 }
+
+/// The seconds that any of these cover.
+fn covered(spans: Vec<Span>) -> f64 {
+    let sorted: Vec<Span> = [s.clone() for s in spans if s.to > s.from]
+    sorted.sort_by { (a: Span, b: Span) -> Ordering => if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) } }
+    // Added up run by run as Python does it: a share of just 0.9 depends on how that rounds.
+    let total = 0.0
+    let run: Option<Span> = .None
+    for s in sorted {
+        if run is .Some(r) {
+            if s.from <= r.to { run = .Some(Span { from: r.from, to: std.num.max(r.to, s.to) }); continue }
+            total = total + (r.to - r.from).to_f64() / 1_000_000.0
+        }
+        run = .Some(s.clone())
+    }
+    if run is .Some(r) { total + (r.to - r.from).to_f64() / 1_000_000.0 } else { total }
+}
+
+/// The words of a text with their case folded away, each once.
+fn tokens(word: helpers.pattern.Pattern, text: str) -> Vec<str> {
+    let folded = helpers.fold.text(text)
+    let out: Vec<str> = []
+    for f in word.all(folded) { let t = f.text(folded); if !out.contains(t) { out.push(t) } }
+    move out
+}
+
+fn number(v: std.json.Value) -> f64 fails { helpers.json.Broken } {
+    if v is .Bool { value } { return if value { 1.0 } else { 0.0 } }
+    v.as_f64() ?? fail helpers.json.Broken { kind: "TypeError" }
+}
+
+/// A word's start and end, in seconds from its part's start. None when the part has no word times.
+fn timings(part: std.json.Value) -> Option<Vec<(f64, f64)>> fails { helpers.json.Broken } {
+    let words = helpers.json.seek(part, "words")?
+    if words.is_null() { return .None }
+    let out: Vec<(f64, f64)> = []
+    for w in helpers.json.items(words)? {
+        let pair = helpers.json.items(w)?
+        if pair.len() != 2 { fail helpers.json.Broken { kind: "ValueError" } }
+        out.push((number(pair[0])?, number(pair[1])?))
+    }
+    .Some(out)
+}
+
+@derive(Copy)
+struct Heard { at: f64, used: bool }
+struct Word { at: f64, token: str }
+
+/// Each word of a row and when it was said. None when any part lacks word times.
+fn spoken(row: std.json.Value) -> Option<Vec<Word>> fails { helpers.json.Broken } {
+    let out: Vec<Word> = []
+    for part in helpers.json.items(helpers.json.need(row, "parts")?)? {
+        let times = timings(part)?
+        let texts = helpers.notes.words(helpers.json.need_str(part, "text")?)
+        let .Some(when) = times else { return .None }
+        if when.len() != texts.len() { return .None }
+        for i in 0..texts.len() {
+            let token = std.bytes.Bytes.new()
+            for c in std.text.chars(helpers.fold.text(texts[i])) { if std.text.is_alphanumeric(std.text.Char(c)) { token.push_scalar(c) } }
+            if token.len() > 0 { out.push(Word { token: token.to_str() ?? "", at: helpers.moment.need(part, "t0")?.us.to_f64() / 1_000_000.0 + when[i].0 }) }
+        }
+    }
+    .Some(out)
+}
+
+/// Whether a microphone row is the speakers' sound: most of its words match a call word said within a second. `theirs`
+/// is in time order.
+fn is_echo(row: std.json.Value, theirs: Vec<Word>) -> bool fails { helpers.json.Broken } {
+    let .Some(mine) = spoken(row)? else { return false }
+    if mine.len() == 0 { return false }
+    let (first, last) = (mine[0].at, mine[0].at)
+    for w in mine { if w.at < first { first = w.at }; if w.at > last { last = w.at } }
+    let near: Vec<Word> = [w.clone() for w in theirs if w.at >= first - ECHO_TOLERANCE && w.at <= last + ECHO_TOLERANCE]
+    let used: Vec<bool> = [false for _ in near]
+    let matched = 0u64
+    for w in mine {
+        let best: Option<u64> = .None
+        for i in 0..near.len() {
+            let gap = std.f64.abs(near[i].at - w.at)
+            if used[i] || near[i].token != w.token || gap > ECHO_TOLERANCE { continue }
+            if if best is .Some(b) { gap < std.f64.abs(near[b].at - w.at) } else { true } { best = .Some(i) }
+        }
+        if best is .Some(i) { used[i] = true; matched = matched + 1 }
+    }
+    matched.to_f64() / mine.len().to_f64() >= ECHO_SHARE
+}
+
+/// Seconds as Python's `timedelta` keeps them, in microseconds.
+fn micros(seconds: f64) -> i64 {
+    let whole = std.f64.trunc(seconds)
+    whole.to_i64() * 1_000_000 + std.f64.round_ties_even((seconds - whole) * 1_000_000.0).to_i64()
+}
+
+/// A part of the other side, with when each word was said.
+struct Remote { from: i64, to: i64, text: str }
+
+/// The parts of the rows with who said them, in order. Only the listener's own microphone hears the other side through
+/// the speakers, so only there a part of the user's may be `me?`, or left out as an echo.
+pub fn label(rows: Vec<std.json.Value>, speech: std.json.Value, source: str) -> Vec<Part> fails { helpers.json.Broken } {
+    let bleed = source == "listener"
+    let word = helpers.pattern.of("\\w+", "")
+    let remote: Vec<std.json.Value> = []
+    for r in rows { if helpers.json.python(helpers.json.need(r, "ch")?) == "them" { remote.push(r.clone()) } }
+    let kept: Vec<std.json.Value> = []
+    if bleed {
+        let theirs: Vec<Word> = []
+        for r in remote { if spoken(r)? is .Some(words) { for w in words { theirs.push(w.clone()) } } }
+        theirs.sort_by { (a: Word, b: Word) -> Ordering => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { a.token.cmp(b.token) } }
+        for r in rows { if helpers.json.str_at(r, "ch") != .Some("me") || !is_echo(r, theirs)? { kept.push(r.clone()) } }
+    } else { kept = rows.clone() }
+    let energy: Vec<Span> = []
+    let loud = helpers.json.seek(speech, "them")?
+    if speech.get_view("them").is_some() {
+        for pair in helpers.json.items(loud)? {
+            let ends = helpers.json.items(pair)?
+            if ends.len() != 2 { fail helpers.json.Broken { kind: "ValueError" } }
+            energy.push(Span { from: helpers.moment.of(ends[0])?.us, to: helpers.moment.of(ends[1])?.us })
+        }
+    }
+    let parts: Vec<Remote> = []
+    let ranges: Vec<Span> = []
+    for r in remote {
+        for p in helpers.json.items(helpers.json.need(r, "parts")?)? {
+            let .Some(words) = timings(p)? else { continue }
+            let from = if words.len() > 0 || bleed { helpers.moment.need(p, "t0")?.us } else { 0 }
+            for w in words { ranges.push(Span { from: from + micros(w.0), to: from + micros(w.1) }) }
+            parts.push(Remote { from, to: if bleed { helpers.moment.need(p, "t1")?.us } else { 0 }, text: helpers.json.need_str(p, "text")? })
+        }
+    }
+    let out: Vec<Part> = []
+    for row in kept {
+        let ch = helpers.json.python(helpers.json.need(row, "ch")?)
+        for part in helpers.json.items(helpers.json.need(row, "parts")?)? {
+            let who = ch.clone()
+            let (from, to) = (helpers.moment.need(part, "t0")?, helpers.moment.need(part, "t1")?)
+            let text = helpers.json.need_str(part, "text")?
+            if bleed && ch == "me" {
+                let timed = !helpers.json.at(part, "words").is_null()
+                let over = number(helpers.json.need(part, "xo")?)?
+                if !timed && over > 0.0 { who = "me?" }
+                else if over >= 0.5 {
+                    // Mostly under the other side's sound: theirs when their words cover that sound and say the same.
+                    let (start, end) = (from.us - 2_000_000, to.us + 2_000_000)
+                    let frames: Vec<Span> = [Span { from: std.num.max(s.from, start), to: std.num.min(s.to, end) } for s in energy if s.from < end && s.to > start]
+                    let said: Vec<Span> = []
+                    for f in frames { for r in ranges { if r.from < f.to && r.to > f.from { said.push(Span { from: std.num.max(f.from, r.from), to: std.num.min(f.to, r.to) }) } } }
+                    let lasted = covered(frames)
+                    if (if lasted != 0.0 { covered(said) / lasted } else { 0.0 }) < 0.9 { who = "me?" }
+                    else {
+                        let mine = tokens(word, text)
+                        let theirs: Vec<str> = []
+                        for p in parts { if p.from < end && p.to > start { for t in tokens(word, p.text) { theirs.push(t.clone()) } } }
+                        let shared = 0u64
+                        for t in mine { if theirs.contains(t) { shared = shared + 1 } }
+                        if mine.len() > 0 && shared.to_f64() / mine.len().to_f64() >= 0.6 { continue }
+                    }
+                }
+            }
+            let partial = helpers.json.is_on(row, "partial")
+            let seq = helpers.json.at(row, "seq")
+            let value = helpers.json.with(part, "ch", helpers.json.text(who))
+            value = helpers.json.with(value, "seq", seq.clone())
+            value = helpers.json.with(value, "partial", helpers.json.flag(partial))
+            out.push(Part { value, from, to, ch: who, text, seq, partial, boundary: false })
+        }
+    }
+    out.sort_by { (a: Part, b: Part) -> Ordering => if a.from.us == b.from.us { a.ch.cmp(b.ch) } else { a.from.us.cmp(b.from.us) } }
+    move out
+}

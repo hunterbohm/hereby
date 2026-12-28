@@ -1,0 +1,181 @@
+/// A moment as the files write it: ISO 8601 with its own offset, to the microsecond.
+namespace helpers.moment
+
+/// Microseconds since 1970 in UTC, and the seconds east of UTC it is written in.
+@derive(Copy, std.Eq)
+pub struct Moment { pub us: i64, pub offset: i64 }
+
+const SECOND: i64 = 1_000_000
+const ZERO: std.text.Char = std.text.Char(48)
+
+/// Division that rounds down, also before 1970.
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+pub fn now() -> Moment needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    Moment { us: floor_div(t.ns, 1000), offset: std.sys.Clock.zone_offset(t) ?? 0 }
+}
+
+pub fn Moment.add_s(m: Moment, seconds: i64) -> Moment { Moment { us: m.us + seconds * SECOND, offset: m.offset } }
+/// Seconds from `b` to `a`.
+pub fn seconds(a: Moment, b: Moment) -> f64 { (a.us - b.us).to_f64() / 1_000_000.0 }
+
+pub fn Moment.civil(m: Moment) -> std.time.DateTime {
+    std.time.at_offset(std.time.Timestamp { ns: m.us * 1000 }, m.offset)
+}
+
+fn push_offset(mut out: str, offset: i64) {
+    let left = if offset < 0 { -offset } else { offset }
+    out.push(if offset < 0 { "-" } else { "+" })
+    std.text.push_u64_pad_start(mut out, (left / 3600).to_u64(), 2, ZERO)
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, (left / 60 % 60).to_u64(), 2, ZERO)
+    if left % 60 != 0 { out.push(":"); std.text.push_u64_pad_start(mut out, (left % 60).to_u64(), 2, ZERO) }
+}
+
+/// To the second.
+pub fn Moment.stamp(m: Moment) -> str {
+    let out = std.time.format_civil(m.civil(), "%FT%T")
+    push_offset(mut out, m.offset)
+    out
+}
+
+/// With its microseconds, when it has any.
+pub fn Moment.iso(m: Moment) -> str {
+    let out = std.time.format_civil(m.civil(), "%FT%T")
+    let part = m.us - floor_div(m.us, SECOND) * SECOND
+    if part != 0 { out.push("."); std.text.push_u64_pad_start(mut out, part.to_u64(), 6, ZERO) }
+    push_offset(mut out, m.offset)
+    out
+}
+
+/// What a text says, and whether it named its offset.
+@derive(Copy)
+pub struct Read { pub at: Moment, pub zoned: bool }
+
+/// Reads `n` digits at `at`.
+fn digits(b: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len { return .None }
+    let v = 0i64
+    for i in at..at + n {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+        v = v * 10 + (b[i] - 48u8).to_i64()
+    }
+    .Some(v)
+}
+
+/// HH[:MM[:SS[.ffffff]]] with or without the colons, as microseconds. It must fill `b`.
+fn clock(b: [u8]) -> Option<i64> {
+    let hour = digits(b, 0, 2)?
+    if b.len == 2 { return .Some(hour * 3600 * SECOND) }
+    let gap = if b[2] == 58u8 { 1u64 } else { 0u64 }
+    let minute = digits(b, 2 + gap, 2)?
+    let at = 4 + gap
+    let us = (hour * 3600 + minute * 60) * SECOND
+    if minute > 59 { return .None }
+    if b.len == at { return .Some(us) }
+    if gap == 1 && b[at] != 58u8 { return .None }
+    let second = digits(b, at + gap, 2)?
+    if second > 59 { return .None }
+    us = us + second * SECOND
+    at = at + gap + 2
+    if b.len == at { return .Some(us) }
+    if b[at] != 46u8 && b[at] != 44u8 || b.len == at + 1 { return .None }
+    let unit = 100_000i64
+    for i in at + 1..b.len {
+        us = us + digits(b, i, 1)? * unit
+        unit = unit / 10
+    }
+    .Some(us)
+}
+
+/// Reads what Python's `datetime.fromisoformat` reads, except week dates.
+pub fn read(text: str) -> Option<Read> {
+    let b: [u8] = text
+    let year = digits(b, 0, 4)?
+    if b.len < 8 { return .None }
+    let gap = if b[4] == 45u8 { 1u64 } else { 0u64 }
+    let month = digits(b, 4 + gap, 2)?
+    if gap == 1 && (b.len < 10 || b[7] != 45u8) { return .None }
+    let day = digits(b, 6 + 2 * gap, 2)?
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) ?? return .None
+    let us = std.time.days_from_civil(date) * 86_400 * SECOND
+    let at = 8 + 2 * gap
+    if b.len == at { return .Some(Read { at: Moment { us, offset: 0 }, zoned: false }) }
+    // Any one character parts the date from the time.
+    at = at + 1
+    while at < b.len && b[at] >= 128u8 && b[at] < 192u8 { at = at + 1 }
+    let end = at
+    while end < b.len && b[end] != 43u8 && b[end] != 45u8 && b[end] != 90u8 && b[end] != 122u8 { end = end + 1 }
+    let time = clock(b[at..end])?
+    // 24:00 is the next midnight.
+    if time > 86_400 * SECOND { return .None }
+    us = us + time
+    if end == b.len { return .Some(Read { at: Moment { us, offset: 0 }, zoned: false }) }
+    if b[end] == 90u8 || b[end] == 122u8 {
+        if end + 1 != b.len { return .None }
+        return .Some(Read { at: Moment { us, offset: 0 }, zoned: true })
+    }
+    let off = clock(b[end + 1..b.len])? / SECOND
+    if off >= 86_400 { return .None }
+    if b[end] == 45u8 { off = -off }
+    .Some(Read { at: Moment { us: us - off * SECOND, offset: off }, zoned: true })
+}
+
+/// A moment that names its offset.
+pub fn parse(text: str) -> Option<Moment> {
+    let r = read(text)?
+    if r.zoned { .Some(r.at) } else { .None }
+}
+
+/// A member that is such a moment.
+pub fn at(v: std.json.Value, key: str) -> Option<Moment> { parse(helpers.json.str_at(v, key)?) }
+
+/// A value that must be such a moment.
+pub fn of(v: std.json.Value) -> Moment fails { helpers.json.Broken } {
+    parse(v.as_str() ?? "") ?? fail helpers.json.Broken { kind: "ValueError" }
+}
+pub fn need(v: std.json.Value, key: str) -> Moment fails { helpers.json.Broken } { of(helpers.json.need(v, key)?)? }
+
+/// The time of day it is written with.
+pub fn Moment.clock(m: Moment) -> str { std.time.format_civil(m.civil(), "%T") }
+pub fn Moment.day(m: Moment) -> str { std.time.format_civil(m.civil(), "%F") }
+
+/// The zone feeds are written in: a named one, or the machine's offset now, which is kept for every time shown.
+pub enum Zone { Named(time.TimeZone), Fixed(i64) }
+
+/// The zone $CALENDAR_SYNC_TZ names, or `now`'s own.
+pub fn Zone.pick(now: Moment) -> Zone needs { std.sys.Env, std.sys.Fs } {
+    let name = std.sys.Env.var("CALENDAR_SYNC_TZ").unwrap_or("")
+    if name == "" || !time.is_valid_zone_name(name) { return .Fixed(now.offset) }
+    let bytes = std.sys.Fs.read("/usr/share/zoneinfo/$name") ?? return .Fixed(now.offset)
+    let zone = time.TimeZone.parse(bytes) ?? return .Fixed(now.offset)
+    .Named(move zone)
+}
+
+/// The same moment in this zone.
+pub fn Zone.show(z: Zone, m: Moment) -> Moment {
+    let offset = match z {
+        .Named(zone) => zone.offset_at(floor_div(m.us, SECOND)).offset_secs.to_i64(),
+        .Fixed(seconds) => seconds,
+    }
+    Moment { us: m.us, offset }
+}
+
+/// A wall-clock time in this zone. In the hour that comes twice, the first; in the hour that never comes, as if the clock
+/// had not moved yet.
+pub fn Zone.place(z: Zone, wall_us: i64) -> Moment {
+    let offset = match z {
+        .Fixed(seconds) => seconds,
+        .Named(zone) => match zone.resolve_local(floor_div(wall_us, SECOND)) {
+            .Unique(info) => info.offset_secs.to_i64(),
+            .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64(),
+            .Gap { .. } => zone.offset_at(floor_div(wall_us, SECOND) - 86_400).offset_secs.to_i64(),
+        },
+    }
+    Moment { us: wall_us - offset * SECOND, offset }
+}

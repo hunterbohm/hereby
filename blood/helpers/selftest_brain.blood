@@ -1,0 +1,68 @@
+/// `selftest brain|command|job ROOT BOT URL`: the whiteboard process, one command from stdin, or one of their side jobs, for
+/// bench/brain.py. What they ask of the meeting bot is written to ROOT/asked.jsonl.
+namespace helpers.selftest
+
+fn log(root: str, key: str, value: std.json.Value) needs { std.sys.Fs } {
+    let o = helpers.json.Obj.new()
+    o.put(key, value.clone())
+    let _ = try helpers.files.append_line("$root/asked.jsonl", o.done())
+}
+
+layer Logged(root: str): helpers.brain.Call needs { std.sys.Fs } {
+    fn keep(n: i64) fails { helpers.brain.Unkept } {
+        log(root, "keep", helpers.json.number(n))
+        if n == 3 { fail helpers.brain.Unkept { why: "ServiceError: the bot drew no board" } }
+    }
+    fn say(text: str) -> bool { log(root, "say", helpers.json.text(text)); helpers.files.is_file("$root/chat-on") }
+    fn ask(text: str) -> str fails { helpers.brain.Trouble } {
+        log(root, "ask", helpers.json.text(text))
+        std.sys.Fs.read_text("$root/answer") ?? fail .Other { kind: "TimedOut", why: "Meeting model call failed" }
+    }
+}
+
+fn stdin() -> str needs { std.sys.Stdio } {
+    let all = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut all) ?? 0) > 0 { }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+fn command(root: str, bot_id: str, move room: helpers.brain.Room, model: helpers.brain.Model, words: Vec<str>, row: std.json.Value) -> std.json.Value
+    needs { helpers.brain.Call, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let last = helpers.json.at(row, "last")
+    let said = helpers.brain.Command {
+        text: helpers.dict.words_at(row, "text"), cmd: helpers.json.at(row, "cmd"), context: helpers.dict.words_at(row, "context"),
+        last: if last.is_null() { .None } else {
+            .Some(helpers.brain.Last { board: helpers.dict.int_at(last, "board"), blocks: [helpers.dict.words(b) for b in helpers.dict.items_at(last, "blocks")], text: helpers.dict.words_at(last, "text") })
+        },
+    }
+    let jobs = helpers.brain.Jobs.new(words)
+    let done = try helpers.brain.run_command(mut room, model, helpers.json.at(row, "state"), said, mut jobs)
+    jobs.leave()
+    match done {
+        .Ok(got) => got ?? .Null,
+        .Err(t) => { let o = helpers.json.Obj.new(); o.text("failed", t.describe()); o.done() },
+    }
+}
+
+fn whiteboard(args: Vec<str>) -> u8
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let (root, bot_id, url) = (args[1].clone(), args[2].clone(), args[3].clone())
+    let words: Vec<str> = ["selftest", "job", root.clone(), bot_id.clone(), url.clone()]
+    let model = helpers.brain.load_model(root)
+    let room = helpers.brain.Room.new(url, "T")
+    let said = ""
+    provide { Logged(root.clone()) } {
+        match args[0] {
+            "brain" => { let brain = helpers.brain.Brain.new(root, bot_id, room, model, words); said = helpers.json.text(brain.run()).encode() },
+            "job" => { let _ = try helpers.brain.do_job(root, bot_id, room, model, stdin()) },
+            // Commands, one a line, each answered with a line.
+            _ => for line in helpers.notes.lines(stdin()) {
+                said = "$said${command(root, bot_id, helpers.brain.Room.new(url, "T"), model, words, std.json.Value.parse(line) ?? .Null).encode()}\n"
+            },
+        }
+    }
+    let _ = try std.sys.Stdio.write_out(said)
+    0
+}

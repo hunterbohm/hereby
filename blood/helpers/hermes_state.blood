@@ -1,0 +1,68 @@
+/// What the panel shows about the notetaker for each calendar event, from the meeting bot's files. Reads only.
+namespace helpers.hermes_state
+
+const FAILURES_TOLD: f64 = 3.0
+
+pub fn off() -> std.json.Value { field("off", false, .Null) }
+
+pub fn field(state: str, chat: bool, error: std.json.Value) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("state", state)
+    o.put("chat", helpers.json.flag(chat))
+    o.put("error", error.clone())
+    o.done()
+}
+
+pub fn reason(error: str) -> str {
+    match error {
+        "denied" => "it was not let in, or it was removed from the call",
+        "waiting_room_timeout" => "nobody let it in within 10 minutes",
+        "bot_not_found" => "the bot service lost it",
+        "bot_restarted" => "the bot service restarted and lost the recording",
+        "bot_lost" => "the bot stopped unexpectedly, so the last few seconds may be missing",
+        "service_restart" => "the bot service restarted",
+        "browser_stuck" => "its browser stopped responding",
+        "bot_blocked" => "Zoom turned it away as a bot",
+        "bad_link" => "Zoom did not accept the meeting link or passcode",
+        "lost_call" => "it lost the call",
+        "notice_failed" => "it could not post its recording notice in the meeting chat",
+        "" => "no reason was given",
+        _ => error.clone(),
+    }
+}
+
+/// The meeting bot's folder.
+pub fn root() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("MEETING_BOT_ROOT").unwrap_or("")
+    helpers.settings.expand_home(if set == "" { "~/.local/state/meeting-bot" } else { set })
+}
+
+/// Event key to field, for every event the notetaker is on for. Empty when its files make no sense.
+pub fn all() -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let states = helpers.json.Obj.new()
+    let at = root()
+    let .Object { keys, values } = helpers.json.read("$at/optins.json") else { return states.done() }
+    for i in 0..keys.len() {
+        let entry = values.get(i).clone()
+        if !entry.is_object() { continue }
+        let chat = helpers.json.is_on(entry, "chat")
+        let record: std.json.Value = .Null
+        if helpers.json.is_on(entry, "bot_id") {
+            let id = helpers.json.str_at(entry, "bot_id") ?? ""
+            if !helpers.root.is_safe_key(id) { std.sys.Stdio.eprintln("hermes state unreadable: a bot id cannot be a file name"); return helpers.json.empty() }
+            record = helpers.json.read("$at/bots/$id.json")
+        }
+        if record.is_object() && record.len() > 0 {
+            if record.get_view("phase").is_none() { std.sys.Stdio.eprintln("hermes state unreadable: a bot has no phase"); return helpers.json.empty() }
+            let state = match helpers.json.str_at(record, "phase") ?? "" {
+                "joining" => "joining", "waiting_room" => "waiting_room", "in_call" => "in_call",
+                "ended" | "filed" => "done", "failed" => "failed", _ => "off",
+            }
+            states.put(keys.get(i), field(state, chat, if state == "failed" { helpers.json.text(reason(helpers.json.str_at(record, "error") ?? "")) } else { .Null }))
+        } else {
+            let failed = (helpers.json.at(entry, "failures").as_f64() ?? 0.0) >= FAILURES_TOLD
+            states.put(keys.get(i), field(if failed { "failed" } else { "scheduled" }, chat, if failed { helpers.json.at(entry, "error") } else { .Null }))
+        }
+    }
+    states.done()
+}

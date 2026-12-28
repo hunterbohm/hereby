@@ -76,7 +76,11 @@ class Room:
         self.seq = 0
 
     def _headers(self, extra=None):
-        self._token = self._token or self._key()
+        if not self._token:
+            try:
+                self._token = self._key()
+            except Exception as exc:
+                raise RoomError(str(exc)) from None
         return {'Authorization': 'Bearer ' + self._token, 'User-Agent': 'hermes-meeting-bot', **(extra or {})}
 
     def _path(self, what):

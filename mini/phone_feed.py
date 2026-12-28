@@ -11,7 +11,6 @@ import os
 import re
 import shlex
 import subprocess
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -90,13 +89,23 @@ class Found:
 
 
 def scan(root, now, vault, ledger, meetings=None):
-    """Every filed meeting note, except those of a forgotten capture."""
-    today, gone = now.date().isoformat(), forgotten_sids(root)
+    """Every filed meeting note, except those of a forgotten capture; and the keys of the notes that are there but could
+    not be read, or None when the folder could not be."""
+    today, gone = now.date().isoformat(), forgotten_sids(root, expired=False)
     filed = {Path(name).stem: note_id for note_id, name in ledger.filed.items() if isinstance(name, str)}
     reviewed = {Path(review['meeting']).stem: note_id for note_id, review in ledger.reviews.items()
                 if isinstance(review.get('meeting'), str)}
-    found = []
-    for meeting in any_answer.meetings(meetings or meetings_dir(vault), today):
+    folder, found, seen = Path(meetings or meetings_dir(vault)), [], set()
+
+    def read(path):
+        try:
+            text = path.read_text(encoding='utf-8')
+        except (OSError, ValueError):
+            return ''
+        seen.add(path.stem)
+        return text
+
+    for meeting in any_answer.meetings(folder, today, read):
         try:
             datetime.fromisoformat(meeting.date)
         except ValueError:
@@ -110,7 +119,12 @@ def scan(root, now, vault, ledger, meetings=None):
         if sid and sid in gone:
             continue
         found.append(Found(meeting, meeting_ref(meeting.path), sid, note_id or (sid and 'lm-' + sid)))
-    return found
+    try:
+        unread = {'meeting:' + meeting_ref(path) for path in folder.iterdir() if path.suffix == '.md'
+                  and path.stem not in seen and _sid_of(filed.get(path.stem) or reviewed.get(path.stem)) not in gone}
+    except OSError:
+        unread = None
+    return found, unread
 
 
 def _tasks(notes):
@@ -200,7 +214,7 @@ def meeting_record(item, sessions, ledger, tz):
 def build_meetings(root, now, vault, ledger, *, tz=None, found=None, all_history=False, meetings=None):
     """[("meeting:<ref>", record)] for filed meetings, newest first (last 30 days by default; all on backfill)."""
     root, tz = Path(root), tz or now.tzinfo
-    found = scan(root, now, vault, ledger, meetings) if found is None else found
+    found = scan(root, now, vault, ledger, meetings)[0] if found is None else found
     if all_history:
         chosen = found
     else:
@@ -243,49 +257,65 @@ def push_argv(command=None):
 
 
 def push(records, argv):
-    """Hand records to `hereby phone push` (argv) in a private temp file; True when it exits 0."""
-    fd, name = tempfile.mkstemp(prefix='hereby-phone-', suffix='.jsonl')
+    """Hand records to `hereby phone push` (argv) through /dev/stdin, so that a killed run leaves no meeting text in a
+    file. Returns the keys that landed: every key when it exits 0, else those it printed (one `key<TAB>id<TAB>seq` line
+    per stored record) before it failed or ran out of time."""
+    keys = {key for key, _ in records}
+    text = ''.join(json.dumps({'key': key, 'body': record}, ensure_ascii=False) + '\n' for key, record in records)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            for key, record in records:
-                stream.write(json.dumps({'key': key, 'body': record}, ensure_ascii=False) + '\n')
-        try:
-            result = subprocess.run([*argv, name], capture_output=True, timeout=PUSH_S)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return result.returncode == 0
-    finally:
-        Path(name).unlink(missing_ok=True)
+        result = subprocess.run([*argv, '/dev/stdin'], input=text.encode(), capture_output=True, timeout=PUSH_S)
+    except subprocess.TimeoutExpired as error:
+        printed = error.stdout or b''
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    else:
+        if result.returncode == 0:
+            return keys
+        printed = result.stdout
+    lines = printed.decode('utf-8', 'replace').splitlines()
+    return keys & {line.split('\t')[0] for line in lines if '\t' in line}
 
 
 def sync(root=None, now=None, *, vault=None, processing=None, calendar=None, backfill=False, command=None):
-    """Push what changed since the last good push. With backfill, push everything again. Returns a summary."""
+    """Push what changed since each record last landed. With backfill, push everything again. Returns a summary."""
     root, now = Path(root or root_path()), now or now_local()
     argv = push_argv(command)
     state, cal, vault, meetings, tz = load_sources(now, processing=processing, calendar=calendar, vault=vault)
     ledger = Ledger(state)
     with locked(root / 'phone' / '.lock'):
         known = _pushed(root)
-        found = scan(root, now, vault, ledger, meetings)
+        found, unread = scan(root, now, vault, ledger, meetings)
         wanted = [(FEED, build_feed(root, now, vault, cal)),
-                  *build_meetings(root, now, vault, ledger, tz=tz, found=found, all_history=backfill)]
-        alive = {FEED} | {i.key for i in found}
+                  *build_meetings(root, now, vault, ledger, tz=tz, found=found, all_history=backfill or '' in known.values())]
+        # A note that could not be read is not a note that was removed, so the phone keeps what it has.
+        alive = {FEED} | {i.key for i in found} | (set(known) if unread is None else unread)
         wanted += [(key, gone_record(key)) for key in sorted(known) if key.startswith('meeting:') and key not in alive]
-        hashes = {} if backfill else dict(known)
-        todo = [(key, record) for key, record in wanted if hashes.get(key) != fingerprint(record)]
+        # '' = still to be resent: a cut resend goes on in the next run, all history included, and forgets no removal.
+        hashes = dict.fromkeys([*known, *(key for key, _ in wanted)], '') if backfill else dict(known)
+        if backfill:
+            _save(root, hashes)
+        # The marks went with an expired session, so the phone keeps the record that still has them.
+        ended = forgotten_sids(root)
+        whole = {i.key for i in found if i.sid and hashes.get(i.key)
+                 and (i.sid in ended or not (root / 'sessions' / i.sid).is_dir())}
+        todo = [(key, record) for key, record in wanted if key not in whole and hashes.get(key) != fingerprint(record)]
         done = 0
         for index in range(0, len(todo), BATCH):
             batch = todo[index:index + BATCH]
-            if not push(batch, argv):
-                return {'ok': False, 'pushed': done, 'pending': len(todo) - done}
+            landed = push(batch, argv)
             for key, record in batch:
+                if key not in landed:
+                    continue
                 if record['type'] == 'gone':
                     hashes.pop(key, None)
                 else:
                     hashes[key] = fingerprint(record)
-            _save(root, hashes)
-            done += len(batch)
-        return {'ok': True, 'pushed': done, 'pending': 0}
+            if landed:
+                _save(root, hashes)
+            done += len(landed)
+            if len(landed) < len(batch):
+                return {'ok': False, 'pushed': done, 'pending': len(todo) - done}
+        return {'ok': unread is not None or set(known) <= {FEED}, 'pushed': done, 'pending': 0}
 
 
 def main(argv=None):

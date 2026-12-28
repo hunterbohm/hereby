@@ -1,0 +1,247 @@
+/// The numbers said in a call or written in a brief, in digits or in words, kept exactly: which of them may be the same
+/// number said short ("42 5" for 42,500), and the notes about that which the model reads.
+namespace helpers.numbers
+
+/// A number as Python's `Decimal` holds it: whole digits without zeros in front, and the power of ten they are times.
+pub struct Exact { digits: str, power: i64 }
+
+/// The most digits Python's arithmetic keeps.
+const PRECISION: u64 = 28
+
+fn zeros(n: u64) -> str { std.text.join(["0" for _ in 0..n], "") }
+fn without_zeros_ahead(s: str) -> str {
+    let at = 0u64
+    while at < s.len() && s.byte(at) == 48u8 { at = at + 1 }
+    if at == s.len() { "0" } else { s[at..s.len()].clone() }
+}
+
+/// Digits with at most one `.` in them.
+fn Exact.read(s: str) -> Exact {
+    let dot = std.text.find(s, ".") ?? s.len()
+    let whole = std.text.replace(s, ".", "")
+    Exact { digits: without_zeros_ahead(whole), power: dot.to_i64() - whole.len().to_i64() }
+}
+
+/// The digits before zeros at their end, and the power of ten that leaves. The same for any two that are equal.
+fn Exact.bare(a: Exact) -> (str, i64) {
+    if a.digits == "0" { return ("0", 0) }
+    let end = a.digits.len()
+    while a.digits.byte(end - 1) == 48u8 { end = end - 1 }
+    (a.digits[0..end].clone(), a.power + (a.digits.len() - end).to_i64())
+}
+fn Exact.is(a: Exact, b: Exact) -> bool { a.bare() == b.bare() }
+fn Exact.is_zero(a: Exact) -> bool { a.digits == "0" }
+
+/// Rounded to the digits Python keeps, a half to the even digit. `more` says that something not here was left over.
+fn rounded(digits: str, power: i64, more: bool) -> Exact {
+    if digits.len() <= PRECISION { return Exact { digits: digits.clone(), power } }
+    let kept = digits[0..PRECISION].clone()
+    let rest = digits[PRECISION..digits.len()].clone()
+    let half = "5${zeros(rest.len() - 1)}"
+    let odd = (kept.byte(PRECISION - 1) - 48u8) % 2u8 == 1u8
+    let past = power + rest.len().to_i64()
+    if rest < half || (rest == half && !more && !odd) { return Exact { digits: kept, power: past } }
+    let up = std.bigint.BigInt.add(std.bigint.BigInt.parse(kept) ?? std.bigint.BigInt.zero(), std.bigint.BigInt.one()).to_str()
+    if up.len() > PRECISION { Exact { digits: up[0..PRECISION].clone(), power: past + 1 } } else { Exact { digits: up, power: past } }
+}
+
+/// Times a thousand or a million, given as its zeros.
+fn Exact.times(a: Exact, noughts: u64) -> Exact {
+    if a.is_zero() { a.clone() } else { rounded("${a.digits}${zeros(noughts)}", a.power, false) }
+}
+
+/// Every digit in front of and behind the point, without zeros ahead.
+fn Exact.plain(a: Exact) -> str { if a.is_zero() || a.power <= 0 { a.digits.clone() } else { "${a.digits}${zeros(a.power.to_u64())}" } }
+
+fn Exact.is_small(a: Exact) -> bool { a.digits.len() <= 13 && a.power >= -13 && a.power <= 0 }
+
+/// Whether the larger is the smaller with noughts added. Neither is zero.
+fn is_ten_times(a: Exact, b: Exact) -> bool fails { helpers.json.Broken } {
+    // With this few digits the quotient is never rounded to a power of ten that it is not.
+    if a.is_small() && b.is_small() { return a.bare().0 == b.bare().0 }
+    let one = quotient(a, b)
+    let (top, under) = if one.digits.len().to_i64() + one.power < 1 { (b.clone(), a.clone()) } else { (a.clone(), b.clone()) }
+    let q = quotient(top, under)
+    // Python's `%` refuses a quotient of more digits than it keeps.
+    if q.digits.len().to_i64() + q.power > PRECISION.to_i64() + 1 { fail helpers.json.Broken { kind: "InvalidOperation" } }
+    q.bare().0 == "1"
+}
+
+fn quotient(a: Exact, b: Exact) -> Exact {
+    let zero = std.bigint.BigInt.zero()
+    let shift = b.digits.len() + PRECISION + 1
+    let (q, left) = std.bigint.BigInt.div_rem(std.bigint.BigInt.parse("${a.digits}${zeros(shift)}") ?? zero, std.bigint.BigInt.parse(b.digits) ?? zero) ?? return Exact { digits: "0", power: 0 }
+    rounded(q.to_str(), a.power - b.power - shift.to_i64(), !left.is_zero())
+}
+
+pub struct Number { pub raw: str, pub value: Exact, pub digits: str, pub unit: str, pub start: u64, pub end: u64, pub shorthand: bool }
+
+const SMALL: str = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+const TENS: str = "twenty thirty forty fifty sixty seventy eighty ninety"
+const UNIT: str = "%|percent\\b|dollars?\\b|pounds?\\b|euros?\\b"
+
+/// Finds numbers. Made once for a run.
+pub struct Finder {
+    number: helpers.pattern.Pattern,
+    money: helpers.pattern.Pattern,
+    joined: helpers.pattern.Pattern,
+    apart: helpers.pattern.Pattern,
+    separate: helpers.pattern.Pattern,
+    numeric: helpers.pattern.Pattern,
+    short: helpers.pattern.Pattern,
+    dollars: helpers.pattern.Pattern,
+    pounds: helpers.pattern.Pattern,
+    euros: helpers.pattern.Pattern,
+    small: Vec<str>,
+    tens: Vec<str>,
+}
+
+pub fn Finder.new() -> Finder {
+    let small = std.text.split(SMALL, " ")
+    let tens = std.text.split(TENS, " ")
+    let word = "(?:(?P<tens>${std.text.join(tens, "|")})(?:[- ](?P<ones>${std.text.join(small.slice(1, 10), "|")}))?|(?P<small>${std.text.join(small, "|")}))(?:\\s+(?P<scale>hundred|thousand|million))?\\b(?P<unit>\\s*(?:$UNIT))?"
+    // "a hundred and five" is one number, "one hundred and two hundred" is two.
+    let hundreds = "(?:(?P<hundreds>a|${std.text.join(small.slice(1, 20), "|")})\\s+hundred\\s+(?:and\\s+)?(?!(?:[\\w-]+\\s+){1,2}hundred\\b))?"
+    Finder {
+        number: helpers.pattern.of("(?<![\\w])(?:[$$£€]\\s*)?(?:\\d{1,3}(?:,\\d{3})+|\\d{2}[- ]\\d(?!\\d)|\\d+)(?:\\.\\d+)?\\s*(?:[kKmM]\\b|$UNIT)?", ""),
+        money: helpers.pattern.of("budget|price|pricing|cost|amount|money|dollar|fund|phase|fee|pay|paid|revenue", "i"),
+        joined: helpers.pattern.of("\\b$hundreds$word", "i"),
+        // "between about one hundred and five thousand" is two as well, so nothing is joined in the words after these.
+        apart: helpers.pattern.of("\\b(?:between|both)\\b[^.,;:?!]*", "i"),
+        separate: helpers.pattern.of("\\b$word", "i"),
+        numeric: helpers.pattern.of("\\d[\\d,. -]*", ""),
+        short: helpers.pattern.of("\\d{2}[-. ]\\d", ""),
+        dollars: helpers.pattern.of("dollars?\\b", "i"),
+        pounds: helpers.pattern.of("pounds?\\b", "i"),
+        euros: helpers.pattern.of("euros?\\b", "i"),
+        small, tens,
+    }
+}
+
+/// The match and the 35 characters on either side of it.
+fn around(text: str, start: u64, end: u64) -> str {
+    let (from, to) = (start, end)
+    for _ in 0..35 { if from > 0 { from = std.text.char_start_before(text, from) }; if to < text.len() { to = to + std.text.decode_char(text, to).len } }
+    text[from..to].clone()
+}
+
+fn trim_end(s: str) -> str { let t = helpers.notes.strip("x$s"); t[1..t.len()].clone() }
+
+fn Finder.unit(f: Finder, raw: str, context: str, suffix: bool) -> str {
+    if raw.contains("%") || std.text.lower(raw).contains("percent") { return "percent" }
+    if raw.contains("$$") || f.dollars.is_in(raw) { return "USD" }
+    if raw.contains("£") || f.pounds.is_in(raw) { return "GBP" }
+    if raw.contains("€") || f.euros.is_in(raw) { return "EUR" }
+    if f.money.is_in(context) || suffix { "money" } else { "number" }
+}
+
+fn place(words: Vec<str>, word: str) -> u64 { for i in 0..words.len() { if words[i] == word { return i } }; 0 }
+
+fn said(by: helpers.pattern.Pattern, m: helpers.pattern.Found, text: str, name: str) -> str { std.text.lower(by.named(m, text, name) ?? "") }
+
+fn Finder.in_words(f: Finder, text: str) -> Vec<Number> {
+    let found: Vec<(helpers.pattern.Found, bool)> = []
+    let from = 0u64
+    for apart in f.apart.all(text) {
+        for m in f.joined.all_in(text, from, apart.start()) { found.push((m.clone(), true)) }
+        for m in f.separate.all_in(text, apart.start(), apart.end()) { found.push((m.clone(), false)) }
+        from = apart.end()
+    }
+    for m in f.joined.all_in(text, from, text.len()) { found.push((m.clone(), true)) }
+    let out: Vec<Number> = []
+    for (m, joined) in found {
+        let by = if joined { f.joined } else { f.separate }
+        let (small, hundreds, scale) = (said(by, m, text, "small"), said(by, m, text, "hundreds"), said(by, m, text, "scale"))
+        if small == "one" && hundreds == "" && scale == "" && said(by, m, text, "unit") == "" { continue }
+        let tens = said(by, m, text, "tens")
+        let value = (if tens == "" { 0 } else { place(f.tens, tens) * 10 + 20 }) + place(f.small, said(by, m, text, "ones")) + place(f.small, small)
+            + 100 * (if hundreds == "a" { 1 } else { place(f.small, hundreds) })
+        value = value * (match scale { "hundred" => 100u64, "thousand" => 1000, "million" => 1_000_000, _ => 1 })
+        let raw = trim_end(m.text(text))
+        let end = m.start() + raw.len()
+        let unit = f.unit(raw, around(text, m.start(), end), false)
+        out.push(Number { raw, value: Exact { digits: "$value", power: 0 }, digits: "$value", unit, start: m.start(), end, shorthand: false })
+    }
+    move out
+}
+
+/// The numbers in a text, in order.
+pub fn Finder.all(f: Finder, text: str) -> Vec<Number> {
+    let out = f.in_words(text)
+    for m in f.number.all(text) {
+        let raw = trim_end(m.text(text))
+        let end = m.start() + raw.len()
+        let numeric = helpers.notes.strip(if f.numeric.find(raw) is .Some(n) { n.text(raw) } else { "" })
+        let short = f.short.covers(numeric).is_some()
+        let value = Exact.read(std.text.replace(std.text.replace(std.text.replace(numeric, ",", ""), "-", ""), " ", ""))
+        let last = raw.byte(raw.len() - 1)
+        let thousand = last == 107u8 || last == 75u8
+        let million = last == 109u8 || last == 77u8
+        if thousand { value = value.times(3) } else if million { value = value.times(6) }
+        let context = around(text, m.start(), end)
+        let unit = f.unit(raw, context, thousand || million)
+        let digits = value.plain()
+        let shorthand = short && (f.money.is_in(context) || !(unit == "number" || unit == "percent"))
+        out.push(Number { raw, value, digits, unit, start: m.start(), end, shorthand })
+    }
+    out.sort_by { (a: Number, b: Number) -> Ordering => a.start.cmp(b.start) }
+    move out
+}
+
+/// Whether one may be the other said short.
+pub fn is_short_for(a: Number, b: Number) -> bool fails { helpers.json.Broken } {
+    if a.value.is(b.value) { return false }
+    let (short, long) = if b.digits.len() < a.digits.len() { (b.digits.clone(), a.digits.clone()) } else { (a.digits.clone(), b.digits.clone()) }
+    let inside = short.len() >= 2 && long.contains(short)
+    if a.value.is_zero() || b.value.is_zero() { return inside }
+    let tens = is_ten_times(a.value, b.value)?
+    inside || tens
+}
+
+pub fn is_same_unit(a: Number, b: Number) -> bool {
+    a.unit == b.unit || ((a.unit == "money" || a.unit == "USD") && (b.unit == "money" || b.unit == "USD"))
+}
+
+pub fn is_among(n: Number, others: Vec<Number>) -> bool { for o in others { if o.value.is(n.value) { return true } }; false }
+
+/// The numbers that are in only one of two texts, each with those of the other that count the same thing.
+pub fn differing(now: Vec<Number>, before: Vec<Number>) -> Vec<(Number, Number)> {
+    let out: Vec<(Number, Number)> = []
+    for a in now {
+        if is_among(a, before) { continue }
+        for b in before { if !is_among(b, now) && is_same_unit(a, b) { out.push((a.clone(), b.clone())) } }
+    }
+    move out
+}
+
+/// A text that a part's numbers are held against.
+pub struct Reference { text: str, name: str, numbers: Vec<Number> }
+pub fn Finder.reference(f: Finder, text: str, name: str) -> Reference { Reference { text: text.clone(), name: name.clone(), numbers: f.all(text) } }
+
+/// The text with a note after each number that may have been said short, or is still being transcribed.
+pub fn Finder.annotate(f: Finder, text: str, references: Vec<Reference>, partial: bool) -> str fails { helpers.json.Broken } {
+    let own = f.all(text)
+    let notes: Vec<str> = ["" for _ in own]
+    for r in references {
+        if own.len() == 0 || r.text == text { continue }
+        for i in 0..own.len() {
+            if is_among(own[i], r.numbers) { continue }
+            for b in r.numbers {
+                if !is_same_unit(own[i], b) || is_among(b, own) { continue }
+                if is_short_for(own[i], b)? && notes[i] == "" { notes[i] = " [as transcribed; may be spoken shorthand for ${b.raw} (${r.name})]" }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let from = 0u64
+    for i in 0..own.len() {
+        // A number inside one that was found ahead of it is written out again, as the texts have always read.
+        if own[i].start > from { out.push_str(text[from..own[i].start]) }
+        out.push_str(own[i].raw)
+        if partial { out.push_str("⟨unconfirmed⟩") }
+        out.push_str(if notes[i] == "" && own[i].shorthand { " [as transcribed; possibly shorthand]" } else { notes[i] })
+        from = own[i].end
+    }
+    out.push_str(text[from..text.len()])
+    out.to_str() ?? ""
+}

@@ -1,0 +1,232 @@
+/// JSON as the Mac and the iPhone have always got it: spaces after `,` and `:`, and text as it is.
+namespace helpers.json
+
+/// An object being built, in the order its members are put.
+pub struct Obj { priv keys: buf<str>, priv values: buf<std.json.Value> }
+
+pub fn Obj.new() -> Obj { Obj { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+/// Sets a member. One that is there keeps its place.
+pub fn Obj.put(mut o: Obj, key: str, move value: std.json.Value) {
+    for i in 0..o.keys.len() { if o.keys.get(i) == key { o.values.set(i, move value); return } }
+    o.keys.push(key.clone())
+    o.values.push(move value)
+}
+
+/// Goes on from an object that is there, or from an empty one.
+pub fn Obj.of(v: std.json.Value) -> Obj {
+    let o = Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.put(keys.get(i), values.get(i).clone()) } }
+    move o
+}
+pub fn Obj.has(o: Obj, key: str) -> bool { for i in 0..o.keys.len() { if o.keys.get(i) == key { return true } }; false }
+
+/// The object without some of its members.
+pub fn Obj.but(v: std.json.Value, gone: Vec<str>) -> Obj {
+    let o = Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if !gone.contains(keys.get(i)) { o.put(keys.get(i), values.get(i).clone()) } } }
+    move o
+}
+
+pub fn Obj.text(mut o: Obj, key: str, value: str) { o.put(key, helpers.json.text(value)) }
+pub fn Obj.done(move o: Obj) -> std.json.Value {
+    let Obj { keys, values } = move o
+    .Object { keys: move keys, values: move values }
+}
+
+pub fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+pub fn flag(value: bool) -> std.json.Value { .Bool { value } }
+pub fn number(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+/// The text, or null.
+pub fn maybe(value: Option<str>) -> std.json.Value { if value is .Some(s) { text(s) } else { .Null } }
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: move out }
+}
+pub fn texts(items: Vec<str>) -> std.json.Value { list([text(i) for i in items]) }
+pub fn empty() -> std.json.Value { Obj.new().done() }
+
+/// A member that is text.
+pub fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(m) { m.as_str() } else { .None }
+}
+
+/// What Python would have stopped at in a file or an answer that does not hold what it should, by its exception's name.
+@derive(std.Eq)
+pub struct Broken { pub kind: str }
+
+/// A member that must be there.
+pub fn need(v: std.json.Value, key: str) -> std.json.Value fails { Broken } {
+    if !v.is_object() { fail Broken { kind: "TypeError" } }
+    v.get(key) ?? fail Broken { kind: "KeyError" }
+}
+pub fn need_str(v: std.json.Value, key: str) -> str fails { Broken } {
+    need(v, key)?.as_str() ?? fail Broken { kind: "TypeError" }
+}
+/// The items of a list.
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> fails { Broken } {
+    let .List { items } = v else { fail Broken { kind: "TypeError" } }
+    [items.get(i).clone() for i in 0..items.len()]
+}
+/// `v.get(key)`, which only an object has.
+pub fn seek(v: std.json.Value, key: str) -> std.json.Value fails { Broken } {
+    if v.is_object() { at(v, key) } else { fail Broken { kind: "AttributeError" } }
+}
+
+/// The same object with a member set. One that is there keeps its place.
+pub fn with(v: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let o = Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.put(keys.get(i), values.get(i).clone()) } }
+    o.put(key, move value)
+    o.done()
+}
+
+/// A member's copy; null when there is none.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+/// Whether Python would take the value for true.
+pub fn is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => (v.as_f64() ?? 1.0) != 0.0,
+        .Str { value } => value != "",
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+/// Whether the member is there and true.
+pub fn is_on(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(m) { is_truthy(m) } else { false } }
+
+/// The file's value, or null when it cannot be read.
+pub fn read(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .Null
+    std.json.Value.parse_bytes(bytes) ?? .Null
+}
+
+/// Every whole line that is an object. What follows the last line end is still being written.
+pub fn read_lines(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let rows: Vec<std.json.Value> = []
+    let bytes = std.sys.Fs.read(path) ?? return move rows
+    let from = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] != 10u8 { continue }
+        let row = std.json.Value.parse_bytes(bytes.view_of()[from..i]) ?? .Null
+        if row.is_object() { rows.push(move row) }
+        from = i + 1
+    }
+    move rows
+}
+
+/// Python's `json.dumps(v, ensure_ascii=False)`.
+pub fn encode(v: std.json.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put(mut out, v, false, false)
+    move out
+}
+
+/// Python's `json.dumps(v)`: what is not ASCII is escaped.
+pub fn ascii(v: std.json.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put(mut out, v, true, false)
+    move out
+}
+
+/// Python's `json.dumps(v, sort_keys=True)`, where what is not ASCII is escaped only with `ascii`.
+pub fn sorted(v: std.json.Value, ascii: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put(mut out, v, ascii, true)
+    move out
+}
+
+/// `str(v)` for a value that is no list or object, and those as JSON.
+pub fn python(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        _ => encode(v).to_str() ?? "",
+    }
+}
+
+/// A number as Python writes it back: a whole one as it is, any other as the shortest text that reads as the same.
+fn number_text(text: str) -> str {
+    if !(text.contains(".") || text.contains("e") || text.contains("E")) { return if text == "-0" { "0" } else { text.clone() } }
+    let out = ""
+    std.text.push_f64_shortest(mut out, std.num.parse_f64(text) ?? return text.clone())
+    let at = std.text.find(out, "e") ?? return out
+    // Python has a sign and two digits at least.
+    let power = out[at + 1..out.len()].clone()
+    let sign = if power.starts_with("-") { "-" } else { "+" }
+    let digits = if sign == "-" { power[1..power.len()].clone() } else { power }
+    "${out[0..at]}e$sign${if digits.len() < 2 { "0" } else { "" }}$digits"
+}
+
+fn put_escape(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_str(std.enc.hex_str([(unit / 256).to_u8(), (unit % 256).to_u8()]))
+}
+
+fn put_text(mut out: std.bytes.Bytes, s: str, ascii: bool) {
+    out.push_byte(34u8)
+    let b: [u8] = s
+    let from = 0u64
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        let plain = c >= 32u8 && c != 34u8 && c != 92u8 && !(ascii && c >= 127u8)
+        if plain { i = i + 1; continue }
+        out.push_bytes(b[from..i])
+        let width = 1u64
+        match c {
+            34u8 => out.push_str("\\\""),
+            92u8 => out.push_str("\\\\"),
+            10u8 => out.push_str("\\n"),
+            13u8 => out.push_str("\\r"),
+            9u8 => out.push_str("\\t"),
+            8u8 => out.push_str("\\b"),
+            12u8 => out.push_str("\\f"),
+            _ => {
+                let d = std.text.decode_char(s, i)
+                width = d.len
+                if d.c >= 0x10000 {
+                    put_escape(mut out, 0xd800 + (d.c - 0x10000) / 1024)
+                    put_escape(mut out, 0xdc00 + (d.c - 0x10000) % 1024)
+                } else { put_escape(mut out, d.c) }
+            },
+        }
+        i = i + width
+        from = i
+    }
+    out.push_bytes(b[from..b.len])
+    out.push_byte(34u8)
+}
+
+fn put(mut out: std.bytes.Bytes, v: std.json.Value, ascii: bool, by_name: bool) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(number_text(value.text)),
+        .Str { value } => put_text(mut out, value, ascii),
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0..items.len() { if i > 0 { out.push_str(", ") }; put(mut out, items.get(i), ascii, by_name) }
+            out.push_byte(93u8)
+        },
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            let order: Vec<u64> = if by_name { [i for i in 0..keys.len()] } else { [] }
+            order.sort_by { (a: u64, b: u64) -> Ordering => keys.get(a).cmp(keys.get(b)) }
+            for k in 0..keys.len() {
+                let i = if by_name { order[k] } else { k }
+                if k > 0 { out.push_str(", ") }
+                put_text(mut out, keys.get(i), ascii)
+                out.push_str(": ")
+                put(mut out, values.get(i), ascii, by_name)
+            }
+            out.push_byte(125u8)
+        },
+    }
+}

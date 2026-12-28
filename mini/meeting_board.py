@@ -1360,10 +1360,10 @@ and colors, and move as little as you can to make room. Then check the picture a
 missing or goes to the wrong box is drawn right. To mark a link, draw that arrow again as one whole path from box to \
 box in its own color (dashed if asked); its words sit beside it on the small white rect, clear of every box."""
 
-# Measured 2026-11-22: see SKETCH_MODEL in board_brain.py.
+# Measured 2026-11-22 (Opus on 5.5): see SKETCH_MODEL in board_brain.py.
 SKETCH_SETTINGS = {'claude-haiku-5-5': {'thinking': {'type': 'disabled'}},
                    'claude-sonnet-5-5': {'thinking': {'type': 'between_tools'}},
-                   'claude-opus-5-5': {'output_config': {'effort': 'low'}}}
+                   'claude-opus-5-6': {'output_config': {'effort': 'low'}}}
 
 
 def sketch_request(title, brief, model, previous=None, shows=None, max_tokens=6000):

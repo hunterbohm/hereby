@@ -1,0 +1,503 @@
+/// The calls the notetaker is asked into: the calendar calls the user picks in the panel, the ones joined by link, and the
+/// start of each one's bot.
+namespace helpers.bot_schedule
+
+/// A calendar call's bot is sent this long before the start: it takes about 40 seconds to reach the waiting room (a
+/// rehearsal call, 2026-11-21), so it is waiting there when the call starts.
+pub const LEAD_S: i64 = 120
+/// Opt-ins are kept this long after their call.
+const KEEP_S: i64 = 36 * 3600
+const CALENDAR_RECHECK_S: i64 = 180
+const RECHECK_REACH_S: i64 = 24 * 3600
+const START_FAILURES_TOLD: i64 = 3
+
+const MEET: str = "^https://meet\\.google\\.com/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:[/?#]\\S*)?$$"
+/// A Zoom link on zoom.us or a company subdomain of it, with the meeting number after /j/ (or /w/ for webinars).
+const ZOOM: str = "^https://(?:[a-z0-9-]+\\.)*zoom\\.us/[jw]/(\\d{9,12})(?:[/?#]\\S*)?$$"
+
+pub fn is_zoom(url: str) -> bool { helpers.pattern.of(ZOOM, "i").starts(url).is_some() }
+/// Google Meet and Zoom calls; Teams and the rest are not supported yet.
+pub fn can_join(url: str) -> bool { helpers.pattern.of(MEET, "").starts(url).is_some() || is_zoom(url) }
+
+/// What identifies a call across its links: Meet's code, or Zoom's meeting number on any subdomain.
+fn meeting_code(url: str) -> str {
+    let meet = helpers.pattern.of(MEET, "")
+    if meet.starts(url) is .Some(f) { return f.get(url, 1) ?? url.clone() }
+    let zoom = helpers.pattern.of(ZOOM, "i")
+    if zoom.starts(url) is .Some(f) { return f.get(url, 1) ?? url.clone() }
+    url.clone()
+}
+
+/// `10:30 AM`.
+pub fn hour(at: helpers.moment.Moment) -> str {
+    let time = at.civil().time
+    let of_day = time.hour.to_u64()
+    let minute = "${time.minute.to_u64() + 100}"
+    "${(of_day + 11) % 12 + 1}:${minute[1..3]} ${if of_day < 12 { "AM" } else { "PM" }}"
+}
+
+/// `10:30 AM`, with the day when it is not today.
+fn clock(at: helpers.moment.Moment) -> str needs { std.sys.Clock } {
+    let here = helpers.moment.Moment { us: at.us, offset: std.sys.Clock.zone_offset(std.time.Timestamp { ns: at.us * 1000 }) ?? 0 }
+    let today = std.time.format_civil(helpers.moment.now().civil(), "%F")
+    if std.time.format_civil(here.civil(), "%F") == today { hour(here) } else { "${std.time.format_civil(here.civil(), "%a")} ${hour(here)}" }
+}
+
+/// Why a call failed, in words the user reads.
+pub fn reason(error: str) -> str { helpers.hermes_state.reason(error) }
+
+/// The panel's `hermes` field for an opt-in and its bot's record, if any.
+pub fn hermes_field(entry: std.json.Value, record: std.json.Value) -> std.json.Value {
+    let chat = helpers.json.is_on(entry, "chat")
+    if record.is_null() {
+        let failed = helpers.dict.int_at(entry, "failures") >= START_FAILURES_TOLD
+        return helpers.hermes_state.field(if failed { "failed" } else { "scheduled" }, chat, if failed { helpers.json.at(entry, "error") } else { .Null })
+    }
+    let state = match helpers.bot_store.phase(record) {
+        "joining" => "joining", "waiting_room" => "waiting_room", "in_call" => "in_call",
+        "ended" | "filed" => "done", "failed" => "failed", _ => "off",
+    }
+    helpers.hermes_state.field(state, chat, if state == "failed" { helpers.json.text(reason(helpers.dict.words_at(record, "error"))) } else { .Null })
+}
+
+fn answer(key: str, hermes: std.json.Value) -> std.json.Value {
+    let o = helpers.json.Obj.new()
+    o.text("key", key)
+    o.put("hermes", hermes.clone())
+    o.done()
+}
+
+/// What the panel is told about an event.
+fn view_of(store: helpers.bot_store.Store, optins: std.json.Value, key: str) -> std.json.Value needs { std.sys.Fs } {
+    let entry = helpers.json.at(optins, key)
+    if !helpers.json.is_truthy(entry) { return answer(key, helpers.hermes_state.off()) }
+    answer(key, hermes_field(entry, store.bot_of(entry)))
+}
+
+/// The key of the opt-in that `ident`, an event's key or its calendar id, is for.
+pub fn find_entry(optins: std.json.Value, ident: str) -> Option<str> {
+    if helpers.dict.has(optins, ident) { return .Some(ident.clone()) }
+    for key in helpers.dict.keys_of(optins) {
+        let id = helpers.dict.words_at(helpers.json.at(optins, key), "event_id")
+        if id != "" && id == ident { return .Some(key.clone()) }
+    }
+    .None
+}
+
+fn needed(v: std.json.Value, key: str) -> std.json.Value fails { helpers.bot_store.Trouble } {
+    v.get(key) ?? fail helpers.bot_store.other("KeyError: '$key'")
+}
+
+/// The upcoming event the panel was shown, from schedule.json. The panel's commands stay off the network.
+fn find_event(ident: str) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let now = helpers.moment.now()
+    for event in helpers.status.schedule_events(helpers.bot_store.meetings_root()?) {
+        let is_it = helpers.json.str_at(event, "key") == .Some(ident.clone()) || helpers.json.str_at(event, "event_id") == .Some(ident.clone())
+        if is_it && helpers.moment.at(event, "end") is .Some(end) && end.us > now.us { return event.clone() }
+    }
+    fail helpers.bot_store.failure("No upcoming calendar event $ident.")
+}
+
+/// An opt-in keeps its own copy of the event, so its bot can be started without the calendar.
+fn new_entry(event: std.json.Value, chat: bool, opted_at: str) -> std.json.Value fails { helpers.bot_store.Trouble } {
+    let o = helpers.json.Obj.new()
+    o.put("chat", helpers.json.flag(chat))
+    o.put("event_id", helpers.json.at(event, "event_id"))
+    o.put("title", helpers.json.at(event, "title"))
+    for key in ["start", "end", "meeting_url"] { o.put(key, needed(event, key)?) }
+    o.put("bot_id", .Null)
+    o.text("opted_at", opted_at)
+    o.put("failures", helpers.json.number(0))
+    o.put("error", .Null)
+    o.done()
+}
+
+/// `optin`: records the choice and returns. The follower starts the bot, LEAD_S before the call or at once if it has begun.
+pub fn optin(store: helpers.bot_store.Store, ident: str) -> std.json.Value needs { helpers.child.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process } fails { helpers.bot_store.Trouble } {
+    let shown: std.json.Value = .Null
+    {
+        let held = store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let optins = store.optins()
+        if find_entry(optins, ident) is .Some(key) {
+            let entry = helpers.json.at(optins, key)
+            let record = store.bot_of(entry)
+            // A bot that failed may be sent again while its call is still on.
+            let again = !record.is_null() && helpers.bot_store.phase(record) == "failed" && helpers.bot_store.moment(entry, "end")?.us > helpers.moment.now().us
+            if !again { return view_of(store, optins, key) }
+            helpers.dict.drop(mut optins, key)
+        }
+        let event = find_event(ident)?
+        if !can_join(helpers.dict.words_at(event, "meeting_url")) {
+            let title = helpers.dict.words_at(event, "title")
+            fail helpers.bot_store.failure("${if title == "" { "That call" } else { title }} has no Google Meet or Zoom link.")
+        }
+        let key = helpers.dict.words(needed(event, "key")?)
+        helpers.dict.set(mut optins, key, new_entry(event, false, helpers.moment.now().iso())?)
+        store.put_optins(optins)?
+        shown = view_of(store, optins, key)
+    }
+    helpers.bot_follow.watch_now(store)?
+    move shown
+}
+
+/// `optout`: drops the choice. A bot already in the call is marked to leave; the follower makes it leave within seconds.
+pub fn optout(store: helpers.bot_store.Store, ident: str) -> std.json.Value needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let held = store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let optins = store.optins()
+    let .Some(key) = find_entry(optins, ident) else { return answer(ident, helpers.hermes_state.off()) }
+    let record = store.bot_of(helpers.json.at(optins, key))
+    helpers.dict.drop(mut optins, key)
+    if helpers.bot_store.is_active(record) {
+        helpers.dict.set_flag(mut record, "cancel", true)
+        store.put(record)?
+    }
+    store.put_optins(optins)?
+    answer(key, helpers.hermes_state.off())
+}
+
+/// `chat KEY on|off`: whether Hermes may post in the call's chat.
+pub fn chat(store: helpers.bot_store.Store, ident: str, on: bool) -> std.json.Value needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let held = store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let optins = store.optins()
+    let .Some(key) = find_entry(optins, ident) else { fail helpers.bot_store.failure("Hermes is not on for that call.") }
+    let entry = helpers.json.at(optins, key)
+    helpers.dict.set_flag(mut entry, "chat", on)
+    helpers.dict.set(mut optins, key, entry.clone())
+    store.put_optins(optins)?
+    let record = store.bot_of(entry)
+    if !record.is_null() {
+        helpers.dict.set_flag(mut record, "chat", on)
+        store.put(record)?
+    }
+    view_of(store, optins, key)
+}
+
+/// Whether Hermes may post in the call's chat now: the opt-in's switch, or the one the call was joined with.
+pub fn chat_enabled(store: helpers.bot_store.Store, record: std.json.Value) -> bool needs { std.sys.Fs } {
+    let entry = helpers.json.at(store.optins(), helpers.dict.words_at(record, "event_key"))
+    helpers.json.is_on(if helpers.json.is_truthy(entry) { entry } else { record.clone() }, "chat")
+}
+
+// Starting a bot.
+
+/// A new bot's record. `event` is the opt-in it is for, and null for a call joined by its link.
+fn new_record(url: str, chat: bool, trigger: str, key: Option<str>, event: std.json.Value, id: str) -> std.json.Value needs { std.sys.Clock } {
+    let o = helpers.json.Obj.new()
+    o.text("bot_id", id)
+    o.text("meeting_url", url)
+    o.put("chat", helpers.json.flag(chat))
+    o.text("trigger", trigger)
+    o.put("event_key", helpers.json.maybe(key))
+    o.put("title", helpers.json.at(event, "title"))
+    o.put("start", helpers.json.at(event, "start"))
+    o.text("created_at", helpers.moment.now().iso())
+    o.text("phase", "joining")
+    o.put("error", .Null)
+    for key in ["told", "changes"] { o.put(key, helpers.json.list([])) }
+    o.put("audio_bytes", helpers.json.number(0))
+    for key in ["chat_log", "seen_chat", "said"] { o.put(key, helpers.json.list([])) }
+    o.put("replies", helpers.json.number(0))
+    o.put("pending", helpers.json.list([]))
+    for key in ["filing", "sid", "outcome"] { o.put(key, .Null) }
+    o.put("boards", helpers.json.list([]))
+    o.put("board", .Null)
+    o.put("board_commands", helpers.json.number(0))
+    o.put("presenting", helpers.json.flag(false))
+    for key in ["seen_heard", "near_misses"] { o.put(key, helpers.json.list([])) }
+    for key in ["voice", "board_token", "board_url"] { o.put(key, .Null) }
+    o.put("room_seq", helpers.json.number(0))
+    o.done()
+}
+
+fn is_token(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !(c >= 48u8 && c <= 57u8 || c >= 97u8 && c <= 102u8) { return false } }
+    b.len == 32
+}
+
+/// Asks the service for a bot. It always reads the meeting chat, silently; whether Hermes may post is decided here, so the
+/// chat switch works in the middle of a call. It always listens for spoken commands too, and the service streams the call
+/// to speech-to-text only while in it. Whatever the switch, it first posts its notice in the chat, and records, listens and
+/// reads only once the chat shows it.
+fn create_bot(mut app: helpers.bot_client.App, url: str, chat: bool, trigger: str, key: Option<str>, event: std.json.Value) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let body = helpers.json.Obj.new()
+    body.text("meeting_url", url)
+    body.put("chat", helpers.json.flag(true))
+    body.put("voice", helpers.json.flag(true))
+    if helpers.bot_store.settings()?.notetaker_notice is .Some(notice) { body.text("notice", notice) }
+    let created = app.service.call("POST", "/bots", body.done())?
+    let id = helpers.dict.words_at(created, "id")
+    if id == "" { fail helpers.bot_store.Trouble { kind: .Service, status: 0, said: "The bot service is unreachable: the answer had no bot id" } }
+    let record = new_record(url, chat, trigger, key, event, id)
+    // The call's board room: the token is also what its live link is made of.
+    let token = helpers.dict.words_at(created, "board_token")
+    if is_token(token) {
+        helpers.dict.set_text(mut record, "board_token", token)
+        helpers.dict.set(mut record, "board_url", helpers.json.at(created, "board_url"))
+    }
+    record
+}
+
+/// Shuts a bot's container down for good. A bot the service no longer knows counts as gone.
+pub fn delete_bot(mut app: helpers.bot_client.App, record: std.json.Value)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let _ = try { app.service.call("DELETE", "/bots/${helpers.dict.words_at(record, "bot_id")}", .Null)? } catch {
+        why => if why.status == 404 { std.json.Value.Null } else { fail why },
+    }
+}
+
+/// Takes a bot out of its call, then shuts its container down.
+pub fn cancel_bot(mut app: helpers.bot_client.App, record: std.json.Value)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    if helpers.bot_store.is_active(record) { let _ = try app.service.call("POST", "/bots/${helpers.dict.words_at(record, "bot_id")}/leave", .Null) }
+    delete_bot(mut app, record)?
+}
+
+/// The opt-in at `key` when its bot is due: LEAD_S before the start until the end, with none sent yet.
+fn due(store: helpers.bot_store.Store, key: str) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    let held = store.lock()?
+    defer std.sys.Fs.close_quiet(move held)
+    let entry = helpers.json.at(store.optins(), key)
+    let now = helpers.moment.now()
+    if !helpers.json.is_truthy(entry) || helpers.json.is_on(entry, "bot_id") || now.us < helpers.bot_store.moment(entry, "start")?.add_s(-LEAD_S).us
+        || helpers.bot_store.moment(entry, "end")?.us <= now.us { return .None }
+    .Some(entry)
+}
+
+/// Starts the bot of an opt-in that has none yet, once it is due. The service is asked without the state lock, so live board
+/// commands never wait on a slow start. A failed start is kept on the opt-in for the tick, and told after the third.
+pub fn ensure_bot(mut app: helpers.bot_client.App, key: str, mut messages: Vec<str>)
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let .Some(asked) = due(app.store, key)? else { return }
+    let made = try create_bot(mut app, helpers.dict.words_at(asked, "meeting_url"), helpers.json.is_on(asked, "chat"), "calendar", .Some(key.clone()), asked)
+    let orphan: std.json.Value = .Null
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        let optins = app.store.optins()
+        let entry = helpers.json.at(optins, key)
+        let waits = helpers.json.is_truthy(entry) && !helpers.json.is_on(entry, "bot_id")
+        match made {
+            .Ok(record) => if waits {
+                app.store.put(record)?
+                helpers.dict.set(mut entry, "bot_id", helpers.json.at(record, "bot_id"))
+                helpers.dict.set_number(mut entry, "failures", 0)
+                helpers.dict.set(mut entry, "error", .Null)
+            } else { orphan = record.clone() },
+            .Err(why) => if waits {
+                let failures = helpers.dict.int_at(entry, "failures") + 1
+                helpers.dict.set_number(mut entry, "failures", failures)
+                helpers.dict.set_text(mut entry, "error", why.said)
+                if failures == START_FAILURES_TOLD {
+                    let title = helpers.dict.words_at(entry, "title")
+                    messages.push("The notetaker could not start for ${if title == "" { "a calendar call" } else { title }}: ${why.said}. It keeps trying until the call ends.")
+                }
+            },
+        }
+        if waits { helpers.dict.set(mut optins, key, entry); app.store.put_optins(optins)? }
+    }
+    // The user took the call off, or another process sent a bot, while this one was starting.
+    if !orphan.is_null() { let _ = try delete_bot(mut app, orphan) }
+}
+
+/// `join URL [--chat]`: sends a bot now. The service is asked without the state lock, as in `ensure_bot`; joins still go one
+/// at a time, so a second one for the same meeting sees the first's bot.
+pub fn join(mut app: helpers.bot_client.App, link: str, chat: bool) -> std.json.Value
+    needs { helpers.child.Unix, helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let url = helpers.notes.strip(link)
+    if !can_join(url) { fail helpers.bot_store.usage("Only Google Meet and Zoom links can be joined for now.") }
+    let mine = helpers.bot_store.hold("${app.store.root}/locks/join.lock")?
+    defer std.sys.Fs.close_quiet(move mine)
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        for record in app.store.bots() {
+            if !helpers.bot_store.is_over(record) && meeting_code(helpers.dict.words_at(record, "meeting_url")) == meeting_code(url) {
+                fail helpers.bot_store.usage("The notetaker is already on that meeting (bot ${helpers.dict.words_at(record, "bot_id")}).")
+            }
+        }
+    }
+    let record = create_bot(mut app, url, chat, "join", .None, .Null)?
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        app.store.put(record)?
+    }
+    helpers.bot_follow.watch_now(app.store)?
+    let entry = helpers.json.Obj.new()
+    entry.put("chat", helpers.json.flag(chat))
+    let o = helpers.json.Obj.new()
+    o.put("bot_id", helpers.json.at(record, "bot_id"))
+    o.put("hermes", hermes_field(entry.done(), record))
+    o.done()
+}
+
+/// The one call `say`, `leave` and the board commands are about: the event's, or the only one in `phases`.
+pub fn pick_record(store: helpers.bot_store.Store, event: Option<str>, phases: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { helpers.bot_store.Trouble } {
+    if event is .Some(ident) && ident != "" {
+        let optins = store.optins()
+        let record: std.json.Value = if find_entry(optins, ident) is .Some(key) { store.bot_of(helpers.json.at(optins, key)) } else { .Null }
+        if record.is_null() || !phases.contains(helpers.bot_store.phase(record)) { fail helpers.bot_store.usage("Hermes is not in that call.") }
+        return record
+    }
+    let found: Vec<std.json.Value> = []
+    for record in store.bots() { if phases.contains(helpers.bot_store.phase(record)) { found.push(record.clone()) } }
+    if found.len() == 1 { return found[0].clone() }
+    fail helpers.bot_store.usage(if found.len() == 0 { "Hermes is not in a call." } else { "Hermes is in several calls. Pass --event with the one you mean." })
+}
+
+/// `leave`: asks the bot to leave its call.
+pub fn leave(mut app: helpers.bot_client.App, event: Option<str>) -> std.json.Value
+    needs { helpers.web.Curl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let record: std.json.Value = .Null
+    {
+        let held = app.store.lock()?
+        defer std.sys.Fs.close_quiet(move held)
+        record = pick_record(app.store, event, ["joining", "waiting_room", "in_call"])?
+    }
+    let _ = app.service.call("POST", "/bots/${helpers.dict.words_at(record, "bot_id")}/leave", .Null)?
+    let o = helpers.json.Obj.new()
+    o.put("bot_id", helpers.json.at(record, "bot_id"))
+    o.put("left", helpers.json.flag(true))
+    o.done()
+}
+
+/// The minutes of the call streamed for spoken commands, to one decimal.
+pub fn voice_minutes(record: std.json.Value) -> std.json.Value {
+    let seconds = helpers.dict.int_at(helpers.json.at(record, "voice"), "streamed_seconds")
+    .Number { value: std.json.Number { text: std.text.fmt_f64_fixed_ties_even(seconds.to_f64() / 60.0, 1) } }
+}
+
+/// `status`: every opt-in and bot, without what was said in the chat.
+pub fn status(store: helpers.bot_store.Store) -> std.json.Value needs { std.sys.Fs } {
+    let optins = store.optins()
+    let shown = helpers.json.Obj.new()
+    for key in helpers.dict.keys_of(optins) {
+        let entry = helpers.json.at(optins, key)
+        helpers.dict.set(mut entry, "hermes", hermes_field(entry, store.bot_of(entry)))
+        shown.put(key, entry)
+    }
+    let bots: Vec<std.json.Value> = []
+    for record in store.bots() {
+        let o = helpers.json.Obj.new()
+        for key in ["bot_id", "event_key", "title", "phase", "error", "chat", "meeting_url", "created_at", "outcome", "sid", "presenting", "board_url"] {
+            o.put(key, helpers.json.at(record, key))
+        }
+        o.put("chat_messages", std.json.Value.from_u64(helpers.dict.items_at(record, "chat_log").len()))
+        o.put("boards", helpers.json.list([helpers.json.at(b, "title") for b in helpers.dict.items_at(record, "boards")]))
+        o.put("voice_minutes", voice_minutes(record))
+        bots.push(o.done())
+    }
+    let all = helpers.json.Obj.new()
+    all.put("optins", shown.done())
+    all.put("bots", helpers.json.list(move bots))
+    all.done()
+}
+
+// Calendar changes.
+
+/// The calendar, for the opt-ins still waiting on their bot, at most every CALENDAR_RECHECK_S: none when it was not read. A
+/// slow read runs without the state lock, so it never holds up the panel.
+pub fn read_calendar(store: helpers.bot_store.Store, tick: std.json.Value, mut problems: Vec<str>) -> Option<Vec<std.json.Value>>
+    needs { helpers.child.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { helpers.bot_store.Trouble }
+{
+    let now = helpers.moment.now()
+    let optins = store.optins()
+    let furthest: Option<i64> = .None
+    for key in helpers.dict.keys_of(optins) {
+        let entry = helpers.json.at(optins, key)
+        if !entry.is_object() || helpers.json.is_on(entry, "bot_id") { continue }
+        let end = helpers.bot_store.moment(entry, "end")?.us
+        if end > now.us { furthest = .Some(std.num.max(furthest ?? end, end)) }
+    }
+    let .Some(last) = furthest else { return .None }
+    if helpers.json.is_on(tick, "calendar_checked_at") && now.us - helpers.bot_store.moment(tick, "calendar_checked_at")?.us < CALENDAR_RECHECK_S * helpers.moment.SECOND { return .None }
+    let minutes = helpers.moment.floor_div(last + RECHECK_REACH_S * helpers.moment.SECOND - now.us, 60 * helpers.moment.SECOND)
+    let read = try helpers.bot_calendar.upcoming(minutes)
+    match read {
+        .Ok(events) => .Some(events.clone()),
+        .Err(why) => { problems.push("calendar: ${why.said}"); .None },
+    }
+}
+
+/// Drops old opt-ins, checks the ones with no bot yet against the calendar when it was read, and gives the keys whose bots
+/// may have to start.
+pub fn reconcile(store: helpers.bot_store.Store, mut tick: std.json.Value, mut messages: Vec<str>, events: Option<Vec<std.json.Value>>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble }
+{
+    let now = helpers.moment.now()
+    let optins = store.optins()
+    for key in helpers.dict.keys_of(optins) {
+        let entry = helpers.json.at(optins, key)
+        let record = store.bot_of(entry)
+        if helpers.bot_store.moment(entry, "end")?.add_s(KEEP_S).us < now.us && (record.is_null() || helpers.bot_store.is_over(record)) { helpers.dict.drop(mut optins, key) }
+    }
+    store.put_optins(optins)?
+    let pending: Vec<str> = []
+    for key in helpers.dict.keys_of(optins) {
+        let entry = helpers.json.at(optins, key)
+        if !helpers.json.is_on(entry, "bot_id") && helpers.bot_store.moment(entry, "end")?.us > now.us { pending.push(key.clone()) }
+    }
+    if pending.len() > 0 && events is .Some(found) { recheck(store, mut tick, mut optins, pending, found, mut messages)? }
+    let left: Vec<str> = []
+    for key in helpers.dict.keys_of(optins) { if !helpers.json.is_on(helpers.json.at(optins, key), "bot_id") { left.push(key.clone()) } }
+    move left
+}
+
+/// The last event that has this value at `field`.
+fn last_with(events: Vec<std.json.Value>, field: str, value: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    if value != "" { for e in events { if helpers.dict.words_at(e, field) == value { found = .Some(e.clone()) } } }
+    found
+}
+
+fn recheck(store: helpers.bot_store.Store, mut tick: std.json.Value, mut optins: std.json.Value, pending: Vec<str>, events: Vec<std.json.Value>, mut messages: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs } fails { helpers.bot_store.Trouble }
+{
+    helpers.dict.set_text(mut tick, "calendar_checked_at", helpers.moment.now().iso())
+    for key in pending {
+        let entry = helpers.json.at(optins, key)
+        let named = helpers.dict.words_at(entry, "title")
+        let title = if named == "" { "a calendar call" } else { named }
+        let by_id = last_with(events, "event_id", helpers.dict.words_at(entry, "event_id"))
+        let found = if by_id.is_some() { by_id } else { last_with(events, "key", key) }
+        let .Some(event) = found else {
+            // The calendar read caps how many events it returns, so one miss is not proof. Two in a row cancels.
+            if helpers.json.is_on(entry, "missing") {
+                helpers.dict.drop(mut optins, key)
+                messages.push("$title is no longer on the calendar, so the notetaker will not join.")
+            } else {
+                helpers.dict.set_flag(mut entry, "missing", true)
+                helpers.dict.set(mut optins, key, entry)
+            }
+            continue
+        }
+        if !can_join(helpers.dict.words_at(event, "meeting_url")) {
+            helpers.dict.drop(mut optins, key)
+            messages.push("$title no longer has a Google Meet or Zoom link, so the notetaker will not join.")
+            continue
+        }
+        helpers.dict.drop(mut entry, "missing")
+        helpers.dict.set(mut optins, key, entry.clone())
+        let moved = helpers.json.at(event, "start") != helpers.json.at(entry, "start")
+        if !moved && helpers.json.at(event, "end") == helpers.json.at(entry, "end") && helpers.json.at(event, "meeting_url") == helpers.json.at(entry, "meeting_url") { continue }
+        let changed = new_entry(event, helpers.json.is_on(entry, "chat"), helpers.dict.words_at(entry, "opted_at"))?
+        helpers.dict.drop(mut optins, key)
+        helpers.dict.set(mut optins, helpers.dict.words_at(event, "key"), changed)
+        if moved {
+            let now_named = helpers.dict.words_at(event, "title")
+            messages.push("${if now_named == "" { title } else { now_named }} moved, so the notetaker will join at ${clock(helpers.bot_store.moment(event, "start")?)} instead.")
+        }
+    }
+    store.put_optins(optins)?
+}

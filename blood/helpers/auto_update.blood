@@ -1,0 +1,235 @@
+/// The updater for the checkout of Hereby that this machine runs. It fast-forwards a clean checkout on `main` to
+/// `origin/main` once GitHub CI has passed on that commit and no recording or meeting bot is under way, checks that the
+/// new code starts, runs mini/install.sh again when the installer, the timed jobs or the Hermes skills changed, and goes
+/// back when a check fails.
+namespace helpers.auto_update
+
+const HOUR: i64 = 3_600_000_000
+const FAILED: str = "auto-update-failed.json"
+
+/// What Python raises where nothing here answers for it.
+struct Raised { class: str, message: str }
+
+/// One command's end: its exit status and what it printed.
+struct Ran { code: i32, out: str, err: str }
+
+fn call(words: Vec<str>, cwd: str, seconds: u64, env: Option<Vec<str>>) -> Ran needs { std.sys.Clock, std.sys.Process } fails { Raised } {
+    let ask = helpers.child.ask(words, seconds)
+    ask.cwd = cwd.clone()
+    ask.env = env.clone()
+    let ran = helpers.child.run(ask)
+    let .Code(code) = ran.end else { let (class, message) = ask.exception(ran.end); fail Raised { class, message } }
+    if !ran.is_text { fail Raised { class: "UnicodeDecodeError", message: "'utf-8' codec can't decode what ${words[0]} printed" } }
+    Ran { code, out: helpers.notes.strip(ran.out), err: helpers.notes.strip(ran.err) }
+}
+
+fn git(repo: str, args: Vec<str>) -> Ran needs { std.sys.Clock, std.sys.Process } fails { Raised } {
+    let words: Vec<str> = ["git", "-C", repo.clone()]
+    for a in args { words.push(a.clone()) }
+    call(words, "", 60, .None)?
+}
+
+/// What it said went wrong, else what it printed.
+fn Ran.said(r: Ran, limit: u64) -> str { helpers.notes.first(if r.err != "" { r.err } else { r.out }, limit) }
+fn short(sha: str) -> str { helpers.notes.first(sha, 10) }
+
+/// `owner/name` of a GitHub remote, or nothing.
+fn slug_of(remote: str) -> str {
+    let from = 0u64
+    loop {
+        from = (std.text.find_from(remote, "github.com", from) ?? return "") + 10
+        let rest = remote[from..remote.len()].clone()
+        if !rest.starts_with(":") && !rest.starts_with("/") { continue }
+        rest = rest[1..rest.len()].clone()
+        let at = std.text.find(rest, "/") ?? continue
+        let name = rest[at + 1..rest.len()].clone()
+        if name.ends_with(".git") { name = name[0..name.len() - 4].clone() }
+        if at > 0 && name != "" && !name.contains("/") && !name.contains(".") { return "${rest[0..at]}/$name" }
+    }
+}
+
+/// Whether GitHub's CI passed on the commit, and in words why not.
+fn ci_green(slug: str, sha: str) -> Option<str> needs { std.sys.Clock, std.sys.Process } fails { Raised } {
+    if slug == "" { return .Some("origin is not a GitHub repository") }
+    let asked = call(["gh", "api", "repos/$slug/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&status=completed&per_page=5"], "", 60, .None)?
+    if asked.code != 0 { return .Some("could not read CI status (${helpers.notes.first(asked.err, 120)})") }
+    let answer = std.json.Value.parse(asked.out) ?? return {
+        let begun = asked.out.starts_with("{") || asked.out.starts_with("[")
+        .Some("invalid CI status response (${if begun { "it is not whole JSON" } else { "Expecting value: line 1 column 1 (char 0)" }})")
+    }
+    let newest: std.json.Value = .Null
+    if helpers.json.at(answer, "workflow_runs") is .List { items } {
+        for i in 0..items.len() {
+            let mine = helpers.json.at(items.get(i), "run_number").as_i64() ?? 0
+            if newest is .Null || mine > (helpers.json.at(newest, "run_number").as_i64() ?? 0) { newest = items.get(i).clone() }
+        }
+    }
+    if newest is .Null { return .Some("no completed CI run yet for ${short(sha)}") }
+    let ended = if helpers.json.is_on(newest, "conclusion") { helpers.health.shown(helpers.json.at(newest, "conclusion")) } else { "unknown" }
+    if ended == "success" { .None } else { .Some("CI on ${short(sha)} ended $ended") }
+}
+
+/// Why an update now would disturb a meeting, or nothing.
+fn call_busy(root: str, bots: str, now: helpers.moment.Moment) -> str needs { std.sys.Fs } {
+    if helpers.files.is_dir(root) && helpers.health.recording(root, now) { return "a local recording is active" }
+    let active = 0u64
+    for name in helpers.files.names("$bots/bots", "") {
+        if !name.ends_with(".json") { continue }
+        let phase = helpers.json.str_at(helpers.json.read("$bots/bots/$name"), "phase") ?? ""
+        if phase == "joining" || phase == "waiting_room" || phase == "in_call" { active = active + 1 }
+    }
+    if active > 0 { "$active meeting bot(s) active" } else { "" }
+}
+
+/// Whether the installer has to run again for a changed file. This names the Python files that the entries still run.
+fn needs_install(file: str) -> bool {
+    for start in ["mini/install.sh", "mini/hereby_jobs.py", "mini/hereby-job", "mini/hereby-cli", "hermes/skills/"] { if file.starts_with(start) { return true } }
+    false
+}
+
+/// What is wrong with the code in the checkout, or nothing: it does not compile, or its modules do not load.
+fn self_check(repo: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, helpers.child.Unix } fails { Raised } {
+    let python = helpers.child.python()
+    let compile: Vec<str> = [python.clone(), "-m", "py_compile"]
+    for name in helpers.files.names("$repo/mini", "") { if name.ends_with(".py") { compile.push("$repo/mini/$name") } }
+    if compile.len() > 3 {
+        let compiled = call(compile, repo, 60, .None)?
+        if compiled.code != 0 { return "py_compile failed: ${compiled.said(200)}" }
+    }
+    let env: Vec<str> = [e.clone() for e in std.sys.inherited_env() if !e.starts_with("PYTHONPATH=")]
+    env.push("PYTHONPATH=$repo/mini")
+    let load = "import lml_common; import live_meeting_health; import hereby_jobs; import meeting_bot; import meeting_board; import board_brain"
+    let loaded = call([python, "-c", load], repo, 60, .Some(env))?
+    if loaded.code != 0 { "import check failed: ${loaded.said(200)}" } else { "" }
+}
+
+fn install(repo: str) -> str needs { std.sys.Clock, std.sys.Process } fails { Raised } {
+    let ran = call(["sh", "$repo/mini/install.sh"], repo, 120, .None)?
+    if ran.code != 0 { "mini/install.sh failed: ${ran.said(200)}" } else { "" }
+}
+
+/// What is kept about the last failed update when it was to `target`, else null. Only when the rollback failed too, it has
+/// `before`, the commit that the checkout has to go back to, and `install`, whether an install is still owed.
+fn failed_before(bots: str, target: str) -> std.json.Value needs { std.sys.Fs } {
+    let failed = helpers.json.read("$bots/$FAILED")
+    if helpers.json.str_at(failed, "commit") is .Some(c) && c == target { failed } else { .Null }
+}
+
+struct Options { dry_run: bool, skip_ci: bool, skip_install: bool }
+
+/// One try: its exit status and what to say of it.
+fn update(repo: str, root: str, bots: str, how: Options) -> (i32, str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, helpers.child.Unix } fails { std.sys.IoError, Raised }
+{
+    let branch = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    if branch.code != 0 || branch.out != "main" { return (0, "skipped: branch is ${if branch.out == "" { "unknown" } else { branch.out }}, not main") }
+
+    let head = git(repo, ["rev-parse", "HEAD"])?.out
+    let broken = failed_before(bots, head)
+    let before = helpers.json.str_at(broken, "before") ?? head
+    // An update that is put off is a clean run, unless the checkout is still on a commit whose rollback failed.
+    let owed = if before != head { "; ${helpers.json.str_at(broken, "message") ?? ""}" } else { "" }
+    let later = if owed == "" { 0i32 } else { 1i32 }
+
+    let dirty = git(repo, ["status", "--porcelain", "--untracked-files=no"])?
+    if dirty.code != 0 || dirty.out != "" { return (later, "skipped: checkout has uncommitted tracked changes$owed") }
+    let fetched = git(repo, ["fetch", "--quiet", "origin", "main"])?
+    if fetched.code != 0 { return (later, "skipped: git fetch failed (${helpers.notes.first(fetched.err, 120)})$owed") }
+    let target = git(repo, ["rev-parse", "origin/main"])?.out
+    if before == target { return (0, "") }
+
+    // A commit that failed three times, which is when the user is told, is left alone for 6 hours before each further try.
+    // Still a failed run while it is left alone, so that the user hears of it and no clean run in between hides it.
+    let tried_at = helpers.moment.now()
+    let failed = failed_before(bots, target)
+    let tries = helpers.json.at(failed, "tries").as_i64() ?? 0
+    if tries >= helpers.jobs.FAILURES && helpers.moment.at(failed, "at") is .Some(at) && tried_at.us >= at.us && tried_at.us - at.us < 6 * HOUR {
+        return (1, "skipped: ${helpers.json.str_at(failed, "message") ?? ""}")
+    }
+
+    if !how.skip_ci {
+        let slug = git(repo, ["remote", "get-url", "origin"])?
+        let why = try { ci_green(if slug.code == 0 { slug_of(slug.out) } else { "" }, target)? } catch {
+            Raised { class, message } => {
+                if class == "UnicodeDecodeError" { fail Raised { class, message } }
+                // `gh` is not installed or hangs. A failed run, so that the user hears that updates have stopped.
+                return (1, "could not read CI status ($message)")
+            },
+        }
+        if why is .Some(reason) { return (later, "waiting: $reason$owed") }
+    }
+    let busy = call_busy(root, bots, helpers.moment.now())
+    if busy != "" { return (later, "deferred: $busy$owed") }
+
+    let changed: Vec<str> = []
+    for line in helpers.notes.lines(git(repo, ["diff", "--name-only", "$before..$target"])?.out) { let file = helpers.notes.strip(line); if file != "" { changed.push(file) } }
+    let run_install = false
+    if !how.skip_install { run_install = helpers.json.is_on(broken, "install"); for file in changed { if needs_install(file) { run_install = true } } }
+    if how.dry_run {
+        return (0, "would update ${short(before)} -> ${short(target)} (${changed.len()} files)${if run_install { " and run mini/install.sh" } else { "" }}")
+    }
+
+    let merged = git(repo, ["merge", "--ff-only", target.clone()])?
+    if merged.code != 0 { return (1, "fast-forward to ${short(target)} failed: ${helpers.notes.first(merged.err, 160)}") }
+    let wrong = try { let found = self_check(repo)?; if found == "" && run_install { install(repo)? } else { found } } catch {
+        Raised { class, message } => "$class: ${helpers.notes.first(message, 200)}",
+    }
+    if wrong == "" {
+        helpers.files.remove("$bots/$FAILED")?
+        return (0, "updated ${short(before)} -> ${short(target)}${if run_install { " (ran mini/install.sh)" } else { "" }}")
+    }
+
+    let kept = helpers.json.Obj.new()
+    kept.text("commit", target)
+    kept.put("tries", helpers.json.number(tries + 1))
+    kept.text("at", tried_at.iso())
+    let reset = try { git(repo, ["reset", "--hard", before.clone()])? } catch {
+        Raised { class, message } => { if class != "TimeoutExpired" { fail Raised { class, message } }; Ran { code: 124, out: "", err: message } },
+    }
+    let message = "rolled back ${short(target)} -> ${short(before)}: $wrong"
+    if reset.code != 0 {
+        // The checkout is left on the broken commit: say so, rather than that it was rolled back.
+        message = "rollback of ${short(target)} to ${short(before)} FAILED, checkout left at ${short(target)}: ${reset.said(160)}; update failed because $wrong"
+        kept.text("before", before)
+        kept.put("install", helpers.json.flag(run_install))
+    } else if run_install { let _ = try install(repo) }
+    kept.text("message", message)
+    helpers.files.replace("$bots/$FAILED", helpers.json.encode(kept.done()).view_of())?
+    (1, message)
+}
+
+/// One try, unless another is under way.
+fn once(given: Option<str>, how: Options) -> (i32, str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, helpers.child.Unix }
+    fails { std.sys.IoError, helpers.settings.Wrong, Raised }
+{
+    let repo = given ?? (std.path.parent(helpers.root.checkout("mini")) ?? "/")
+    let bots = helpers.hermes_state.root()
+    helpers.files.make_dirs(bots)?
+    let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$bots/auto-update.lock"), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move held)
+    try { std.sys.Fs.lock(held, .ExclusiveNonBlocking)? } catch { e => { if e.kind == std.sys.IoKind.WouldBlock { return (0, "") }; fail e } }
+    update(std.sys.Fs.resolve(repo) ?? repo, helpers.root.path()?, bots, how)?
+}
+
+/// `auto_update.py [--repo REPO] [--dry-run] [--skip-ci-check] [--skip-install]`.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, helpers.child.Unix } {
+    let me = helpers.args.Command {
+        name: "auto_update.py", words: [], flags: ["repo REPO", "dry-run", "skip-ci-check", "skip-install"],
+        about: "\nSafe auto-updater for the mini checkout of Hereby.\n\noptions:\n  -h, --help       show this help message and exit\n  --repo REPO\n  --dry-run\n  --skip-ci-check\n  --skip-install\n",
+    }
+    let asked = match me.read(args, |_, _| .None) { .Ok(a) => a, .Err(code) => return code }
+    let how = Options { dry_run: asked.flags.contains("dry-run"), skip_ci: asked.flags.contains("skip-ci-check"), skip_install: asked.flags.contains("skip-install") }
+    let failed = ""
+    let (code, message) = try { once(asked.value("repo"), how)? } catch {
+        Raised { class, message } => { failed = "$class: $message"; (1i32, "") },
+        helpers.settings.Wrong { message } => { failed = message; (1i32, "") },
+        std.sys.IoError { kind, .. } => { failed = "${helpers.child.exception(kind)}: ${helpers.child.reason(kind)}"; (1i32, "") },
+    }
+    if failed != "" { std.sys.Stdio.eprintln(failed); return 1 }
+    if message != "" {
+        let line = "${std.time.format_civil(helpers.moment.now().civil(), "%F %T")} $message"
+        if code != 0 { std.sys.Stdio.eprintln(line) } else { let _ = try std.sys.Stdio.write_out("$line\n") }
+    }
+    helpers.child.exit(code)
+}

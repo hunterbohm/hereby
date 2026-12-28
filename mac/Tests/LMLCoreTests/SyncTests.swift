@@ -121,9 +121,9 @@ private struct Fixture {
         root = try temporary(); paths = SessionPaths(root: root, test: test); directory = paths.session(sid)
         try PrivateFiles.directory(directory)
     }
-    func meta(_ state: SessionMeta.State, version: Int, kind: CaptureKind = .call) throws {
+    func meta(_ state: SessionMeta.State, version: Int, kind: CaptureKind = .call, resumed: Int? = nil) throws {
         var meta = SessionMeta(sid: sid, started_at: epoch, test: paths.test, kind: kind)
-        meta.state = state; meta.heartbeat_at = at(Double(version)); meta.version = version
+        meta.state = state; meta.heartbeat_at = at(Double(version)); meta.version = version; meta.resumed = resumed
         if state != .active { meta.ended_at = at(Double(version)) }
         try PrivateFiles.write(meta, to: directory.appendingPathComponent("meta.json"))
     }
@@ -171,6 +171,43 @@ struct SyncProtocolTests {
         let calls = await mini.calls.count
         try await outbox.tick(at: at(100))
         #expect(await mini.calls.count == calls)
+    }
+    @Test func aFiledCallThatComesBackStreamsAgainAndIsFiledAgainWhenItEnds() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        try f.meta(.closed, version: 1); try f.write("a\n")
+        let mini = MiniStub(); let outbox = Outbox(paths: f.paths, mini: Mini(host: "mini"), runner: mini, interval: 30)
+        try await outbox.tick(at: at(0)); try await outbox.tick(at: at(1))
+        #expect(await mini.done[sid] == 2)
+        try f.meta(.active, version: 2, resumed: 1); try f.write("a\nb\n")
+        #expect(await outbox.nextDelay(at: at(2), hasHeartbeat: false) <= 1)
+        try await outbox.tick(at: at(2))
+        #expect(await mini.file(sid, "transcript.jsonl") == Data("a\nb\n".utf8))
+        #expect(try f.sync().stage == .streaming); #expect(await mini.named("live-meeting-done").count == 1)
+        try f.meta(.closed, version: 3, resumed: 1); try f.write("a\nb\nc\n")
+        try await outbox.tick(at: at(3)); try await outbox.tick(at: at(200))
+        #expect(await mini.named("live-meeting-done").map(\.arguments) == [[sid, "2"], [sid, "6"]])
+        // Back and gone between two passes: still filed again.
+        try f.meta(.closed, version: 5, resumed: 2)
+        try await outbox.tick(at: at(300)); try await outbox.tick(at: at(400))
+        #expect(await mini.named("live-meeting-done").count == 3)
+        #expect(try f.sync().stage == .doneSignaled)
+    }
+    @Test func aCallThatComesBackAndEndsWhileItIsBeingFiledIsFiledAgain() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        try f.meta(.closed, version: 1); try f.write("a\n")
+        let mini = MiniStub(); let outbox = Outbox(paths: f.paths, mini: Mini(host: "mini"), runner: mini, interval: 30)
+        await mini.mutateDuringNextReceive { try f.meta(.closed, version: 3, resumed: 1); try f.write("a\nb\n") }
+        try await outbox.tick(at: at(0)); try await outbox.tick(at: at(1)); try await outbox.tick(at: at(100))
+        #expect(await mini.named("live-meeting-done").map(\.arguments) == [[sid, "2"], [sid, "4"]])
+    }
+    @Test func aFiledCallForgottenOnTheMiniIsReportedAsSoonAsItComesBack() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        try f.meta(.closed, version: 1); try f.write("a\n")
+        let mini = MiniStub(); let outbox = Outbox(paths: f.paths, mini: Mini(host: "mini"), runner: mini, interval: 30)
+        try await outbox.tick(at: at(0))
+        await mini.forgetElsewhere(sid)
+        try f.meta(.active, version: 2, resumed: 1)
+        #expect(try await outbox.tick(at: at(1)).forgottenActive == [sid])
     }
     @Test func speakersReachTheMiniBeforeTheClosingMeta() async throws {
         let f = try Fixture(); defer { f.cleanup() }
@@ -341,6 +378,18 @@ struct SyncProtocolTests {
         #expect(try await outbox.tombstones()[sid]?.acked == true)
         #expect(await mini.named("live-meeting-forget").count == 2)
         #expect(await mini.named("live-meeting-receive").isEmpty)
+    }
+    @Test func anExpiredSessionIsNotSentAsAForgetAndALaterForgetStillIs() async throws {
+        let f = try Fixture(); defer { f.cleanup() }
+        try f.meta(.closed, version: 2); try f.write("a\n")
+        let mini = MiniStub(); let outbox = Outbox(paths: f.paths, mini: Mini(host: "mini"), runner: mini)
+        try await outbox.forget(sid, at: at(0), expired: true)
+        try await outbox.tick(at: at(0))
+        try await outbox.recordForget(sid, at: at(1))
+        try await outbox.tick(at: at(1))
+        try await outbox.recordForget(sid, at: at(2), expired: true)
+        try await outbox.tick(at: at(2))
+        #expect(await mini.named("live-meeting-forget").map(\.arguments) == [[sid, "--expired"], [sid]])
     }
     @Test func forgetDuringTransferCannotRestoreOrAckTheSession() async throws {
         let f = try Fixture(); defer { f.cleanup() }

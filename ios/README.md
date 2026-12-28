@@ -18,6 +18,8 @@ travel through Hereby Relay to the Mac. The audio stays on the phone.
 
 ## Build and test
 
+CI runs the first line's tests when `HerebyCore` changes. Nothing in CI builds the app.
+
 ```sh
 swift test --package-path ios/HerebyCore
 cd ios && xcodegen generate

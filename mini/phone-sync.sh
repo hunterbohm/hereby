@@ -1,6 +1,6 @@
 #!/bin/sh
-# Hermes cron script (no-agent): collects iPhone recordings from Hereby Relay, then pushes upcoming meeting briefs and
-# filed meetings to Relay for paired iPhones.
+# Hereby's iPhone sync job (`hereby-job run phone-sync`): collects iPhone recordings from Hereby Relay, then pushes
+# upcoming meeting briefs and filed meetings to Relay for paired iPhones.
 set -eu
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$HOME/.npm-global/bin:${PATH:-}"
 export PATH
@@ -16,7 +16,7 @@ mkdir -p "$state" && chmod 700 "$state"
 log="$state/phone-sync.log"
 cli="$HOME/.local/bin/hereby-cli"
 if "$cli" --which >/dev/null 2>&1; then
-    # This is a copy in ~/.hermes/scripts, so the checkout is found through the installed command's link.
+    # The checkout is found through the installed command's link, so a copy of this script works too.
     sync_cmd="$HOME/.local/bin/live-meeting-phone-sync"
     mini=$(dirname "$(readlink "$sync_cmd" || echo "$sync_cmd")")
     root=${LML_ROOT:-$(cd "$mini" && python3 -c 'import lml_settings; print(lml_settings.load().storage_root)' 2>/dev/null || true)}

@@ -1,0 +1,163 @@
+/// What the mini keeps about the notetaker's calls, in $MEETING_BOT_ROOT (~/.local/state/meeting-bot): one record per bot in
+/// bots/, the calendar calls the user picked in optins.json, and every file about a call, named by its bot id. The folder's
+/// layout is told at the top of mini/meeting_bot.py.
+namespace helpers.bot_store
+
+/// What went wrong. `Usage` is a wrong request (exit 1); the others are the service or the data (exit 2).
+@derive(std.Eq, Copy)
+pub enum Kind { Usage, Failure, Service, WholeAudioOnly, Other }
+
+/// `said` is what the user is told. `status` is what the bot service answered, and 0 when it did not answer.
+pub struct Trouble { pub kind: Kind, pub status: u64, pub said: str }
+
+/// Whether the service was asked and did not do it, which the next pass may put right.
+pub fn Trouble.is_service(t: Trouble) -> bool { t.kind == Kind.Service || t.kind == Kind.WholeAudioOnly }
+
+pub fn usage(said: str) -> Trouble { Trouble { kind: .Usage, status: 0, said: said.clone() } }
+pub fn failure(said: str) -> Trouble { Trouble { kind: .Failure, status: 0, said: said.clone() } }
+/// One that is not told in words of our own: what it is, then what it says.
+pub fn other(said: str) -> Trouble { Trouble { kind: .Other, status: 0, said: said.clone() } }
+
+fn of_io(e: std.sys.IoError) -> Trouble { other("OSError: ${std.sys.IoKind.message(e.kind)}: '${e.path}'") }
+
+/// The files, with their failures as Trouble.
+pub fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    try { helpers.files.replace(path, bytes)? } catch { e => fail of_io(e) }
+}
+pub fn write_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Trouble } {
+    write(path, helpers.json.encode(value).view_of())?
+}
+pub fn append_line(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Trouble } {
+    try { helpers.files.append_line(path, value)? } catch { e => fail of_io(e) }
+}
+/// Makes a log that only its owner reads, and empties the one there when `fresh`.
+pub fn empty_log(path: str, fresh: bool) needs { std.sys.Fs } fails { Trouble } {
+    private_dir(std.path.parent(path) ?? ".")?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if fresh { std.sys.Fs.truncate(fd, 0)? }
+    } catch { e => fail of_io(e) }
+}
+pub fn private_dir(path: str) needs { std.sys.Fs } fails { Trouble } {
+    try { helpers.files.private_dir(path)? } catch { e => fail of_io(e) }
+}
+pub fn read(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Trouble } {
+    let out = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut out)? } catch { e => fail of_io(e) }
+    move out
+}
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.rename(from, to)? } catch { e => fail of_io(e) }
+}
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)); st.is_ok() }
+pub fn size(path: str) -> u64 needs { std.sys.Fs } { helpers.files.size(path) ?? 0 }
+pub fn remove(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+/// `remove` for a file that must be gone.
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { Trouble } { try { helpers.files.remove(path)? } catch { e => fail of_io(e) } }
+
+/// Waits for a lock. Closing it gives it back.
+pub fn hold(path: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { Trouble } {
+    try { helpers.files.lock(path, .Exclusive)? } catch { e => fail of_io(e) }
+}
+/// The lock, and none when another process has it.
+pub fn try_lock(path: str) -> Option<std.os.Fd> from {} needs { std.sys.Fs } fails { Trouble } {
+    try { .Some(helpers.files.lock(path, .ExclusiveNonBlocking)?) } catch {
+        e => if e.kind == std.sys.IoKind.WouldBlock { .None } else { fail of_io(e) },
+    }
+}
+pub fn is_held(path: str) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let got = try_lock(path)?
+    if move got is .Some(held) { std.sys.Fs.close_quiet(move held); false } else { true }
+}
+
+/// A moment in a record, an opt-in or a calendar event.
+pub fn moment(v: std.json.Value, key: str) -> helpers.moment.Moment fails { Trouble } {
+    let .Some(m) = v.get_view(key) else { fail other("KeyError: '$key'") }
+    helpers.moment.parse(helpers.dict.words(m)) ?? fail other("ValueError: Invalid isoformat string: '${helpers.dict.words(m)}'")
+}
+
+pub fn settings() -> helpers.settings.Settings needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    try { helpers.settings.load()? } catch { helpers.settings.Wrong { message } => fail other("SettingsError: $message") }
+}
+/// The folder Hereby's meetings are kept in.
+pub fn meetings_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    try { helpers.root.path()? } catch { helpers.settings.Wrong { message } => fail other("SettingsError: $message") }
+}
+
+/// Every file kept here about one call: the one place that says where each is, and the list `forget` removes.
+pub struct Files { root: str, id: str }
+
+pub fn Files.record(f: Files) -> str { "${f.root}/bots/${f.id}.json" }
+pub fn Files.chat_log(f: Files) -> str { "${f.root}/chat-logs/${f.id}.jsonl" }
+/// The call's audio (call.ogg, copied here as the call goes) and the work of transcribing it.
+pub fn Files.audio(f: Files) -> str { "${f.root}/audio/${f.id}" }
+/// The call's whiteboard pictures and files, and final.json.
+pub fn Files.boards(f: Files) -> str { "${f.root}/boards/${f.id}" }
+pub fn Files.final(f: Files) -> str { "${f.boards()}/final.json" }
+pub fn Files.log(f: Files, kind: str) -> str { "${f.root}/logs/${f.id}-$kind.log" }
+pub fn Files.lock(f: Files, kind: str) -> str { "${f.root}/locks/$kind-${f.id}.lock" }
+pub fn Files.picture(f: Files, n: i64) -> str { "${f.boards()}/board-$n.png" }
+pub fn Files.source(f: Files, n: i64) -> str { "${f.boards()}/board-$n.excalidraw" }
+/// Everything but the record, which goes last.
+pub fn Files.all(f: Files) -> Vec<str> {
+    [f.chat_log(), f.log("brain"), f.log("filing"), f.lock("chat"), f.lock("brain"), f.lock("audio"), f.lock("filing"), f.lock("board"),
+        f.lock("export"), f.audio(), f.boards()]
+}
+
+pub struct Store { pub root: str }
+
+pub fn Store.lock(s: Store) -> std.os.Fd from {} needs { std.sys.Fs } fails { Trouble } { hold("${s.root}/lock")? }
+pub fn Store.files(s: Store, id: str) -> Files { Files { root: s.root.clone(), id: id.clone() } }
+
+/// Whether a record says which call it is of. Without that, the files named after its id would be everybody's folders.
+fn is_named(record: std.json.Value) -> bool { helpers.root.is_safe_key(helpers.dict.words_at(record, "bot_id")) }
+
+/// A call's record, and null when there is none.
+pub fn Store.bot(s: Store, id: str) -> std.json.Value needs { std.sys.Fs } {
+    if !helpers.root.is_safe_key(id) { return .Null }
+    let found = helpers.json.read(s.files(id).record())
+    if is_named(found) { found } else { .Null }
+}
+pub fn Store.put(s: Store, record: std.json.Value) needs { std.sys.Fs } fails { Trouble } {
+    let id = helpers.dict.words_at(record, "bot_id")
+    if !helpers.root.is_safe_key(id) { fail other("ValueError: Invalid storage key") }
+    write_json(s.files(id).record(), record)?
+}
+
+/// Every call's record, the oldest first.
+pub fn Store.bots(s: Store) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let found: Vec<std.json.Value> = []
+    for name in helpers.files.names("${s.root}/bots", "") {
+        if !name.ends_with(".json") { continue }
+        let record = helpers.json.read("${s.root}/bots/$name")
+        if is_named(record) { found.push(move record) }
+    }
+    found.sort_by(|a, b| {
+        let by_time = helpers.dict.words_at(a, "created_at").cmp(helpers.dict.words_at(b, "created_at"))
+        if by_time == std.Ordering.Equal { helpers.dict.words_at(a, "bot_id").cmp(helpers.dict.words_at(b, "bot_id")) } else { by_time }
+    })
+    move found
+}
+
+fn dict_in(path: str) -> std.json.Value needs { std.sys.Fs } { let v = helpers.json.read(path); if v.is_object() { v } else { helpers.json.empty() } }
+
+/// The calendar calls the user picked, by event key.
+pub fn Store.optins(s: Store) -> std.json.Value needs { std.sys.Fs } { dict_in("${s.root}/optins.json") }
+pub fn Store.put_optins(s: Store, optins: std.json.Value) needs { std.sys.Fs } fails { Trouble } { write_json("${s.root}/optins.json", optins)? }
+/// What the last full check learned.
+pub fn Store.tick(s: Store) -> std.json.Value needs { std.sys.Fs } { dict_in("${s.root}/tick.json") }
+pub fn Store.put_tick(s: Store, tick: std.json.Value) needs { std.sys.Fs } fails { Trouble } { write_json("${s.root}/tick.json", tick)? }
+
+/// The record an opt-in's bot has, if any.
+pub fn Store.bot_of(s: Store, entry: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if helpers.json.is_on(entry, "bot_id") { s.bot(helpers.dict.words_at(entry, "bot_id")) } else { .Null }
+}
+
+pub fn phase(record: std.json.Value) -> str { helpers.dict.words_at(record, "phase") }
+/// Whether the call is over for good.
+pub fn is_over(record: std.json.Value) -> bool { let p = phase(record); p == "filed" || p == "failed" || p == "cancelled" }
+/// Whether the bot is in the call or on its way in.
+pub fn is_active(record: std.json.Value) -> bool { let p = phase(record); p == "joining" || p == "waiting_room" || p == "in_call" }
+/// What a call is called when the user is told about it.
+pub fn label(record: std.json.Value) -> str { let title = helpers.dict.words_at(record, "title"); if title == "" { "the call" } else { title } }

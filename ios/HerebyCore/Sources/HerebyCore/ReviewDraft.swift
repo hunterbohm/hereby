@@ -1,9 +1,10 @@
 import Foundation
 
-/// A calendar day as the review contract writes it, `YYYY-MM-DD`.
+/// A calendar day as the review contract writes it, `YYYY-MM-DD` with a Gregorian year. Of `calendar`, which may be
+/// Buddhist or Japanese, only the time zone counts.
 public enum DayStamp {
     public static func string(_ date: Date, calendar: Calendar = .current) -> String {
-        let day = calendar.dateComponents([.year, .month, .day], from: date)
+        let day = gregorian(in: calendar.timeZone).dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", day.year ?? 1, day.month ?? 1, day.day ?? 1)
     }
 
@@ -12,10 +13,17 @@ public enum DayStamp {
         let parts = text.split(separator: "-", omittingEmptySubsequences: false)
         guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
               let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]), year >= 1 else { return nil }
+        let calendar = gregorian(in: calendar.timeZone)
         let wanted = DateComponents(year: year, month: month, day: day, hour: 12)
         guard let date = calendar.date(from: wanted) else { return nil }
         let made = calendar.dateComponents([.year, .month, .day], from: date)
         return made.year == year && made.month == month && made.day == day ? date : nil
+    }
+
+    private static func gregorian(in timeZone: TimeZone) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar
     }
 }
 

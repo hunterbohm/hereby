@@ -1,0 +1,51 @@
+/// `live-meeting-phone`: answers one ask from the iPhone, a JSON object on stdin, in the same lines as `quick`.
+/// `hereby phone answer --run` starts it for each ask and relays the lines.
+///   say, recap, asked, check, ask   help during a call
+///   past                            a question about earlier meetings
+///   backfill                        sends every filed meeting to the phone again
+namespace helpers.phone_answer
+
+const MAX_QUESTION: u64 = 2000
+
+fn past(request: std.json.Value) -> u8
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let question = helpers.notes.strip(helpers.json.str_at(request, "question") ?? "")
+    if question == "" { return helpers.quick.fails("question") }
+    let text = try { helpers.past.answer(helpers.root.path()?, helpers.notes.first(question, MAX_QUESTION))? } catch {
+        helpers.chat.Unanswered.TimedOut => return helpers.quick.fails("timeout"),
+        _ => return helpers.quick.fails("failed"),
+    }
+    helpers.quick.says(text)
+}
+
+/// Starts the sync on its own: many meetings take longer than the 45 seconds an ask has.
+fn backfill() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.Command { program: helpers.root.checkout("mini/live-meeting-phone-sync"), args: ["--backfill"], cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })
+        ?? return helpers.quick.fails("push_failed")
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: kept, .. }) => { std.sys.IoChild.abort(move kept); return helpers.quick.fails("push_failed") },
+    }
+    helpers.quick.says("Syncing meetings.")
+}
+
+pub fn run() -> u8
+    needs { helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let request = helpers.quick.read() ?? .Null
+    match helpers.json.str_at(request, "kind") ?? "" {
+        "say" | "recap" | "asked" | "check" | "ask" => {
+            let o = helpers.json.Obj.new()
+            for key in ["kind", "question", "sid", "key", "lines"] {
+                let v = helpers.json.at(request, key)
+                if !v.is_null() && v.as_str() != .Some("") { o.put(key, move v) }
+            }
+            helpers.quick.respond(o.done(), true)
+        },
+        "past" => past(request),
+        "backfill" => backfill(),
+        _ => helpers.quick.fails("Unsupported ask kind."),
+    }
+}

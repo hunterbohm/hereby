@@ -1,0 +1,359 @@
+/// A board as text for the meeting notes.
+namespace helpers.board
+
+/// The recap's last row when a list had more than fit (bot/src/ops.js): words on the board, not an item.
+const RECAP_MORE: helpers.pattern.Pattern = helpers.pattern.of(r"^\+\d+ more on the boards$", "")
+const AMOUNT: helpers.pattern.Pattern = words([r"\s*[$€£]?\s*(-?[\d,]*\.?\d+)\s*([kmb%])?\s*"])
+const MONEY: helpers.pattern.Pattern = helpers.pattern.of(r"([$€£])([kMB]?)", "")
+const SIZED: helpers.pattern.Pattern = helpers.pattern.of(r"[kMB]$", "")
+
+/// A number as Python has it: whole, or with a point.
+@derive(Copy)
+enum Num { Whole { n: i64 }, Real { x: f64 } }
+
+fn Num.f(v: Num) -> f64 { match v { .Whole { n } => n.to_f64(), .Real { x } => x } }
+fn Num.plus(a: Num, b: Num) -> Num { if a is .Whole { n: p } && b is .Whole { n: q } { .Whole { n: p + q } } else { .Real { x: a.f() + b.f() } } }
+
+/// Whole numbers past this have lost digits, and Python writes them out in full.
+const BIG: f64 = 9.0e18
+
+fn whole(x: f64) -> Num { if std.f64.is_finite(x) && std.f64.trunc(x) == x && std.f64.abs(x) < BIG { .Whole { n: x.to_i64() } } else { .Real { x } } }
+
+/// A JSON number, and none for anything else.
+fn num(v: std.json.Value) -> Option<Num> {
+    if !v.is_number() { return .None }
+    let text = v.encode()
+    let point = text.contains(".") || text.contains("e") || text.contains("E")
+    if !point { if v.as_i64() is .Some(n) { return .Some(.Whole { n }) } }
+    .Some(.Real { x: v.as_f64() ?? 0.0 })
+}
+
+/// A number with a point as Python's `str` writes it.
+fn float_text(x: f64) -> str {
+    let s = "$x"
+    let at = std.text.find(s, "e") ?? return s
+    let power = s[at + 1..s.len()].clone()
+    let digits = if power.starts_with("-") { power[1..power.len()].clone() } else { power.clone() }
+    "${s[0..at]}e${if power.starts_with("-") { "-" } else { "+" }}${if digits.len() < 2 { "0" } else { "" }}$digits"
+}
+
+fn with_commas(digits: str) -> str {
+    let sign = if digits.starts_with("-") { "-" } else { "" }
+    let b = digits[sign.len()..digits.len()].clone()
+    let out = sign
+    for i in 0..b.len() { if i > 0 && (b.len() - i) % 3 == 0 { out.push(",") }; out.push(b[i..i + 1]) }
+    out
+}
+
+/// A chart's number as people say it: 1,200, 1.5, 12.
+fn Num.show(v: Num) -> str {
+    let v = if v is .Real { x } { whole(x) } else { v }
+    match v { .Whole { n } => with_commas("$n"), .Real { x } => if std.f64.abs(x) >= BIG { with_commas(std.text.fmt_f64_fixed(x, 0)) } else { float_text(x) } }
+}
+
+/// A value as Python's `str` writes it.
+fn said(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Str { value } => value.clone(),
+        .Number { .. } => if num(v) is .Some(.Real { x }) { float_text(x) } else { v.encode() },
+        _ => v.encode(),
+    }
+}
+/// The same, and empty for one Python takes for false.
+fn text_of(v: std.json.Value) -> str { if helpers.json.is_truthy(v) { said(v) } else { "" } }
+
+fn number(v: std.json.Value) -> str { if v is .Bool { value } { if value { "1" } else { "0" } } else if num(v) is .Some(n) { n.show() } else { said(v) } }
+
+/// A number from a board value: 1200, or "1,200" or "$1.2M" as said.
+fn numeric(v: std.json.Value) -> Option<Num> {
+    if v.is_bool() { return .None }
+    if num(v) is .Some(n) { return .Some(n) }
+    let s = text_of(v)
+    let f = AMOUNT.covers(s)?
+    let x = std.num.parse_f64(std.text.replace(f.get(s, 1) ?? "", ",", "")) catch { _ => return .None }
+    .Some(whole(x * (match std.text.lower(f.get(s, 2) ?? "") { "k" => 1e3f64, "m" => 1e6, "b" => 1e9, _ => 1.0 })))
+}
+
+/// A chart's number with its unit, as the board shows it: "$4.6M" for "$M", "38%", "340 leads".
+fn amount(text: str, unit: str) -> str {
+    let unit = helpers.notes.strip(unit)
+    if MONEY.covers(unit) is .Some(f) {
+        let sign = f.get(unit, 1) ?? ""
+        let size = if SIZED.is_in(text) { "" } else { f.get(unit, 2) ?? "" }
+        return if text.starts_with("-") { "-$sign${text[1..text.len()]}$size" } else { "$sign$text$size" }
+    }
+    if unit == "%" { "$text%" } else if unit != "" { "$text $unit" } else { text.clone() }
+}
+
+fn percent(x: f64) -> str { "${std.text.fmt_f64_fixed_ties_even(x * 100.0, 0)}%" }
+
+fn plain(v: std.json.Value) -> str { helpers.notes.squeeze(text_of(v)) }
+
+/// Board words safe on one markdown line: one line, and no #tag or wikilink of their own (a board item "#task" must not
+/// become a task in the vault).
+fn safe(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "#", "\\#"), "[[", "\\[\\[") }
+fn line(v: std.json.Value) -> str { safe(plain(v)) }
+fn line_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(m) { line(m) } else { "" } }
+
+/// ` (a, b)` for what there is of `extra`.
+fn aside(extra: Vec<str>) -> str {
+    let some = extra.filter { w => w != "" }
+    if some.len() == 0 { "" } else { " (${std.text.join(some, ", ")})" }
+}
+
+fn named(id: str, names: Vec<(str, str)>) -> Option<str> { for (key, name) in names { if key == id { return .Some(name.clone()) } }; .None }
+/// Sets a name. One that is there keeps its place.
+fn name(mut names: Vec<(str, str)>, id: str, text: str) {
+    for i in 0..names.len() { if names[i].0 == id { names[i].1 = text.clone(); return } }
+    names.push((id.clone(), text.clone()))
+}
+
+struct Notes { lines: Vec<str>, actions: Vec<std.json.Value>, decisions: Vec<str> }
+
+fn Notes.links(mut out: Notes, block: std.json.Value, texts: Vec<(str, str)>) {
+    for link in helpers.dict.items_at(block, "links") {
+        if named(helpers.dict.words_at(link, "from"), texts) is .Some(from) && named(helpers.dict.words_at(link, "to"), texts) is .Some(to) {
+            let label = if helpers.json.is_on(link, "label") { " (${line_at(link, "label")})" } else { "" }
+            out.lines.push("- $from → $to$label")
+        }
+    }
+}
+
+/// The items under `parent` ("" for the top), each a step further in than what it hangs off.
+fn Notes.under(mut out: Notes, items: Vec<std.json.Value>, parent: str, depth: u64, deepest: u64, roles: bool) {
+    let ids = [helpers.dict.words_at(i, "id") for i in items]
+    for item in items {
+        let up = helpers.dict.words_at(item, "parent")
+        if (if ids.contains(up) { up } else { "" }) != parent { continue }
+        out.lines.push("${std.text.repeat("  ", depth)}- ${line_at(item, "text")}${if roles { aside([line_at(item, "note")]) } else { "" }}")
+        if depth < deepest { out.under(items, helpers.dict.words_at(item, "id"), depth + 1, deepest, roles) }
+    }
+}
+
+/// One block's items as markdown lines, the way its type reads: a list's items with owners, dates and levels, a flow's
+/// numbered steps and its links, a timeline's dates, a chart's numbers, a comparison's cells by option, a 2x2's
+/// quadrants, a mind map's branches nested, key numbers with their notes.
+fn Notes.block(mut out: Notes, block: std.json.Value, recap: bool) {
+    let items: Vec<std.json.Value> = []
+    for i in helpers.dict.items_at(block, "items") { if i.is_object() && helpers.notes.strip(text_of(helpers.json.at(i, "text"))) != "" { items.push(i.clone()) } }
+    let columns: Vec<(str, str)> = []
+    for c in helpers.dict.items_at(block, "columns") {
+        if c.is_object() && helpers.json.is_on(c, "id") { name(mut columns, helpers.dict.words_at(c, "id"), if helpers.json.is_on(c, "name") { line_at(c, "name") } else { line_at(c, "id") }) }
+    }
+    let texts: Vec<(str, str)> = []
+    for i in items { name(mut texts, helpers.dict.words_at(i, "id"), line_at(i, "text")) }
+    let unit = line_at(block, "unit")
+    let at = 0u64
+    match helpers.dict.words_at(block, "type") {
+        "list" => {
+            let kind = helpers.dict.words_at(block, "kind")
+            for item in items {
+                let text = line_at(item, "text")
+                let owner = line_at(item, "owner")
+                let due = line_at(item, "due")
+                if recap && RECAP_MORE.starts(plain(helpers.json.at(item, "text"))).is_some() { out.lines.push("- $text"); continue }
+                let by = if due == "" { "" } else { "due $due" }
+                if kind == "actions" {
+                    out.lines.push("- $text: ${if owner == "" { "no owner" } else { owner }}${if by == "" { "" } else { ", $by" }}")
+                    let o = helpers.json.Obj.new()
+                    o.text("text", plain(helpers.json.at(item, "text")))
+                    for key in ["owner", "due"] { let s = plain(helpers.json.at(item, key)); o.put(key, if s == "" { .Null } else { helpers.json.text(s) }) }
+                    out.actions.push(o.done())
+                    continue
+                }
+                let level = helpers.dict.words_at(item, "level")
+                let risk = if level == "high" || level == "medium" || level == "low" { "$level risk" } else { "" }
+                out.lines.push("- $text${aside([risk, owner, by])}")
+                if kind == "decisions" { out.decisions.push(plain(helpers.json.at(item, "text"))) }
+            }
+        },
+        "flow" => {
+            for item in items {
+                at = at + 1
+                let shape = helpers.dict.words_at(item, "shape")
+                let mark = if shape == "decision" || shape == "start" || shape == "end" { " ($shape)" } else { "" }
+                out.lines.push("$at. ${named(helpers.dict.words_at(item, "id"), texts) ?? ""}$mark")
+            }
+            out.links(block, texts)
+        },
+        "timeline" => for item in items {
+            let when = line_at(item, "when")
+            let status = helpers.dict.words_at(item, "status")
+            out.lines.push("- ${if when == "" { "" } else { "$when: " }}${line_at(item, "text")}${aside([if status == "next" || !is_status(status) { "" } else { status }])}")
+        },
+        "chart" => {
+            let style = helpers.dict.words_at(block, "style")
+            if style == "donut" || style == "pie" { out.shares(items, columns, unit); return }
+            for item in items {
+                let text = line_at(item, "text")
+                if columns.len() > 0 {
+                    let cells = helpers.json.at(item, "cells")
+                    let values: Vec<str> = []
+                    for (id, series) in columns { if cells.get_view(id) is .Some(v) { values.push("$series ${amount(number(v), unit)}") } }
+                    out.lines.push("- $text: ${if values.len() == 0 { "no numbers yet" } else { std.text.join(values, ", ") }}")
+                } else {
+                    let v = helpers.json.at(item, "value")
+                    out.lines.push("- $text: ${if v.is_null() { "no number yet" } else { amount(number(v), unit) }}")
+                }
+            }
+        },
+        "table" => out.table(block, items, columns),
+        "matrix" => {
+            let names = helpers.json.at(block, "quadrants")
+            let x = helpers.json.at(block, "x")
+            let y = helpers.json.at(block, "y")
+            for (q, up, side) in [("tl", "high", "low"), ("tr", "high", "high"), ("bl", "low", "low"), ("br", "low", "high")] {
+                let inside: Vec<str> = []
+                for i in items { if helpers.dict.words_at(i, "quadrant") == q { inside.push(line_at(i, "text")) } }
+                if inside.len() == 0 { continue }
+                let both: Vec<str> = [text_of(helpers.json.at(y, up)), text_of(helpers.json.at(x, side))]
+                let ends = both.filter { w => w != "" }
+                let title = if helpers.json.is_on(names, q) { text_of(helpers.json.at(names, q)) } else if ends.len() > 0 { std.text.join(ends, ", ") } else { q.clone() }
+                out.lines.push("- ${safe(helpers.notes.squeeze(title))}: ${std.text.join(inside, "; ")}")
+            }
+            let loose: Vec<str> = []
+            for i in items { if !among(helpers.dict.words_at(i, "quadrant"), ["tl", "tr", "bl", "br"]) { loose.push(line_at(i, "text")) } }
+            if loose.len() > 0 { out.lines.push("- Not placed yet: ${std.text.join(loose, "; ")}") }
+        },
+        "mindmap" => out.under(items, "", 0, 6, false),
+        "stats" => for item in items {
+            let points: Vec<str> = []
+            for p in helpers.dict.items_at(item, "points") { if num(p) is .Some(n) { points.push(n.show()) } }
+            let trend = helpers.dict.words_at(item, "trend")
+            let value = line_at(item, "value")
+            out.lines.push("- ${line_at(item, "text")}: ${if value == "" { "no number yet" } else { value }}${aside([
+                line_at(item, "note"), if trend == "up" || trend == "down" { trend } else { "" },
+                if helpers.json.is_on(item, "target") { "target ${line_at(item, "target")}" } else { "" },
+                if points.len() > 1 { "recent ${std.text.join(points, " → ")}" } else { "" },
+            ])}")
+        },
+        "funnel" => {
+            let before = 0.0f64
+            for item in items {
+                at = at + 1
+                let v = numeric(helpers.json.at(item, "value"))
+                let said = if v is .Some(n) { "${amount(n.show(), unit)}${if before != 0.0 { " (${percent(n.f() / before)} of the stage before)" } else { "" }}" } else { "no number yet" }
+                out.lines.push("$at. ${line_at(item, "text")}: $said")
+                before = if v is .Some(n) { n.f() } else { 0.0 }
+            }
+        },
+        "roadmap" => for item in items {
+            let lane = line_at(item, "lane")
+            let start = line_at(item, "start")
+            let end = line_at(item, "end")
+            let when = if start != "" && end != "" { "$start to $end" } else if start != "" { start } else { "no dates yet" }
+            let status = match helpers.dict.words_at(item, "status") { "done" => "done", "now" => "under way", "late" => "late", _ => "" }
+            out.lines.push("- ${if lane == "" { "" } else { "$lane: " }}${line_at(item, "text")}, $when${aside([status])}")
+        },
+        "tree" => out.under(items, "", 0, 8, true),
+        "swimlane" => {
+            for item in items {
+                at = at + 1
+                out.lines.push("$at. ${named(helpers.dict.words_at(item, "id"), texts) ?? ""}${aside([line_at(item, "lane")])}")
+            }
+            out.links(block, texts)
+        },
+        "sketch" => {
+            // The picture itself is in the board's picture; the notes say what it shows.
+            let brief = line_at(block, "brief")
+            let state = if helpers.json.is_on(block, "drawing") { " (still being drawn when the board was kept)" }
+                else if helpers.json.is_on(block, "failed") && !helpers.json.is_on(block, "svg") { " (Hermes could not draw it)" } else { "" }
+            if brief != "" || state != "" { out.lines.push("- Picture by Hermes: ${if brief == "" { line_at(block, "title") } else { brief }}$state") }
+        },
+        _ => (),
+    }
+}
+
+fn is_status(s: str) -> bool { s == "done" || s == "now" || s == "late" }
+
+/// Parts of a whole: each with its share.
+fn Notes.shares(mut out: Notes, items: Vec<std.json.Value>, columns: Vec<(str, str)>, unit: str) {
+    let values = [numeric(if columns.len() > 0 { helpers.json.at(helpers.json.at(i, "cells"), columns[0].0) } else { helpers.json.at(i, "value") }) for i in items]
+    let total: Num = .Whole { n: 0 }
+    for v in values { if v is .Some(n) && n.f() > 0.0 { total = total.plus(n) } }
+    for i in 0..items.len() {
+        let said = if values[i] is .Some(n) { "${amount(n.show(), unit)}${if n.f() > 0.0 { " (${percent(n.f() / total.f())})" } else { "" }}" } else { "no number yet" }
+        out.lines.push("- ${line_at(items[i], "text")}: $said")
+    }
+}
+
+/// A comparison: each criterion's cells by option, then the scores' totals and the option picked.
+fn Notes.table(mut out: Notes, block: std.json.Value, items: Vec<std.json.Value>, columns: Vec<(str, str)>) {
+    let scores: Vec<Num> = [Num.Whole { n: 0 } for _ in columns]
+    let scored = false
+    let scale = if helpers.json.is_on(block, "scale") { said(helpers.json.at(block, "scale")) } else { "5" }
+    for item in items {
+        let cells = helpers.json.at(item, "cells")
+        let parts: Vec<str> = []
+        for i in 0..columns.len() {
+            let .Some(v) = cells.get_view(columns[i].0) else { continue }
+            if num(v) is .Some(n) {
+                scores[i] = scores[i].plus(n)
+                scored = true
+                parts.push("${columns[i].1} ${safe("${n.show()}/$scale")}")
+            } else { parts.push("${columns[i].1} ${line(v)}") }
+        }
+        out.lines.push("- ${line_at(item, "text")}: ${if parts.len() == 0 { "not scored yet" } else { std.text.join(parts, ", ") }}")
+    }
+    if scored {
+        let totals: Vec<str> = []
+        for i in 0..columns.len() { totals.push("${columns[i].1} ${scores[i].show()}") }
+        out.lines.push("- Total: ${std.text.join(totals, ", ")}")
+    }
+    if named(helpers.dict.words_at(block, "pick"), columns) is .Some(pick) {
+        out.lines.push("- Picked: $pick")
+        let title = plain(helpers.json.at(block, "title"))
+        out.decisions.push("${if helpers.json.is_on(block, "title") { title } else { "Comparison" }}: ${helpers.notes.squeeze(pick)}")
+    }
+}
+
+/// A board as text for the meeting notes: `{markdown, actions: [{text, owner, due}], decisions: [text]}`. The markdown has
+/// one bold line per block with its items under it, each the way its block reads. Empty blocks are left out. A board
+/// from before blocks reads as before.
+pub fn board_text(board: std.json.Value) -> std.json.Value {
+    let out = Notes { lines: [], actions: [], decisions: [] }
+    if board.get_view("blocks").is_none() && board.get_view("sections").is_some() { out.sections(board) } else {
+        for block in helpers.dict.items_at(board, "blocks") { if block.is_object() { out.titled(block, helpers.json.is_on(board, "recap")) } }
+    }
+    let o = helpers.json.Obj.new()
+    o.text("markdown", std.text.join(out.lines, "\n"))
+    o.put("actions", helpers.json.list(out.actions.clone()))
+    o.put("decisions", helpers.json.texts(out.decisions))
+    o.done()
+}
+
+fn Notes.titled(mut out: Notes, block: std.json.Value, recap: bool) {
+    let got = Notes { lines: [], actions: [], decisions: [] }
+    got.block(block, recap)
+    if got.lines.len() == 0 { return }
+    if out.lines.len() > 0 { out.lines.push("") }
+    out.lines.push("**${if helpers.json.is_on(block, "title") { line_at(block, "title") } else { "Notes" }}**")
+    for l in got.lines { out.lines.push(l.clone()) }
+    for a in got.actions { out.actions.push(a.clone()) }
+    for d in got.decisions { out.decisions.push(d.clone()) }
+}
+
+/// A board from before blocks: each section reads as a list block of its kind, and a flow's or timeline's arrows follow as
+/// "A → B".
+fn Notes.sections(mut out: Notes, board: std.json.Value) {
+    let names: Vec<(str, str)> = []
+    for s in helpers.dict.items_at(board, "sections") {
+        if !s.is_object() { continue }
+        let block = helpers.json.Obj.new()
+        block.text("type", "list")
+        for (key, from) in [("kind", "kind"), ("title", "title"), ("items", "notes")] { block.put(key, helpers.json.at(s, from)) }
+        out.titled(block.done(), helpers.json.is_on(board, "recap"))
+        name(mut names, helpers.dict.words_at(s, "id"), line_at(s, "title"))
+        for note in helpers.dict.items_at(s, "notes") { name(mut names, helpers.dict.words_at(note, "id"), line_at(note, "text")) }
+    }
+    let arrows = Notes { lines: [], actions: [], decisions: [] }
+    let drawn = helpers.json.Obj.new()
+    drawn.put("links", helpers.json.list(helpers.dict.items_at(board, "arrows").filter { a => a.is_object() }))
+    arrows.links(drawn.done(), names)
+    if arrows.lines.len() == 0 { return }
+    if out.lines.len() > 0 { out.lines.push("") }
+    out.lines.push("**Arrows**")
+    for l in arrows.lines { out.lines.push(l.clone()) }
+}

@@ -13,9 +13,10 @@ from lml_common import append_jsonl, now_local
 
 
 def kill_group(pid):
+    """Kill a process group, if any of it is left. macOS answers EPERM for one whose processes have all just ended."""
     try:
         os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 

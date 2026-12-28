@@ -3,9 +3,10 @@ import json
 import pytest
 
 from conftest import make_session, part, row
+import lml_common
 from live_answer import context
 from live_meeting_nudge import tick
-from lml_common import read_json, read_jsonl, select_session
+from lml_common import append_jsonl, load_sessions, read_json, read_jsonl, select_session
 
 
 def test_unterminated_final_line_is_ignored_even_when_it_parses(tmp_path):
@@ -20,6 +21,17 @@ def test_tail_cut_inside_a_multibyte_character(tmp_path):
     path = tmp_path / 'transcript.jsonl'
     path.write_bytes(b'{"text": "caf\xc3\xa9"}\n{"text": "caf\xc3')
     assert read_jsonl(path) == [{'text': 'café'}]
+
+
+def test_the_forgotten_list_is_read_once_however_many_sessions_there_are(root, now, monkeypatch):
+    sids = [f'20261013-1000{n:02d}-abcd' for n in range(20)]
+    for sid in sids:
+        make_session(root, now, sid=sid)
+    append_jsonl(root / 'forgotten.jsonl', {'sid': sids[3], 'at': now.isoformat()})
+    reads = []
+    monkeypatch.setattr(lml_common, 'read_jsonl', lambda path: reads.append(path.name) or read_jsonl(path))
+    assert sorted(session.sid for session in load_sessions(root, now)) == sids[:3] + sids[4:]
+    assert reads == ['forgotten.jsonl']
 
 
 def test_in_person_phone_session_with_marks_is_read(root, now, hermes):

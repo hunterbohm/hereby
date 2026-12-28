@@ -1,0 +1,30 @@
+name: Set up Blood
+description: Installs the pinned Blood toolchain (checksum verified) and the Clang it links with, on Linux.
+# To upgrade Blood on purpose, change `version` and `sha256` together, and the pin in blood/scripts/build. The checksum is
+# the one GitHub lists for blood-<version>-linux-x86_64.tar.gz on the anomalyco/blood release.
+inputs:
+  version:
+    default: "0.0.19"
+  sha256:
+    default: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/blood.tar.gz"
+        dir="$HOME/.blood/toolchains/v$VERSION"
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends clang lld >/dev/null
+        curl -fsSL --retry 3 --connect-timeout 20 -o "$archive" \
+          "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+        echo "$SHA256  $archive" | sha256sum -c -
+        mkdir -p "$dir" "$HOME/.blood/bin"
+        tar -xzf "$archive" -C "$dir"
+        ln -sfn "toolchains/v$VERSION" "$HOME/.blood/default"
+        ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+        "$HOME/.blood/bin/blood" --version

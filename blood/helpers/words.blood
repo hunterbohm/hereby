@@ -1,0 +1,47 @@
+/// A command line from the settings or the environment, cut into words as Python's `shlex.split` cuts it.
+namespace helpers.words
+
+/// The words, and none when a quote is left open or a `\` ends the text.
+pub fn split(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote = 0u8
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        i = i + 1
+        if quote != 0u8 && c == quote { quote = 0u8; continue }
+        if c == 92u8 && quote != 39u8 {
+            if i == b.len { return .None }
+            // Between double quotes a `\` stays unless it is before `"` or `\`.
+            if quote == 34u8 && b[i] != 34u8 && b[i] != 92u8 { word.push_byte(c) }
+            word.push_byte(b[i])
+            open = true
+            i = i + 1
+            continue
+        }
+        if quote == 0u8 && (c == 34u8 || c == 39u8) { quote = c; open = true; continue }
+        if quote == 0u8 && (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) {
+            if open { out.push(word.to_str() ?? ""); word = std.bytes.Bytes.new(); open = false }
+            continue
+        }
+        word.push_byte(c)
+        open = true
+    }
+    if quote != 0u8 { return .None }
+    if open { out.push(word.to_str() ?? "") }
+    .Some(move out)
+}
+
+/// A word as a shell reads it back, the way Python's `shlex.quote` writes it.
+pub fn quote(word: str) -> str {
+    let b: [u8] = word
+    let plain = b.len > 0
+    for c in b {
+        // Letters, digits, `_` and `@%+=:,./-`.
+        if !(c >= 97u8 && c <= 122u8 || c >= 64u8 && c <= 90u8 || c >= 43u8 && c <= 58u8 || c == 37u8 || c == 61u8 || c == 95u8) { plain = false }
+    }
+    if plain { word.clone() } else { "'${std.text.replace(word.clone(), "'", "'\"'\"'")}'" }
+}

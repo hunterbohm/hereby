@@ -5,13 +5,12 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import event, make_session, part, row
-from lml_common import append_jsonl, atomic_write, dt, now_local, read_json, read_jsonl, root_path
+from lml_common import append_jsonl, atomic_write, read_json, read_jsonl
 from lml_hermes import header
 from lml_records import Record
 from lml_screen import ScreenFailed
 import live_meeting_nudge
 from live_meeting_nudge import instructions, gate, main, throttle, tick
-from test_health import call, heartbeat, schedule
 
 
 def candidate(**changes):
@@ -70,9 +69,7 @@ def test_shorthand_contradiction_tick_is_suppressed(root, now, hermes):
     atomic_write(root / 'briefs/event.md', Record('last.md', '2026-09-30', prior).render())
     hermes.reply = json.dumps(candidate(kind='contradiction', current_quote=current,
                                        record_quote=prior, subject='phase'))
-    delivered = []
-    assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes, deliver=delivered.append) == ''
-    assert not delivered
+    assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes) == ''
     assert read_jsonl(root / 'nudges/20261013-100000-abcd.jsonl')[0]['gate'] == 'shorthand'
 
 
@@ -177,7 +174,7 @@ def test_print_only_uses_stderr(root, now, hermes, capsys):
     assert tick(root=root, now=now, print_only=True, runner=hermes, hermes_runner=hermes) == ''
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert captured.err.startswith('[NUDGE WOULD SEND] Heads up:')
+    assert captured.err.startswith('[NUDGE WOULD SHOW] Heads up:')
 
 
 def test_test_session_in_production_root_is_refused(tmp_path, now, hermes, capsys):
@@ -314,11 +311,9 @@ def test_screen_positive_failing_the_gate_skips_the_strong_model(root, now, herm
 
 def test_gate_passing_screen_positive_is_confirmed_once_then_sent(root, now, hermes):
     hermes.reply = json.dumps(candidate())
-    delivered = []
     screen = Screen(candidate(text='Screen wording.'))
-    message = tick(root=root, now=now, runner=hermes, hermes_runner=hermes, deliver=delivered.append, screen=screen)
+    message = tick(root=root, now=now, runner=hermes, hermes_runner=hermes, screen=screen)
     assert message == 'Heads up: The prior budget was $90,000. (on record: 2026-09-30, last.md)'
-    assert delivered == [message]
     assert hermes.count == 1
     confirm = hermes.prompts[0]
     assert 'A fast screen proposed the candidate below' in confirm
@@ -333,10 +328,7 @@ def test_gate_passing_screen_positive_is_confirmed_once_then_sent(root, now, her
                                           ('not json', 'no_nudge')])
 def test_confirm_that_fails_sends_nothing(root, now, hermes, reply, reason):
     hermes.reply = reply if isinstance(reply, str) else json.dumps(reply)
-    delivered = []
-    assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes, deliver=delivered.append,
-                screen=Screen(candidate())) == ''
-    assert delivered == []
+    assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes, screen=Screen(candidate())) == ''
     assert hermes.count == 1
     assert cursor(root) == 1
     assert nudge_log(root) == [('confirm', reason)]
@@ -347,6 +339,27 @@ def test_first_three_minutes_throttle_applies_before_the_strong_model(root, now,
     assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes, screen=Screen(candidate())) == ''
     assert hermes.calls == []
     assert nudge_log(root) == [('screen', 'first_three_minutes')]
+
+
+@pytest.mark.parametrize('limit,call_age,state', [
+    ('first_three_minutes', 60, {}),
+    ('session_limit', 900, {'sent': 3}),
+    ('ten_minutes', 900, {'sent': 1, 'last_sent': '2026-10-13T10:07:00-05:00'}),
+])
+def test_a_limited_check_asks_no_model_and_its_lines_never_raise_a_nudge_later(root, now, hermes, limit, call_age, state):
+    started_at = (now - timedelta(seconds=call_age)).isoformat()
+    make_session(root, now, started_at=started_at)
+    atomic_write(root / f'nudges/{SID}.state.json', {'cursor': 0, 'sent': 0, 'records_sent': [], **state})
+    hermes.reply = json.dumps(candidate())
+    screen = Screen(ScreenFailed('credential'))
+    assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes, screen=screen) == ''
+    assert {'screen': len(screen.prompts), 'strong': hermes.count} == {'screen': 0, 'strong': 0}
+    assert cursor(root) == 1
+    assert nudge_log(root) == [('screen', limit)]
+    later = now + timedelta(minutes=3)
+    make_session(root, later, started_at=started_at)
+    assert tick(root=root, now=later, runner=hermes, hermes_runner=hermes, screen=screen) == ''
+    assert hermes.count == 0
 
 
 def test_send_throttles_still_apply_after_a_confirmed_send(root, now, hermes):
@@ -417,7 +430,19 @@ def test_print_only_confirmed_nudge_goes_to_stderr(root, now, hermes, capsys):
     assert tick(root=root, now=now, print_only=True, runner=hermes, hermes_runner=hermes, screen=Screen(candidate())) == ''
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert captured.err.startswith('[NUDGE WOULD SEND] Heads up:')
+    assert captured.err.startswith('[NUDGE WOULD SHOW] Heads up:')
+
+
+def test_a_print_run_shows_nothing_in_the_call_and_uses_none_of_its_nudges(root, now, hermes, capsys):
+    hermes.reply = json.dumps(candidate())
+    for text in ('Hello there', 'The budget is $70,000.'):
+        make_session(root, now, rows=[row(text)])
+        tick(root=root, now=now, print_only=True, runner=hermes, hermes_runner=hermes)
+        assert not list((root / 'nudges').glob('*.json*'))
+    printed = capsys.readouterr().err
+    message = tick(root=root, now=now, runner=hermes, hermes_runner=hermes)
+    assert message and printed == f'[NUDGE WOULD SHOW] {message}\n'
+    assert nudge_log(root) == [('strong', 'sent')]
 
 
 def run_main(monkeypatch, capsys, *args, code=0):
@@ -426,37 +451,25 @@ def run_main(monkeypatch, capsys, *args, code=0):
     return capsys.readouterr()
 
 
-@pytest.fixture
-def stale_before_a_call():
-    root, now = root_path(), now_local()
-    schedule(root, now, call(now))
-    heartbeat(root, now, age=7 * 60)
-    return root
+def test_a_nudge_is_a_notice_in_the_live_window_and_is_never_printed_or_sent(root, now, hermes, monkeypatch, capsys):
+    """Whatever the job that runs this prints is sent to the user, so a nudge that passes every gate prints nothing:
+    it is written to the session's nudge file, and the Mac's status feed is all that shows it."""
+    from lml_status import live_session
+    from lml_common import load_sessions
+    hermes.reply = json.dumps(candidate())
+    monkeypatch.setattr(live_meeting_nudge, 'tick', lambda **kwargs: tick(root=root, now=now, runner=hermes,
+                                                                          hermes_runner=hermes, **kwargs))
+    shown = run_main(monkeypatch, capsys)
+    assert (shown.out, shown.err) == ('', '')
+    assert nudge_log(root) == [('strong', 'sent')]
+    warnings = live_session(root, load_sessions(root, now), now, now.tzinfo)['warnings']
+    assert [(warning['n'], warning['text']) for warning in warnings] == [(1, 'The prior budget was $90,000.')]
+    assert 'deliver' not in tick.__code__.co_varnames and not hasattr(live_meeting_nudge, 'health_check')
 
 
-def test_main_texts_a_recorder_alert_once_before_a_call(stale_before_a_call, monkeypatch, capsys):
-    first = run_main(monkeypatch, capsys)
-    assert first.out.startswith('Hereby problem before Budget sync at ') and first.out.count('\n') == 1
-    assert 'Hereby on the MacBook last checked in 7 minutes ago.' in first.out and first.err == ''
-    assert run_main(monkeypatch, capsys).out == ''
-
-
-def test_main_print_only_previews_the_alert_on_stderr(stale_before_a_call, monkeypatch, capsys):
-    preview = run_main(monkeypatch, capsys, '--print')
-    assert preview.out == '' and preview.err.startswith('[ALERT WOULD SEND] Hereby problem before Budget sync at ')
-    assert not (stale_before_a_call / 'health.json').exists()
-    assert run_main(monkeypatch, capsys).out == preview.err.removeprefix('[ALERT WOULD SEND] ')
-
-
-def test_main_alert_and_tick_fail_independently(stale_before_a_call, monkeypatch, capsys):
+def test_main_keeps_a_failure_off_stdout_and_never_quotes_it(monkeypatch, capsys):
     def failing_tick(**kwargs):
         raise RuntimeError('PRIVATE TRANSCRIPT')
     monkeypatch.setattr('live_meeting_nudge.tick', failing_tick)
-    alert = run_main(monkeypatch, capsys, code=1)
-    assert alert.out.startswith('Hereby problem before ') and alert.err == 'Meeting nudge tick failed (RuntimeError).\n'
-    def failing_check(*args, **kwargs):
-        raise OSError('PRIVATE')
-    monkeypatch.setattr('live_meeting_nudge.health_check', failing_check)
-    monkeypatch.setattr('live_meeting_nudge.tick', lambda deliver, **kwargs: deliver('Heads up: nudge.'))
-    nudge = run_main(monkeypatch, capsys, code=1)
-    assert (nudge.out, nudge.err) == ('Heads up: nudge.\n', 'Hereby health check failed (OSError).\n')
+    failed = run_main(monkeypatch, capsys, code=1)
+    assert (failed.out, failed.err) == ('', 'Meeting nudge check failed (RuntimeError).\n')

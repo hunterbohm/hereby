@@ -92,7 +92,8 @@ def offenders(root, names, terms=TERMS):
 
 
 def test_no_tracked_file_names_a_person_or_client():
-    file, required = private_source(os.environ.get('HEREBY_PRIVATE_NAMES'), Path.home())
+    # Not Path.home(), which conftest.py makes an empty folder.
+    file, required = private_source(os.environ.get('HEREBY_PRIVATE_NAMES'), Path(os.environ['HEREBY_TESTS_REAL_HOME']))
     extra = private_names(file, required)
     if not extra:
         warnings.warn(f'no private names at {file}, so client and people names were not checked')

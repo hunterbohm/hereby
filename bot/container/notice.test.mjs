@@ -6,11 +6,11 @@ import { DEFAULT_NOTICE, Notice, PIN_MS, PIN_TRIES, RETRY_MS } from './notice.mj
 // A chat that shows what was said, unless it drops it or refuses it.
 function chat({ drop = 0, refuse = 0, show = (text) => text } = {}) {
   let now = 0;
-  const made = { said: [], messages: [], waits: 0 };
+  const made = { said: [], messages: [], waits: [] };
   made.notice = (text) => new Notice({
     text,
     now: () => now,
-    wait: async () => { made.waits += 1; },
+    wait: async (ms) => { made.waits.push(ms); },
     shown: async () => made.messages,
     say: async (words) => {
       if (refuse-- > 0) throw new Error('chat is turned off\nby the host');
@@ -39,7 +39,7 @@ test('a notice the chat does not show is tried again soon, and one that went out
   assert.equal(await notice.step(), false);
   assert.deepEqual(notice.status(), { state: 'retrying', tries: 1, error: 'the notice did not show in the chat', at: null,
     pinned: null });
-  assert.equal(made.waits, 5, 'the chat was read six times, a second apart');
+  assert.deepEqual(made.waits, [100, 200, 400, 800, 1500, 2000], 'the chat was read seven times over five seconds, soon at first');
   made.at(2999);
   assert.equal(await notice.step(), false, 'not due yet');
   assert.equal(notice.tries, 1);

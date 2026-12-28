@@ -3,8 +3,12 @@
 
 Fast-forwards a clean checkout on `main` to `origin/main` once GitHub CI has passed
 on that commit and no meeting recording or meeting bot is currently active. Runs a
-syntax + import self-check (and mini/install.sh when installer or Hermes wrapper files
-change) and rolls back automatically if any check fails.
+syntax + import self-check (and mini/install.sh when the installer, the timed jobs or
+the Hermes skills change) and rolls back automatically if any check fails.
+
+It runs as one of Hereby's own timed jobs (`hereby-job run auto-update`), so an update
+can re-run the installer that schedules it. The installer leaves the entry of the job
+it is running under alone until this run has ended.
 """
 from __future__ import annotations
 
@@ -15,22 +19,29 @@ import os
 import re
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
+from hereby_jobs import FAILURES
 from live_meeting_health import recording as live_recording
-from lml_common import now_local, read_json, root_path
+from lml_common import atomic_write, dt, now_local, read_json, root_path
 from meeting_bot import ACTIVE as ACTIVE_BOT_PHASES
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+# A commit that failed FAILURES times, which is when the user is told, is left alone this long before each further try.
+RETRY = timedelta(hours=6)
 INSTALL_TRIGGERS = (
     'mini/install.sh',
-    'mini/hermes-',
+    'mini/hereby_jobs.py',
+    'mini/hereby-job',
+    'mini/hereby-cli',
     'hermes/skills/',
 )
 SELF_CHECK_MODULES = (
     'lml_common',
     'live_meeting_health',
+    'hereby_jobs',
     'meeting_bot',
     'meeting_board',
     'board_brain',
@@ -120,6 +131,13 @@ def self_check(repo: Path, *, python_bin: str = sys.executable, runner=run) -> t
     return True, 'ok'
 
 
+def failed_before(bot_root: Path, target: str) -> dict:
+    """What is kept about the last failed update when it was to `target`, else {}. Only when the rollback failed too, it
+    has `before`, the commit that the checkout has to go back to, and `install`, whether an install is still owed."""
+    failed = read_json(bot_root / 'auto-update-failed.json', {})
+    return failed if failed.get('commit') == target else {}
+
+
 def update_once(
     repo: Path,
     *,
@@ -136,31 +154,48 @@ def update_once(
     if branch.returncode != 0 or branch.stdout.strip() != 'main':
         return 0, f'skipped: branch is {branch.stdout.strip() or "unknown"}, not main'
 
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    broken = failed_before(bot_root, head)
+    before = broken.get('before', head)
+
+    def later(reason):
+        """Puts the update off: a clean run, unless the checkout is still on a commit whose rollback failed."""
+        return (1, f'{reason}; {broken["message"]}') if before != head else (0, reason)
+
     dirty = git(repo, 'status', '--porcelain', '--untracked-files=no')
     if dirty.returncode != 0 or dirty.stdout.strip():
-        return 0, 'skipped: checkout has uncommitted tracked changes'
+        return later('skipped: checkout has uncommitted tracked changes')
 
     fetched = git(repo, 'fetch', '--quiet', 'origin', 'main')
     if fetched.returncode != 0:
-        return 0, f'skipped: git fetch failed ({fetched.stderr.strip()[:120]})'
+        return later(f'skipped: git fetch failed ({fetched.stderr.strip()[:120]})')
 
-    before = git(repo, 'rev-parse', 'HEAD').stdout.strip()
     target = git(repo, 'rev-parse', 'origin/main').stdout.strip()
     if before == target:
         return 0, ''
 
+    # Still a failed run while it is left alone, so that the user hears of it and no clean run in between hides it.
+    tried_at = now or now_local()
+    failed = failed_before(bot_root, target)
+    if failed.get('tries', 0) >= FAILURES and timedelta(0) <= tried_at - dt(failed['at']) < RETRY:
+        return 1, f'skipped: {failed["message"]}'
+
     if not skip_ci_check:
-        ok, reason = ci_green(github_slug(repo), target, runner=runner)
+        try:
+            ok, reason = ci_green(github_slug(repo), target, runner=runner)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # `gh` is not installed or hangs. A failed run, so that the user hears that updates have stopped.
+            return 1, f'could not read CI status ({exc})'
         if not ok:
-            return 0, f'waiting: {reason}'
+            return later(f'waiting: {reason}')
 
     busy = call_busy(lml_root, bot_root, now=now)
     if busy:
-        return 0, f'deferred: {busy}'
+        return later(f'deferred: {busy}')
 
     changed_res = git(repo, 'diff', '--name-only', f'{before}..{target}')
     changed = [line.strip() for line in changed_res.stdout.splitlines() if line.strip()]
-    run_install = (not skip_install) and needs_install(changed)
+    run_install = (not skip_install) and (needs_install(changed) or broken.get('install', False))
 
     if dry_run:
         note = f'would update {before[:10]} -> {target[:10]} ({len(changed)} files)'
@@ -184,18 +219,27 @@ def update_once(
         detail = f'{type(exc).__name__}: {str(exc)[:200]}'
 
     if not ok:
-        reset = git(repo, 'reset', '--hard', before)
+        kept = {'commit': target, 'tries': failed.get('tries', 0) + 1, 'at': tried_at.isoformat()}
+        try:
+            reset = git(repo, 'reset', '--hard', before)
+        except subprocess.TimeoutExpired as exc:
+            reset = subprocess.CompletedProcess(exc.cmd, 124, '', str(exc))
         if reset.returncode != 0:
             # The checkout is left on the broken commit: say so, rather than that it was rolled back.
-            return 1, (f'rollback of {target[:10]} to {before[:10]} FAILED, checkout left at {target[:10]}: '
+            message = (f'rollback of {target[:10]} to {before[:10]} FAILED, checkout left at {target[:10]}: '
                        f'{(reset.stderr or reset.stdout).strip()[:160]}; update failed because {detail}')
-        if run_install:
-            try:
-                runner(['sh', str(repo / 'mini' / 'install.sh')], cwd=repo, timeout=120)
-            except Exception:
-                pass
-        return 1, f'rolled back {target[:10]} -> {before[:10]}: {detail}'
+            kept.update(before=before, install=run_install)
+        else:
+            if run_install:
+                try:
+                    runner(['sh', str(repo / 'mini' / 'install.sh')], cwd=repo, timeout=120)
+                except Exception:
+                    pass
+            message = f'rolled back {target[:10]} -> {before[:10]}: {detail}'
+        atomic_write(bot_root / 'auto-update-failed.json', {**kept, 'message': message})
+        return 1, message
 
+    (bot_root / 'auto-update-failed.json').unlink(missing_ok=True)
     msg = f'updated {before[:10]} -> {target[:10]}'
     if run_install:
         msg += ' (ran mini/install.sh)'

@@ -1,0 +1,191 @@
+/// Tells the user when Hereby is not ready for a call, misses one, or records without sound; and `deliver`, which every
+/// message to the user goes through.
+namespace helpers.health
+
+const MINUTE: i64 = 60_000_000
+const LEAD: i64 = 600_000_000
+const GRACE: i64 = 180_000_000
+const STALE: i64 = 180_000_000
+const KEEP: i64 = 172_800_000_000
+
+/// A command line from the environment that Python's `shlex` refuses.
+pub struct BadWords { }
+
+/// A value the way Python's `str` writes it.
+pub fn shown(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        _ => v.encode(),
+    }
+}
+
+/// `9:05 AM`, in the moment's own offset.
+pub fn clock(m: helpers.moment.Moment) -> str {
+    let time = m.civil().time
+    let hour = time.hour.to_u64()
+    let minute = "${time.minute.to_u64() + 100}"
+    "${if hour % 12 == 0 { 12 } else { hour % 12 }}:${minute[1..3]} ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+/// The microphone and system audio, when the heartbeat does not say they work; or, with `denied`, when it says they do not.
+fn missing(heartbeat: std.json.Value, denied: bool) -> str {
+    let names: Vec<str> = []
+    for (key, name) in [("mic_ok", "microphone"), ("audio_ok", "system audio")] {
+        let said: Option<bool> = if helpers.json.at(heartbeat, key) is .Bool { value } { .Some(value) } else { .None }
+        if if denied { said == .Some(false) } else { said != .Some(true) } { names.push(name.clone()) }
+    }
+    std.text.join(names, " or ")
+}
+
+fn problem(heartbeat: std.json.Value, now: helpers.moment.Moment) -> str {
+    let .Some(received) = helpers.moment.at(heartbeat, "received_at") else { return "Hereby on the MacBook has not checked in" }
+    let age = now.us - received.us
+    if age > STALE { return "Hereby on the MacBook last checked in ${age / MINUTE} minutes ago" }
+    let without = missing(heartbeat, false)
+    if without == "" { "" } else { "Hereby has no $without access" }
+}
+
+struct Call { start: helpers.moment.Moment, key: str, event: std.json.Value }
+
+/// The calls among the events that `fits` picks by their start and end. Only a missed call needs an end.
+fn calls(schedule: std.json.Value, needs_end: bool, prefix: str, fits: |i64, i64| -> bool) -> Vec<Call> {
+    let out: Vec<Call> = []
+    let .List { items } = helpers.json.at(schedule, "events") else { return move out }
+    for i in 0..items.len() {
+        let event: std.json.Value = items.get(i).clone()
+        let .Some(start) = helpers.moment.at(event, "start") else { continue }
+        let end = start
+        if needs_end { let .Some(at) = helpers.moment.at(event, "end") else { continue }; end = at }
+        let key = event.get("key") ?? continue
+        if (helpers.json.is_on(event, "meeting_url") || helpers.json.is_on(event, "has_conference")) && fits(start.us, end.us) {
+            out.push(Call { start, key: "$prefix${shown(key)}", event })
+        }
+    }
+    out.sort_by { (a: Call, b: Call) -> Ordering => if a.start.us == b.start.us { a.key.cmp(b.key) } else { a.start.us.cmp(b.start.us) } }
+    move out
+}
+
+/// Whether a meeting is being recorded now.
+pub fn recording(root: str, now: helpers.moment.Moment) -> bool needs { std.sys.Fs } {
+    for s in helpers.sessions.load(root, now) { if s.live { return true } }
+    false
+}
+
+/// The alert key and text when Hereby is recording but reports no mic or system audio. The Mac reports a mic that will not
+/// start or hears only zeros as mic_ok false.
+fn capture_issue(heartbeat: std.json.Value, now: helpers.moment.Moment) -> Option<(str, str)> {
+    if (helpers.json.str_at(heartbeat, "state") ?? "") != "recording" || !helpers.json.is_on(heartbeat, "sid") { return .None }
+    let received = helpers.moment.at(heartbeat, "received_at")?
+    if now.us - received.us > STALE { return .None }
+    let without = missing(heartbeat, true)
+    if without == "" { return .None }
+    .Some(("capture:${shown(helpers.json.at(heartbeat, "sid"))}", "Hereby is recording but is getting no $without audio. Check the input device in Sound settings, or press Stop and then Start in Hereby's menu bar."))
+}
+
+/// The alerts sent in the last two days.
+fn alerted(root: str, now: helpers.moment.Moment) -> helpers.json.Obj needs { std.sys.Fs } {
+    let out = helpers.json.Obj.new()
+    let .Object { keys, values } = helpers.json.at(helpers.json.read("$root/health.json"), "alerted") else { return move out }
+    for i in 0..keys.len() {
+        if values.get(i).as_str() is .Some(text) && helpers.moment.parse(text) is .Some(when) && now.us - when.us < KEEP { out.put(keys.get(i), values.get(i).clone()) }
+    }
+    move out
+}
+
+/// What is wrong now, as alert keys and texts.
+fn problems(root: str, now: helpers.moment.Moment) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let schedule = helpers.json.read("$root/schedule.json")
+    let soon = calls(schedule, false, "", |start, _| start > now.us && start - now.us <= LEAD)
+    // Keyed apart from the alert before the same call.
+    let missed = calls(schedule, true, "live:", |start, end| start + GRACE <= now.us && now.us < end)
+    let beat = helpers.json.read("$root/heartbeat.json")
+    let out: Vec<(str, str)> = []
+    let issue = if soon.len() > 0 { problem(beat, now) } else { "" }
+    if issue != "" {
+        for c in soon {
+            let title = if helpers.json.is_on(c.event, "title") { shown(helpers.json.at(c.event, "title")) } else { "your meeting" }
+            out.push((c.key.clone(), "Hereby problem before $title at ${clock(helpers.moment.Moment { us: c.start.us, offset: now.offset })}: $issue."))
+        }
+    }
+    if missed.len() > 0 && !recording(root, now) {
+        let why = problem(beat, now)
+        if why == "" { why = "no session is running" }
+        for c in missed {
+            let title = if helpers.json.is_on(c.event, "title") { shown(helpers.json.at(c.event, "title")) } else { "your call" }
+            out.push((c.key.clone(), "Hereby is not recording $title (started ${clock(helpers.moment.Moment { us: c.start.us, offset: now.offset })}): $why. If you are on the call, press Start in Hereby's menu bar."))
+        }
+    }
+    if capture_issue(beat, now) is .Some(c) { out.push(c) }
+    move out
+}
+
+fn pending(all: Vec<(str, str)>, sent: helpers.json.Obj) -> Vec<(str, str)> { [a.clone() for a in all if !sent.has(a.0)] }
+
+/// Sends what is wrong now, once per meeting each: a call starts within 10 minutes and Hereby is not ready, a call has been
+/// under way 3 minutes with no live recording, or a recording gets no mic or system audio. False when a message did not
+/// go out: it is not marked as sent, so the next run sends whatever is still wrong then.
+fn check(root: str, now: helpers.moment.Moment, dry_run: bool) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, helpers.settings.Wrong, BadWords }
+{
+    let all = problems(root, now)
+    if all.len() == 0 { return true }
+    if dry_run {
+        let new = pending(all, alerted(root, now))
+        if new.len() > 0 { std.sys.Stdio.eprintln("[ALERT WOULD SEND] ${std.text.join([a.1.clone() for a in new], "\n")}") }
+        return true
+    }
+    let held = helpers.files.lock("$root/.health.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move held)
+    let sent = alerted(root, now)
+    let new = pending(all, sent)
+    if new.len() == 0 { return true }
+    if !deliver(std.text.join([a.1.clone() for a in new], "\n"))? { return false }
+    for a in new { sent.text(a.0, now.iso()) }
+    let o = helpers.json.Obj.new()
+    o.put("alerted", sent.done())
+    helpers.files.replace("$root/health.json", helpers.json.encode(o.done()).view_of())?
+    true
+}
+
+/// Hereby's one way to tell the user something: `hermes send` to the channel $HEREBY_BOT_DELIVER names (photon when unset).
+/// `local` sends nothing and keeps the line in <root>/jobs/messages.log. True when it went. The text goes in on standard
+/// input, so it is never in a process list.
+pub fn deliver(text: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, helpers.settings.Wrong, BadWords } {
+    let target = helpers.child.env("HEREBY_BOT_DELIVER") ?? "photon"
+    if target == "local" {
+        let dir = "${helpers.root.path()?}/jobs"
+        helpers.files.private_dir(dir)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/messages.log"), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${helpers.moment.now().stamp()} ${helpers.notes.squeeze(text)}\n")?
+        return true
+    }
+    let words = hermes()?
+    for w in ["send", "--to", target, "--quiet", "--file", "-"] { words.push(w.clone()) }
+    let ask = helpers.child.ask(words, 60)
+    ask.input = .Some(text.clone())
+    helpers.child.run(ask).is_ok()
+}
+
+/// The words that start Hermes.
+pub fn hermes() -> Vec<str> needs { std.sys.Env } fails { BadWords } {
+    helpers.words.split(std.sys.Env.var("LML_LLM_CMD").unwrap_or("hermes")) ?? fail BadWords { }
+}
+
+/// `live_meeting_health.py [--print]`.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let me = helpers.args.Command { name: "live_meeting_health.py", words: [], flags: ["print"], about: "\noptions:\n  -h, --help  show this help message and exit\n  --print\n" }
+    let asked = match me.read(args, |_, _| .None) { .Ok(a) => a, .Err(code) => return code }
+    let failed = ""
+    let sent = try { check(helpers.root.path()?, helpers.moment.now(), asked.flags.len() > 0)? } catch {
+        std.sys.IoError { kind, .. } => { failed = helpers.child.exception(kind); false },
+        helpers.settings.Wrong { .. } => { failed = "SettingsError"; false },
+        BadWords { } => { failed = "ValueError"; false },
+    }
+    // Exit 1 is for the job's failure count (`hereby-job run health`).
+    if failed != "" { std.sys.Stdio.eprintln("Hereby health check failed ($failed)."); return 1 }
+    if !sent { std.sys.Stdio.eprintln("a message for you could not be sent"); return 1 }
+    0
+}

@@ -112,7 +112,7 @@ public struct PanelMoment: Codable, Sendable, Equatable {
     public init(at: Date, text: String) { self.at = at; self.text = text }
 }
 
-/// A mid-call warning Hermes texted during the live session; n counts from 1 (at most 3).
+/// A mid-call nudge raised during the live session, shown only in the live call window; n counts from 1 (at most 3).
 public struct PanelWarning: Codable, Sendable, Equatable {
     public var at: Date
     public var text: String
@@ -260,7 +260,7 @@ public struct RecorderSnapshot: Sendable, Equatable {
     /// The last session this run forgot, from any route (the panel, the command line, the mini), so the panel never
     /// keeps showing it as paused.
     public var forgottenSid: String?
-    /// Set while the ended call `sid` is held in case it comes back: when it files if it does not.
+    /// Set while the ended call `sid` is held in case it comes back: until when.
     public var heldUntil: Date?
     /// Each permission's own state; `micOK` and `audioOK` also go false when a granted source goes silent.
     public var access = AccessState()

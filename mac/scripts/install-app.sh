@@ -210,7 +210,10 @@ if [[ $managed == 1 ]]; then
     started_new=$stopped
     restart
     new_pid=""
-    for _ in $(seq 1 100); do new_pid="$(job_field pid)"; [[ -n "$new_pid" ]] && break; sleep 0.1; done
+    # Ten seconds for the real launchctl. The tests' stub answers at once, so waiting on it only burns CI time.
+    tries=100
+    [[ -z "${LML_LAUNCHCTL:-}" ]] || tries=3
+    for _ in $(seq 1 "$tries"); do new_pid="$(job_field pid)"; [[ -n "$new_pid" ]] && break; sleep 0.1; done
     [[ -n "$new_pid" ]] || { printf 'Hereby did not start.\n' >&2; exit 1; }
     # Confirm the new process stays up past immediate launch crashes (dyld, bad signature, init failure).
     [[ -n "${LML_LAUNCHCTL:-}" ]] || sleep 1

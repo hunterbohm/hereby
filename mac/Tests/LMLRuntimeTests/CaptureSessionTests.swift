@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import Foundation
 import LMLCore
@@ -81,6 +82,14 @@ private struct HearingTranscriber: Transcriber {
         for await event in events {
             if case .chunk(let chunk) = event, let id = chunk.runID { hearing.runs.withLock { if !$0[index].contains(id) { $0[index].append(id) } } }
         }
+    }
+}
+/// The samples each analyzer was given, one list per analyzer, in the order the analyzers started.
+private final class SampleTranscriber: Transcriber {
+    let heard = Mutex<[[Float]]>([])
+    func run(_ events: AsyncStream<CaptureEvent>) async throws {
+        let index = heard.withLock { $0.append([]); return $0.count - 1 }
+        for await event in events { if case .chunk(let chunk) = event { heard.withLock { $0[index] += chunk.samples } } }
     }
 }
 /// Holds back whatever waits on it until the test opens it. A wait that is cancelled throws, as an analyzer does.
@@ -530,7 +539,7 @@ private func chunk(_ level: Float) -> AudioChunk { AudioChunk(samples: [Float](r
         let writer = SessionWriter(sid: sid, startedAt: epoch, directory: paths.session(sid), test: true, kind: .call)
         try await writer.activate(at: epoch)
         let capture = call(FakeSystemAudio(), transcriber: SlowToFinishTranscriber(release: release, fails: true), writer: writer,
-                           recording: paths.audio.appendingPathComponent(sid + ".caf"))
+                           recording: paths.audio.appendingPathComponent(sid + ".wav"))
         listener.capture = capture
         try await capture.start()
         try await listener.holdCall(at: epoch.addingTimeInterval(60))
@@ -561,7 +570,7 @@ private func chunk(_ level: Float) -> AudioChunk { AudioChunk(samples: [Float](r
         let writer = SessionWriter(sid: sid, startedAt: epoch, directory: paths.session(sid), test: true, kind: .call)
         try await writer.activate(at: epoch)
         let capture = call(audio, transcriber: QuietTranscriber(), writer: writer,
-                           recording: paths.audio.appendingPathComponent(sid + ".caf"))
+                           recording: paths.audio.appendingPathComponent(sid + ".wav"))
         listener.capture = capture
         try await capture.start()
         audio.stopping = Gate()
@@ -574,6 +583,159 @@ private func chunk(_ level: Float) -> AudioChunk { AudioChunk(samples: [Float](r
         #expect(labels.withLock { $0 } == 0)
         #expect(await writer.metadata().state != .closed)
         #expect(!FileManager.default.fileExists(atPath: paths.session(sid).path))
+    }
+
+    /// The whole point: the notes start while the call may still come back, and one that does stays one meeting.
+    @Test func aHeldCallIsFiledAtOnceAndFiledAgainIfItComesBack() async throws {
+        let labels = Mutex<[Double]>([])
+        let held = try await heldCall { url in
+            let audio = try AVAudioFile(forReading: url)
+            labels.withLock { $0.append(Double(audio.length) / audio.processingFormat.sampleRate) }
+        }
+        defer { try? FileManager.default.removeItem(at: held.root) }
+        let capture = try #require(held.listener.capture), sid = held.writer.sid
+        await held.listener.finishLabeling()
+        #expect(await held.writer.metadata().state == .closed)
+        #expect(await held.writer.metadata().ended_at == epoch.addingTimeInterval(60))
+        #expect(FileManager.default.fileExists(atPath: held.speakers.path))
+        #expect(held.listener.capture === capture, "still held")
+        try await held.listener.resumeHeld(capture, at: epoch.addingTimeInterval(90))
+        var meta = await held.writer.metadata()
+        #expect(meta.state == .active); #expect(meta.ended_at == nil); #expect(meta.resumed == 1); #expect(!capture.suspended)
+        try await held.listener.holdCall(at: epoch.addingTimeInterval(200))
+        try await held.listener.end(at: epoch.addingTimeInterval(700), discard: false)
+        await held.listener.finishLabeling()
+        meta = await held.writer.metadata()
+        #expect(meta.state == .closed); #expect(meta.ended_at == epoch.addingTimeInterval(200))
+        let heard = labels.withLock { $0 }
+        #expect(heard.count == 2, "labeled once per end, not again as the wait runs out")
+        #expect(heard[1] > heard[0], "the second labeling hears both parts")
+        #expect(!FileManager.default.fileExists(atPath: held.root.appendingPathComponent("audio/\(sid).wav").path) && held.listener.capture == nil)
+    }
+    /// It comes back while its speakers are still being labeled: that filing must not close it under the live call.
+    @Test func aCallThatComesBackMidFilingStaysOpen() async throws {
+        let labeled = Gate(), stubborn = Mutex(0)
+        let held = try await heldCall { _ in
+            // Does not stop when cancelled, as a model mid-run does not.
+            while (try? await labeled.wait()) == nil { await Task.yield() }
+            stubborn.withLock { $0 += 1 }
+        }
+        defer { try? FileManager.default.removeItem(at: held.root) }
+        try await Task.sleep(for: .milliseconds(30))
+        let capture = try #require(held.listener.capture)
+        try await held.listener.resumeHeld(capture, at: epoch.addingTimeInterval(70))
+        labeled.open()
+        for _ in 0..<100 where stubborn.withLock({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(stubborn.withLock { $0 } == 1)
+        #expect(await held.writer.metadata().state == .active)
+        #expect(!FileManager.default.fileExists(atPath: held.speakers.path))
+        try await held.listener.end(at: epoch.addingTimeInterval(120), discard: false)
+        await held.listener.finishLabeling()
+        #expect(await held.writer.metadata().state == .closed)
+        #expect(FileManager.default.fileExists(atPath: held.speakers.path))
+    }
+    /// The Mac may sleep once this returns, and the mini files only a closed session.
+    @Test func aSleepLabelsAndClosesAHeldCallFirst() async throws {
+        let held = try await heldCall { _ in try await Task.sleep(for: .milliseconds(100)) }
+        defer { try? FileManager.default.removeItem(at: held.root) }
+        await held.listener.prepareForSleep()
+        #expect(await held.writer.metadata().state == .closed)
+        #expect(FileManager.default.fileExists(atPath: held.speakers.path))
+    }
+    @Test func labelingTooLongForTheSleepGoesOnAndKeepsItsSpeakers() async throws {
+        let labeled = Gate()
+        let held = try await heldCall { _ in try await labeled.wait() }
+        defer { try? FileManager.default.removeItem(at: held.root) }
+        await held.listener.prepareForSleep(labelingWithin: 0.05)
+        #expect(await held.writer.metadata().state == .active)
+        labeled.open()
+        await held.listener.finishLabeling()
+        #expect(await held.writer.metadata().state == .closed)
+        #expect(FileManager.default.fileExists(atPath: held.speakers.path))
+    }
+    /// A held call on a Mac with a mini, whose speakers are labeled once `labeling` returns.
+    private func heldCall(labeling: @escaping @Sendable (URL) async throws -> Void) async throws -> (root: URL, listener: Listener, writer: SessionWriter, speakers: URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lml-test-\(UUID().uuidString)")
+        let paths = SessionPaths(root: root, test: true), sid = "20261013-190012-c5d3"
+        var settings = Settings()
+        settings.sshHost = "mini.test"
+        let listener = Listener(paths: paths, options: RunOptions(test: true, noSync: true, noControl: true),
+                                configURL: root.appendingPathComponent("config.json"), settings: settings,
+                                labelSpeakers: { url, _, expected in try await labeling(url); return SpeakerTurns(expected: expected, turns: []) })
+        let writer = SessionWriter(sid: sid, startedAt: epoch, directory: paths.session(sid), test: true, kind: .call)
+        try await writer.activate(at: epoch)
+        let capture = call(FakeSystemAudio(), transcriber: QuietTranscriber(), writer: writer,
+                           recording: paths.audio.appendingPathComponent(sid + ".wav"))
+        listener.capture = capture
+        try await capture.start()
+        try await listener.holdCall(at: epoch.addingTimeInterval(60))
+        return (root, listener, writer, paths.session(sid).appendingPathComponent("speakers.json"))
+    }
+}
+
+@MainActor struct ChunkBatchTests {
+    private static let rate = 48_000.0, size = 512
+    /// Device callback `n` of a run: 512 samples, each its own number, where the device's clock puts them.
+    private func piece(_ n: Int, run: UUID, late: TimeInterval = 0, rate: Double = rate) -> AudioChunk {
+        AudioChunk(samples: (0..<Self.size).map { Float(n * Self.size + $0) }, sampleRate: rate,
+                   at: epoch.addingTimeInterval(Double(n * Self.size) / Self.rate + late), runID: run)
+    }
+    private func batched(_ pieces: [AudioChunk], flush: Bool = true) -> [AudioChunk] {
+        let sent = Mutex<[AudioChunk]>([])
+        let batch = ChunkBatch { chunk in sent.withLock { $0.append(chunk) } }
+        for piece in pieces { batch.add(piece) }
+        if flush { batch.flush(); batch.flush() }
+        return sent.withLock { $0 }
+    }
+    @Test func aSecondOfCallbacksArrivesWholeInTenthsOfASecond() {
+        let run = UUID(), pieces = (0..<94).map { piece($0, run: run) }
+        let sent = batched(pieces)
+        #expect(sent.count == 10)
+        #expect(sent.flatMap(\.samples) == pieces.flatMap(\.samples))
+        for chunk in sent { #expect(abs(chunk.at.timeIntervalSince(epoch) - Double(chunk.samples[0]) / Self.rate) < 0.001) }
+        #expect(batched(pieces, flush: false).count == 9)
+    }
+    @Test func aNewRunAGapOrANewRateStartsItsOwnChunk() {
+        let run = UUID()
+        let pieces = [piece(0, run: run), piece(1, run: run), piece(2, run: UUID()), piece(3, run: run), piece(4, run: run, late: 0.03), piece(5, run: run, late: 0.03, rate: 16_000)]
+        let sent = batched(pieces)
+        #expect(sent.map(\.samples.count) == [2, 1, 1, 1, 1].map { $0 * Self.size })
+        #expect(sent.map(\.at) == [0, 2, 3, 4, 5].map { pieces[$0].at })
+        #expect(sent.flatMap(\.samples) == pieces.flatMap(\.samples))
+    }
+    @Test func aFullChunkGoesStraightOn() {
+        let whole = AudioChunk(samples: [Float](repeating: 0.1, count: 4800), sampleRate: Self.rate, at: epoch)
+        #expect(batched([whole], flush: false).map(\.samples.count) == [4800])
+    }
+    /// The converter holds some of each chunk back, and once dropped a short last chunk whole.
+    @Test(arguments: [16_000.0, 24_000, 44_100, 48_000]) func everySampleComesOutOfTheConverterOnceTheStreamEnds(rate: Double) throws {
+        let input = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+        for last in [1, 37, 480, 1111] {
+            let converter = try #require(AVAudioConverter(from: input, to: output))
+            var given = 0, got = 0
+            for size in [Int](repeating: Int(rate / 10), count: 23) + [last, 512, last] {
+                let buffer = try #require(AVAudioPCMBuffer(pcmFormat: input, frameCapacity: AVAudioFrameCount(size)))
+                buffer.frameLength = buffer.frameCapacity
+                given += size; got += Int(try converter.next(buffer).frameLength)
+            }
+            got += Int(try converter.next(nil).frameLength)
+            #expect(abs(Double(got) - Double(given) * 16_000 / rate) <= 1)
+        }
+    }
+    /// The last few hundredths of a second before a hold and before a stop are held in a batch; both must be heard.
+    @Test func aHoldAndAStopSendTheLastPartialChunk() async throws {
+        let audio = FakeSystemAudio(), hears = SampleTranscriber()
+        let capture = call(audio, transcriber: hears)
+        try await capture.start()
+        for n in 0..<13 { audio.sink?(piece(n, run: audio.runs[0])) }
+        await capture.suspend()
+        try await capture.resume()
+        for n in 0..<3 { audio.sink?(piece(n, run: audio.runs[1])) }
+        try await capture.stop()
+        let sizes = hears.heard.withLock { $0.map(\.count) }.filter { $0 > 0 }
+        #expect(sizes == [1600 + 13 * Self.size, 1600 + 3 * Self.size])
     }
 }
 

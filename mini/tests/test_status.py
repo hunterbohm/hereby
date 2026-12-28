@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 from datetime import timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -29,6 +30,12 @@ def paths(tmp_path):
 
 
 def feed(paths, now):
+    if helpers := os.environ.get('HEREBY_HELPERS'):
+        env = {**os.environ, 'LML_ROOT': str(paths.root), 'MEETING_PROCESSING_STATE': str(paths.processing),
+               'CALENDAR_SYNC_STATE': str(paths.calendar), 'MEETING_VAULT': f'{paths.vault}/', 'CALENDAR_SYNC_TZ': 'America/Chicago'}
+        result = subprocess.run([helpers, 'status', '--now', now.isoformat()], capture_output=True, env=env, timeout=20)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
     return status(paths.root, now, processing=paths.processing, calendar=paths.calendar, vault=paths.vault, tz=TZ)
 
 
@@ -411,6 +418,11 @@ def test_owed_reads_the_new_status_words_too(paths, now):
     assert next_with_people(paths, now, ['Dana Whitfield']) == ['Plan the call', 'Review the SOP', 'Hear back']
 
 
+def test_owed_matches_a_name_in_any_spelling_of_its_case(paths, now):
+    task(paths, 'Send the plan', 'open', ['Jo STRASSE'])
+    assert next_with_people(paths, now, ['Jo Straße']) == ['Send the plan']
+
+
 def test_owed_is_empty_without_a_note_or_attendees(paths, now):
     task(paths, 'Send the SOP list', 'open', ['Dana Whitfield'])
     assert next_with_people(paths, now, []) == []
@@ -447,7 +459,7 @@ def test_live_lists_the_warnings_texted_during_the_recording_in_order(root, path
     assert feed(paths, later)['live'] is None
 
 
-def test_dry_run_warnings_count_and_rejected_ones_do_not(root, paths, now, hermes):
+def test_warnings_that_were_rejected_or_only_printed_do_not_count(root, paths, now, hermes):
     hermes.reply = json.dumps(candidate(current_quote='an invented budget'))
     tick(root=root, now=now, runner=hermes, hermes_runner=hermes)
     assert feed(paths, now)['live'] == {'sid': LIVE, 'warnings': []}
@@ -455,6 +467,8 @@ def test_dry_run_warnings_count_and_rejected_ones_do_not(root, paths, now, herme
     make_session(root, later, rows=[row(seq=2, parts=[part(start=(later - timedelta(seconds=10)).isoformat(), end=later.isoformat())])])
     hermes.reply = json.dumps(candidate(current_seq=2))
     tick(root=root, now=later, print_only=True, runner=hermes, hermes_runner=hermes)
+    assert feed(paths, later)['live']['warnings'] == []
+    tick(root=root, now=later, runner=hermes, hermes_runner=hermes)
     assert feed(paths, later)['live']['warnings'] == [{'at': later.isoformat(), 'text': 'The prior budget was $90,000.', 'n': 1}]
 
 

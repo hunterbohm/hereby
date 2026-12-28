@@ -1,3 +1,4 @@
+import contextlib
 import fcntl
 import json
 import os
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import lml_supervise
 from lml_common import atomic_write, forgotten, read_json, read_jsonl
 from lml_hermes import CallFailed, Forgotten, call, forget, meeting_lock
 
@@ -190,6 +192,8 @@ def test_sigkill_caller_leaves_child_lock_until_child_exits(protocol):
     process.wait(timeout=5)
     assert process.returncode == -signal.SIGKILL
     os.kill(child['pid'], 0)
+    # The supervisor maps the id once it reads it, which can be after child.json is written.
+    wait_for(lambda: read_jsonl(protocol.root / 'hermes_map' / (SID + '.jsonl')))
     assert [e['id'] for e in read_jsonl(protocol.root / 'hermes_map' / (SID + '.jsonl'))] == ['child-id']
     deleting = forgetter(protocol)
     wait_for(lambda: forgotten(protocol.root, SID))
@@ -324,7 +328,8 @@ def test_supervisor_spawn_failure_releases_lock_without_starting_child(protocol,
 
 def test_supervisor_deadline_exits_124_and_reaps_child(protocol, monkeypatch):
     from lml_hermes import run_chat
-    monkeypatch.setenv('LML_SUPERVISE_SECONDS', '0.4')
+    # Room for the child to start first on a busy machine.
+    monkeypatch.setenv('LML_SUPERVISE_SECONDS', '2')
     with meeting_lock(protocol.root, SID) as fd:
         result = run_chat([sys.executable, str(protocol.root / 'stub.py'), 'chat', '--source', 'lm-' + SID], 5, fd)
     child = read_json(protocol.root / 'child.json')
@@ -338,11 +343,12 @@ def test_supervisor_deadline_exits_124_and_reaps_child(protocol, monkeypatch):
 
 def test_caller_timeout_before_child_spawn_stops_supervisor(protocol, monkeypatch):
     marker = protocol.root / 'spawn-ready'
-    monkeypatch.setenv('LML_SUPERVISE_PAUSE_SECONDS', '5')
+    # Room for the supervisor to start before the caller gives up, and for the caller to end well before the pause does.
+    monkeypatch.setenv('LML_SUPERVISE_PAUSE_SECONDS', '12')
     monkeypatch.setenv('LML_SUPERVISE_READY_FILE', str(marker))
-    process = caller(protocol, timeout=0.8)
+    process = caller(protocol, timeout=2)
     wait_for(marker.exists)
-    stdout, stderr = process.communicate(timeout=2)
+    stdout, stderr = process.communicate(timeout=7)
     assert stdout == '' and stderr.strip() == 'CallFailed'
     assert not (protocol.root / 'child.json').exists()
     assert process_gone(int(marker.read_text()))
@@ -352,7 +358,8 @@ def test_caller_timeout_before_child_spawn_stops_supervisor(protocol, monkeypatc
 
 def test_timeout_kills_child_group_before_lock_release(protocol, monkeypatch):
     monkeypatch.setenv('LML_STUB_GRANDCHILD', '1')
-    process = caller(protocol, timeout=0.8)
+    # Room for the supervisor, the child and the grandchild to start first on a busy machine.
+    process = caller(protocol, timeout=2)
     wait_for(lambda: (protocol.root / 'grandchild.pid').exists())
     child = read_json(protocol.root / 'child.json')
     grandchild = int((protocol.root / 'grandchild.pid').read_text())
@@ -385,7 +392,8 @@ def test_forget_timeout_is_bounded_and_can_be_retried(protocol):
 
 
 @pytest.mark.parametrize('consumer', ['answer', 'nudge'])
-def test_delivery_callback_is_inside_shared_lock(root, now, hermes, consumer):
+def test_delivery_callback_is_inside_shared_lock(root, now, hermes, consumer, monkeypatch):
+    import live_meeting_nudge
     from live_answer import answer
     from live_meeting_nudge import tick
     from test_nudge import candidate
@@ -404,7 +412,10 @@ def test_delivery_callback_is_inside_shared_lock(root, now, hermes, consumer):
         assert answer('Budget?', root=root, now=now, runner=hermes, hermes_runner=hermes,
                       deliver=delivery) == 'Budget answer.'
     else:
-        assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes, deliver=delivery)
+        # A nudge is delivered by writing it where the live call window reads it.
+        write = live_meeting_nudge.append_jsonl
+        monkeypatch.setattr(live_meeting_nudge, 'append_jsonl', lambda path, entry: (delivery(entry), write(path, entry)))
+        assert tick(root=root, now=now, runner=hermes, hermes_runner=hermes)
     assert len(delivered) == 1
 
 
@@ -427,7 +438,26 @@ def test_entry_point_after_tombstone_makes_no_llm_call(root, now, hermes, consum
     if consumer == 'answer':
         assert answer('Budget?', root=root, now=now, runner=hermes) == NO_MEETING
     else:
-        delivered = []
-        assert tick(root=root, now=now, runner=hermes, deliver=delivered.append) == ''
-        assert not delivered
+        assert tick(root=root, now=now, runner=hermes) == ''
+        assert not list((root / 'nudges').glob('*.jsonl'))
     assert not hermes.calls
+
+
+@pytest.mark.parametrize('error', [ProcessLookupError, PermissionError])
+def test_a_chat_that_ends_as_its_time_runs_out_still_counts_as_out_of_time(monkeypatch, capsys, error):
+    # macOS answers EPERM, not ESRCH, for a group whose processes have all just ended.
+    kill = os.killpg
+
+    def gone(pid, sig):
+        with contextlib.suppress(OSError):
+            kill(pid, sig)
+        raise error()
+
+    monkeypatch.setattr(lml_supervise.os, 'killpg', gone)
+    before = {s: signal.getsignal(s) for s in (signal.SIGALRM, signal.SIGTERM)}
+    try:
+        with open(os.devnull) as held:
+            assert lml_supervise.supervise(.3, ['sleep', '9'], held.fileno()) == 124
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)

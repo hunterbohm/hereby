@@ -132,17 +132,26 @@ public actor MemoryStore {
     private func upsert(_ meeting: MeetingMemory, dropId: String) throws {
         var stored = meeting
         stored.archivedReview = nil
-        // A meeting moved to a new key on the Mac replaces the one this drop id held before.
-        try run("DELETE FROM memory_fts WHERE kind = 'meeting' AND item_id IN (SELECT ref FROM meetings WHERE drop_id = ? AND ref != ?)",
-                [dropId, meeting.ref])
-        try run("DELETE FROM meetings WHERE drop_id = ? AND ref != ?", [dropId, meeting.ref])
+        let json = try Self.encode(stored)
+        let held = try rows("SELECT ref, json, drop_id FROM meetings WHERE ref = ? OR drop_id = ?", [meeting.ref, dropId]) {
+            (ref: $0.text(0), json: $0.text(1), dropId: $0.text(2))
+        }
+        // When the Mac sends everything again, most of it is already here.
+        if held.count == 1, held[0].ref == meeting.ref, held[0].dropId == dropId, held[0].json == json { return }
+        // Removing a row from the search index reads all of it, so a meeting that is new here skips that.
+        if !held.isEmpty {
+            // A meeting moved to a new key on the Mac replaces the one this drop id held before.
+            try run("DELETE FROM memory_fts WHERE kind = 'meeting' AND item_id IN (SELECT ref FROM meetings WHERE ref = ? OR drop_id = ?)",
+                    [meeting.ref, dropId])
+            try run("DELETE FROM meetings WHERE drop_id = ? AND ref != ?", [dropId, meeting.ref])
+        }
         try run("""
             INSERT INTO meetings (ref, start_ts, title, json, review_id, phone_id, sid, drop_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(ref) DO UPDATE SET start_ts = excluded.start_ts, title = excluded.title, json = excluded.json,
                 review_id = excluded.review_id, phone_id = excluded.phone_id, sid = excluded.sid, drop_id = excluded.drop_id
-            """, [meeting.ref, meeting.start.timeIntervalSince1970, meeting.title, try Self.encode(stored), meeting.reviewId,
+            """, [meeting.ref, meeting.start.timeIntervalSince1970, meeting.title, json, meeting.reviewId,
                   meeting.phoneId, meeting.sid, dropId])
-        try reindex(.meeting, id: meeting.ref, title: meeting.title, people: meeting.people, body: Self.body(of: meeting))
+        try addToIndex(.meeting, id: meeting.ref, title: meeting.title, people: meeting.people, body: Self.body(of: meeting))
     }
 
     private func removeMeeting(ref: String, dropId: String) throws {
@@ -179,13 +188,20 @@ public actor MemoryStore {
         try write { try self.indexRecording(recording) }
     }
 
-    /// Makes the index hold exactly these recordings.
+    /// Makes the index hold exactly these recordings. One that is already in it unchanged is left alone.
     public func syncRecordings(_ recordings: [LocalRecording]) throws {
         try write {
             let keep = Set(recordings.map(\.id))
-            let indexed = try self.rows("SELECT id FROM recordings_index", []) { $0.text(0) }
-            for stale in indexed where !keep.contains(stale) { try self.dropRecording(stale) }
-            for recording in recordings { try self.indexRecording(recording) }
+            let indexed = try self.rows("SELECT id, started_ts, title, body FROM recordings_index", []) {
+                (id: $0.text(0), startedAt: $0.double(1), title: $0.text(2), body: $0.text(3))
+            }
+            for stale in indexed where !keep.contains(stale.id) { try self.dropRecording(stale.id) }
+            let known = Dictionary(uniqueKeysWithValues: indexed.map { ($0.id, $0) })
+            for recording in recordings {
+                if let same = known[recording.id], same.startedAt == recording.startedAt.timeIntervalSince1970,
+                   same.title == recording.title, same.body == Self.body(of: recording) { continue }
+                try self.indexRecording(recording)
+            }
         }
     }
 
@@ -232,9 +248,13 @@ public actor MemoryStore {
             SELECT 'recording', id, title, started_ts FROM recordings_index
             ORDER BY 4 DESC LIMIT ?
             """
+        // The search index has no lookup by item, so its people are read once for the whole list, not once per row.
+        let indexed = (try? rows("SELECT kind, item_id, people FROM memory_fts", []) { ($0.text(0) + ":" + $0.text(1), $0.text(2)) }) ?? []
+        let people = Dictionary(indexed, uniquingKeysWith: { first, _ in first })
         return (try? rows(sql, [Int64(limit)]) { row in
             MemoryItem(kind: MemoryItem.Kind(rawValue: row.text(0)) ?? .meeting, itemId: row.text(1), title: row.text(2),
-                       date: Date(timeIntervalSince1970: row.double(3)), people: self.people(kind: row.text(0), id: row.text(1)))
+                       date: Date(timeIntervalSince1970: row.double(3)),
+                       people: Self.splitPeople(people[row.text(0) + ":" + row.text(1)] ?? ""))
         }) ?? []
     }
 
@@ -242,11 +262,6 @@ public actor MemoryStore {
         var meeting = meeting
         if let reviewId = meeting.reviewId { meeting.archivedReview = archivedReview(id: reviewId) }
         return meeting
-    }
-
-    private func people(kind: String, id: String) -> [String] {
-        let found = try? rows("SELECT people FROM memory_fts WHERE kind = ? AND item_id = ? LIMIT 1", [kind, id]) { $0.text(0) }
-        return Self.splitPeople(found?.first ?? "")
     }
 
     // MARK: Search
@@ -363,6 +378,10 @@ public actor MemoryStore {
 
     private func reindex(_ kind: MemoryItem.Kind, id: String, title: String, people: [String], body: String) throws {
         try run("DELETE FROM memory_fts WHERE kind = ? AND item_id = ?", [kind.rawValue, id])
+        try addToIndex(kind, id: id, title: title, people: people, body: body)
+    }
+
+    private func addToIndex(_ kind: MemoryItem.Kind, id: String, title: String, people: [String], body: String) throws {
         try run("INSERT INTO memory_fts (kind, item_id, title, people, body) VALUES (?, ?, ?, ?, ?)",
                 [kind.rawValue, id, title, people.joined(separator: "\n"), body])
     }

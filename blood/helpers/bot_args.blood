@@ -1,0 +1,217 @@
+/// The words `bot` is called with, read as Python's argparse reads those of `meeting-bot`: the owner's own words go in them,
+/// so a text that begins with a dash, or a shortened option, must mean the same.
+namespace helpers.bot_args
+
+/// A word a command needs, with what it may be when that is not free.
+struct Word { name: str, choices: Vec<str> }
+struct Option_ { long: str, takes: bool }
+struct Command { name: str, words: Vec<Word>, options: Vec<Option_> }
+
+pub struct Asked { pub command: str, pub words: Vec<str>, pub event: Option<str>, pub chat: bool }
+/// `Help` is what `-h` prints; `Refused` why the arguments are wrong.
+pub enum Read { Asked(Asked), Help(str), Refused(str) }
+
+fn word(name: str) -> Word { Word { name: name.clone(), choices: [] } }
+fn event() -> Vec<Option_> { [Option_ { long: "--event", takes: true }] }
+
+fn commands() -> Vec<Command> {
+    [
+        Command { name: "optin", words: [word("key")], options: [] },
+        Command { name: "optout", words: [word("key")], options: [] },
+        Command { name: "chat", words: [word("key"), Word { name: "state", choices: ["on", "off"] }], options: [] },
+        Command { name: "join", words: [word("url")], options: [Option_ { long: "--chat", takes: false }] },
+        Command { name: "say", words: [word("text")], options: event() },
+        Command { name: "board", words: [word("text")], options: event() },
+        Command { name: "board-link", words: [Word { name: "mode", choices: ["off", "new", "view"] }], options: event() },
+        Command { name: "brain", words: [word("bot_id")], options: [] },
+        Command { name: "leave", words: [], options: event() },
+        Command { name: "status", words: [], options: [] },
+        Command { name: "tick", words: [], options: [] },
+        Command { name: "follow", words: [], options: [] },
+        Command { name: "file", words: [word("bot_id")], options: [] },
+    ]
+}
+
+fn padded(s: str, n: u64) -> str { let out = s.clone(); while out.len() < n { out.push(" ") }; out }
+fn shown(w: Word) -> str { if w.choices.len() > 0 { "{${std.text.join(w.choices, ",")}}" } else { w.name.clone() } }
+fn shown_option(o: Option_) -> str { if o.takes { "${o.long} ${std.text.upper(o.long[2..o.long.len()])}" } else { o.long.clone() } }
+
+fn Command.help(c: Command) -> str {
+    let words = [shown(w) for w in c.words]
+    let options = [shown_option(o) for o in c.options]
+    let wide = "-h, --help".len()
+    for w in words { wide = std.num.max(wide, w.len()) }
+    for o in options { wide = std.num.max(wide, o.len()) }
+    let usage = "usage: meeting-bot ${c.name} [-h]${std.text.join([" [$o]" for o in options], "")}${std.text.join([" $w" for w in words], "")}\n"
+    let named = if words.len() > 0 { "\npositional arguments:\n${std.text.join(["  $w\n" for w in words], "")}" } else { "" }
+    "$usage$named\noptions:\n  ${padded("-h, --help", wide)}  show this help message and exit\n${std.text.join(["  $o\n" for o in options], "")}"
+}
+
+fn help(all: Vec<Command>) -> str {
+    let names = "{${std.text.join([c.name.clone() for c in all], ",")}}"
+    "usage: meeting-bot [-h]\n                   $names\n                   ...\n\nSend Hermes's notetaker into Google Meet and Zoom calls.\n\npositional arguments:\n  $names\n\noptions:\n  -h, --help            show this help message and exit\n"
+}
+
+/// One way to read an argument as an option: which it is (0 is help, and -1 is one nobody knows), as what it was written,
+/// what is attached to it, and whether that follows a `=`.
+struct Match { which: i64, written: str, attached: Option<str>, sep: bool }
+
+/// Every way `arg` can be read as one of the options. None when it is a word.
+fn as_option(arg: str, options: Vec<Option_>, number: helpers.pattern.Pattern) -> Option<Vec<Match>> {
+    if !arg.starts_with("-") { return .None }
+    let known: Vec<(str, i64)> = [("-h", 0), ("--help", 0)]
+    for i in 0..options.len() { known.push((options[i].long.clone(), i.to_i64() + 1)) }
+    for k in known { if k.0 == arg { return .Some([Match { which: k.1, written: arg.clone(), attached: .None, sep: false }]) } }
+    if arg.len() == 1 { return .None }
+    let eq: Option<u64> = try { .Some(std.text.find(arg, "=")?) } catch { std.NotFound { .. } => .None }
+    let start = if eq is .Some(at) { arg[0..at].clone() } else { arg.clone() }
+    let rest: Option<str> = if eq is .Some(at) { .Some(arg[at + 1..arg.len()].clone()) } else { .None }
+    if eq.is_some() { for k in known { if k.0 == start { return .Some([Match { which: k.1, written: start, attached: rest, sep: true }]) } } }
+    let found: Vec<Match> = []
+    let is_long = arg.byte(1) == 45u8
+    for k in known {
+        if !is_long && arg.starts_with(k.0) && k.0.len() == 2 { found.push(Match { which: k.1, written: k.0.clone(), attached: .Some(arg[2..arg.len()].clone()), sep: false }) }
+        else if k.0.starts_with(start) { found.push(Match { which: k.1, written: k.0.clone(), attached: rest.clone(), sep: eq.is_some() }) }
+    }
+    if found.len() > 0 { return .Some(found) }
+    if number.starts(arg).is_some() || arg.contains(" ") { return .None }
+    .Some([Match { which: -1, written: arg.clone(), attached: .None, sep: false }])
+}
+
+fn named(which: i64, options: Vec<Option_>) -> str { if which == 0 { "-h/--help" } else { options[(which - 1).to_u64()].long.clone() } }
+
+/// What an option at one place comes to: help is asked for, it is wrong, or reading goes on `after` it.
+enum Taken { Help, Refused(str), Goes { which: i64, value: Option<str>, after: u64, extra: Option<str> } }
+
+/// Reads the option at `at`. `next` says whether a word follows it.
+fn take(args: Vec<str>, at: u64, found: Vec<Match>, options: Vec<Option_>, next: bool) -> Taken {
+    if found.len() > 1 { return .Refused("ambiguous option: ${args[at]} could match ${std.text.join([m.written.clone() for m in found], ", ")}") }
+    let m = found[0]
+    if m.which < 0 { return .Goes { which: -1, value: .None, after: at + 1, extra: .Some(args[at].clone()) } }
+    let name = named(m.which, options)
+    let takes = m.which > 0 && options[(m.which - 1).to_u64()].takes
+    if m.attached is .Some(value) {
+        if takes { return .Goes { which: m.which, value: .Some(value.clone()), after: at + 1, extra: .None } }
+        // Only -h can have more letters after it, and whatever they are, help is what it comes to.
+        if m.written == "-h" && value != "" && !m.sep {
+            let rest = value.clone()
+            while rest.starts_with("h") { rest = rest[1..rest.len()].clone(); if rest == "" { return .Help } }
+            if rest.starts_with("=") && rest.len() < value.len() { return .Refused("argument $name: ignored explicit argument ${helpers.child.quoted(rest[1..rest.len()])}") }
+            if rest.starts_with("-") { return .Refused("argument $name: ignored explicit argument ${helpers.child.quoted(rest)}") }
+            return .Help
+        }
+        return .Refused("argument $name: ignored explicit argument ${helpers.child.quoted(value)}")
+    }
+    if m.which == 0 { return .Help }
+    if !takes { return .Goes { which: m.which, value: .None, after: at + 1, extra: .None } }
+    if !next { return .Refused("argument $name: expected one argument") }
+    .Goes { which: m.which, value: .Some(args[at + 1].clone()), after: at + 2, extra: .None }
+}
+
+/// What argparse makes of each argument: a word, an option, or the `--` that ends the options.
+struct Seen { words: Vec<bool>, options: Vec<Option<Vec<Match>>>, end: Option<u64>, last: Option<u64> }
+
+fn look(args: Vec<str>, options: Vec<Option_>) -> Seen {
+    let number = helpers.pattern.of("^-\\d+$$|^-\\d*\\.\\d+$$", "")
+    let seen = Seen { words: [], options: [], end: .None, last: .None }
+    for i in 0..args.len() {
+        if seen.end.is_some() { seen.words.push(true); seen.options.push(.None); continue }
+        if args[i] == "--" { seen.end = .Some(i); seen.words.push(false); seen.options.push(.None); continue }
+        let found = as_option(args[i], options, number)
+        if found.is_some() { seen.last = .Some(i) }
+        seen.words.push(found.is_none())
+        seen.options.push(found)
+    }
+    move seen
+}
+fn Seen.is_end(s: Seen, i: u64) -> bool { if s.end is .Some(at) { at == i } else { false } }
+fn Seen.is_word(s: Seen, i: u64) -> bool { i < s.words.len() && s.words[i] }
+
+/// How many arguments from `at` the next `n` words take, each with the `--` beside it. None when there are not that many.
+fn Seen.span(s: Seen, at: u64, n: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let i = at
+    for _ in 0..n {
+        let from = i
+        if s.is_end(i) { i = i + 1 }
+        if !s.is_word(i) { return .None }
+        i = i + 1
+        if s.is_end(i) { i = i + 1 }
+        out.push(i - from)
+    }
+    .Some(out)
+}
+
+fn chosen(w: Word, value: str) -> Option<str> {
+    if w.choices.len() == 0 || w.choices.contains(value) { return .None }
+    .Some("argument ${w.name}: invalid choice: ${helpers.child.quoted(value)} (choose from ${std.text.join(w.choices, ", ")})")
+}
+
+/// Reads the arguments of one command. What it does not know goes in `extra`.
+fn Command.read(c: Command, args: Vec<str>, mut extra: Vec<str>) -> Read {
+    let asked = Asked { command: c.name.clone(), words: [], event: .None, chat: false }
+    let seen = look(args, c.options)
+    let at = 0u64
+    let stop = if seen.last is .Some(i) { i + 1 } else { 0 }
+    loop {
+        let next = at
+        while next < args.len() && seen.options[next].is_none() { next = next + 1 }
+        // The words that stand here, as many as can be.
+        let n = c.words.len() - asked.words.len()
+        while n > 0 {
+            let .Some(sizes) = seen.span(at, n) else { n = n - 1; continue }
+            for size in sizes {
+                let value = ""
+                let is_first = true
+                for i in at..at + size { if !seen.is_end(i) && is_first { value = args[i].clone(); is_first = false } }
+                if chosen(c.words[asked.words.len()], value) is .Some(why) { return .Refused(why) }
+                asked.words.push(value)
+                at = at + size
+            }
+            break
+        }
+        if at >= stop { break }
+        while at < next { extra.push(args[at].clone()); at = at + 1 }
+        let .Some(found) = seen.options[at].clone() else { continue }
+        match take(args, at, found, c.options, seen.is_word(at + 1)) {
+            .Help => return .Help(c.help()),
+            .Refused(why) => return .Refused(why),
+            .Goes { which, value, after, extra: more } => {
+                if more is .Some(m) { extra.push(m) }
+                if which > 0 { if value.is_some() { asked.event = value } else { asked.chat = true } }
+                at = after
+            },
+        }
+    }
+    while at < args.len() { extra.push(args[at].clone()); at = at + 1 }
+    if asked.words.len() < c.words.len() {
+        return .Refused("the following arguments are required: ${std.text.join([w.name.clone() for w in c.words.slice(asked.words.len(), c.words.len())], ", ")}")
+    }
+    .Asked(asked)
+}
+
+pub fn read(args: Vec<str>) -> Read {
+    let all = commands()
+    let seen = look(args, [])
+    let extra: Vec<str> = []
+    let at = 0u64
+    // What stands before the command: only help is known there.
+    while at < args.len() && seen.options[at] is .Some(found) {
+        match take(args, at, found, [], false) {
+            .Help => return .Help(help(all)),
+            .Refused(why) => return .Refused(why),
+            .Goes { after, extra: more, .. } => { if more is .Some(m) { extra.push(m) }; at = after },
+        }
+    }
+    if seen.is_end(at) && at + 1 < args.len() { at = at + 1 }
+    if !seen.is_word(at) { return .Refused("the following arguments are required: command") }
+    let name = args[at].clone()
+    if chosen(Word { name: "command", choices: [c.name.clone() for c in all] }, name) is .Some(why) { return .Refused(why) }
+    for c in all {
+        if c.name != name { continue }
+        let got = c.read(args.slice(at + 1, args.len()), mut extra)
+        if got is .Asked(_) && extra.len() > 0 { return .Refused("unrecognized arguments: ${std.text.join(extra, " ")}") }
+        return got
+    }
+    .Refused("")
+}

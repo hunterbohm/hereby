@@ -1,0 +1,93 @@
+/// Takes one of a session's files from the Mac: `live-meeting-receive SID FILE OFFSET`, with the bytes on stdin.
+namespace helpers.receive
+
+/// Exit statuses the Mac acts on.
+const SHORTER: u8 = 3
+const FORGOTTEN: u8 = 4
+
+struct Ask { sid: str, file: str, offset: u64 }
+
+fn is_log(file: str) -> bool { file == "transcript.jsonl" || file == "marks.jsonl" }
+
+/// The meeting bot's whiteboards: a picture and an Excalidraw file per board, named in boards.json.
+fn is_board(file: str) -> bool {
+    if !file.starts_with("board-") { return false }
+    let rest: view str = file[6..file.len()]
+    let n = 0u64
+    while n < rest.len() && rest.byte(n) >= 48u8 && rest.byte(n) <= 57u8 { n = n + 1 }
+    (n == 1 || n == 2) && (rest[n..rest.len()] == ".png" || rest[n..rest.len()] == ".excalidraw")
+}
+
+fn is_session_file(file: str) -> bool {
+    is_log(file) || file == "meta.json" || file == "live.json" || file == "speakers.json" || file == "boards.json" || is_board(file)
+}
+
+fn wrong(at: u64, word: str) -> Option<str> {
+    if at == 0 { if helpers.root.is_safe_key(word) { .None } else { .Some("invalid safe_key value: '$word'") } }
+    else if at == 1 { if is_session_file(word) { .None } else { .Some("not a session file: $word") } }
+    else if helpers.args.count(word).is_some() { .None } else { .Some("invalid nonnegative_int value: '$word'") }
+}
+
+/// New transcript lines are what a nudge is decided on, so their arrival starts the check. It runs on its own, with
+/// none of this command's output, so the Mac's ssh call never waits for it; a check still running skips this one.
+fn check_nudges() needs { std.sys.Env, std.sys.Process } {
+    // `hereby-job` is still the Python one.
+    let job = std.sys.Env.var("HEREBY_JOB").unwrap_or(helpers.root.checkout("mini/hereby-job"))
+    let alone = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let cmd = std.sys.Command { program: job, args: ["run", "nudge"], cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let child = std.sys.spawn_io(cmd, alone) ?? return
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: kept, .. }) => std.sys.IoChild.abort(move kept),
+    }
+}
+
+fn take(ask: Ask, bytes: [u8]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, helpers.settings.Wrong }
+{
+    let root = helpers.root.path()?
+    helpers.files.private_dir(root)?
+    let done = false
+    let size = 0u64
+    {
+        // A concurrent forget either waits for this write and deletes it, or this sees that the session is gone.
+        let held = helpers.root.share(root, ask.sid)?
+        defer std.sys.Fs.close_quiet(move held)
+        if helpers.root.is_forgotten(root, ask.sid) { return FORGOTTEN }
+        helpers.files.private_dir("$root/sessions")?
+        let mine = helpers.files.lock("$root/locks/${ask.sid}.${ask.file}.lock", .Exclusive)?
+        defer std.sys.Fs.close_quiet(move mine)
+        let path = "$root/sessions/${ask.sid}/${ask.file}"
+        if is_log(ask.file) {
+            let (ok, now) = helpers.files.append_at(path, ask.offset, bytes)?
+            done = ok
+            size = now
+        } else {
+            helpers.files.replace(path, bytes)?
+            done = true
+            size = bytes.len()
+        }
+    }
+    // A nudge needs the call's calendar brief, so a machine that keeps no schedule has nothing to check.
+    if ask.file == "transcript.jsonl" && done && bytes.len() > 0 && helpers.files.is_file("$root/schedule.json") { check_nudges() }
+    std.sys.Stdio.write_out("{\"size\": $size}\n")?
+    if done { 0 } else { SHORTER }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let me = helpers.args.Command {
+        name: "live-meeting-receive", words: ["sid", "file", "offset"], flags: [],
+        about: "\npositional arguments:\n  sid\n  file\n  offset\n\noptions:\n  -h, --help  show this help message and exit\n",
+    }
+    let asked = match me.read(args, wrong) { .Ok(a) => a, .Err(code) => return code }
+    let ask = Ask { sid: asked.words[0].clone(), file: asked.words[1].clone(), offset: helpers.args.count(asked.words[2]) ?? 0 }
+    if ask.offset > 0 && !is_log(ask.file) { return me.refuse("${ask.file} is replaced whole, so offset must be 0") }
+    try {
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut bytes)? > 0 { }
+        take(ask, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("live-meeting-receive: $path: ${std.sys.IoKind.message(kind)}"); 1 },
+        helpers.settings.Wrong { message } => { std.sys.Stdio.eprintln("live-meeting-receive: $message"); 1 },
+    }
+}

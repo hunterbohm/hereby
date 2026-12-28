@@ -1,0 +1,188 @@
+/// Hereby's settings from settings.toml: who the user is and where meetings go. The Mac app reads the same file, and
+/// both accept the same keys.
+namespace helpers.settings
+
+/// A setting that cannot be used. `message` names the file and the setting.
+@derive(std.Eq)
+pub struct Wrong { pub message: str }
+
+pub struct Settings {
+    pub storage_root: str,
+    pub user_name: str,
+    pub vault: str,
+    /// The filed meetings' folder in place of the vault's own.
+    pub meeting_notes: Option<str>,
+    /// None: this program's own handoff script.
+    pub done_command: Option<str>,
+    /// Asked over stdin and stdout in place of Hermes when set.
+    pub agent_command: Option<str>,
+    pub retention_days: i64,
+    /// What the notetaker posts in a call's chat as it gets in. None: the bot service's own notice.
+    pub notetaker_notice: Option<str>,
+    /// Reads the calendars for the meeting briefs.
+    pub calendar_collector: Option<str>,
+    /// Which client and folder each project note belongs to.
+    pub project_map: Option<str>,
+    /// The user's own addresses and their companies' domains, folded for comparing.
+    pub emails: Vec<str>,
+    pub domains: Vec<str>,
+    /// The Google accounts the schedule reads, folded. Empty leaves the collector on its own accounts.
+    pub calendars: Vec<str>,
+}
+
+@derive(Copy)
+enum Kind { Text, Texts, Addresses, Host, Root, Days, Flag, Notice }
+
+fn kind_of(key: str) -> Option<Kind> {
+    match key {
+        "ssh_host" => .Some(.Host),
+        "storage_root" => .Some(.Root),
+        "retention_days" => .Some(.Days),
+        "calendars" => .Some(.Addresses),
+        "emails" | "domains" | "meeting_apps" | "mic_apps" | "mic_order" => .Some(.Texts),
+        "screen_context" | "auto_update" => .Some(.Flag),
+        "notetaker_notice" => .Some(.Notice),
+        "user_name" | "vault" | "meeting_notes" | "done_command" | "agent_command" | "calendar_collector" | "project_map"
+        | "overlay_toggle_key" | "overlay_say_key" | "overlay_command" => .Some(.Text),
+        _ => .None,
+    }
+}
+
+fn is_text(v: toml.Value) -> bool { if v is .Str { v: s } { s.trim() != "" } else { false } }
+
+fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+/// What is wrong with a setting's value, or none.
+fn problem(kind: Kind, v: toml.Value) -> Option<str> {
+    match kind {
+        .Text => if is_text(v) { .None } else { .Some("must be a string") },
+        .Host => {
+            if v is .Str { v: s } && s != "" && !s.starts_with("-") && !has_space(s) { return .None }
+            .Some("must be an ssh host with no spaces")
+        },
+        .Root => {
+            if v is .Str { v: s } && (s.starts_with("~/") || s.starts_with("/")) && !s.contains("\"") && !s.contains("$$")
+                && !s.contains("`") && !s.contains("\\") { return .None }
+            .Some("must be a path that starts with ~/ or /, with no quotes, $$, or backslashes")
+        },
+        .Texts => {
+            if v is .Array { items } {
+                let bad = false
+                for item in items { if !is_text(item) { bad = true } }
+                if !bad { return .None }
+            }
+            .Some("must be a list of strings")
+        },
+        .Addresses => {
+            if v is .Array { items } {
+                let bad = false
+                for item in items { if item is .Str { v: s } && s.trim() != "" && s.contains("@") { } else { bad = true } }
+                if !bad { return .None }
+            }
+            .Some("must be a list of email addresses")
+        },
+        .Days => if v is .Int { v: n } && n >= 1 { .None } else { .Some("must be a whole number of days, 1 or more") },
+        .Flag => if v is .Bool { .. } { .None } else { .Some("must be true or false") },
+        .Notice => {
+            if v is .Str { v: s } && s.trim() != "" {
+                let n = 0u64
+                for _ in s.chars() { n = n + 1 }
+                if n <= 500 { return .None }
+            }
+            .Some("must be a string of at most 500 characters")
+        },
+    }
+}
+
+fn home() -> str needs { std.sys.Env } { std.sys.home_dir() ?? "/" }
+
+fn from_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { home() } else if path.starts_with("~/") { "${home()}/${path[2..path.len()]}" } else { path.clone() }
+}
+
+/// A path the way Python's `Path` writes it: no `/` at the end, none doubled, no `.` parts.
+fn tidy(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") { if part != "" && part != "." { parts.push(part.clone()) } }
+    let whole = std.text.join(parts, "/")
+    if path.starts_with("/") { "/$whole" } else if whole == "" { "." } else { whole }
+}
+
+/// A configured path, with `~` as the home folder.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } { tidy(from_home(path)) }
+
+/// $XDG_CONFIG_HOME/hereby/settings.toml, or the one in ~/.config. An install from before the rename keeps its
+/// recorder.toml until settings.toml is there.
+pub fn file() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME").unwrap_or("")
+    let folder = if base == "" { "${home()}/.config/hereby" } else { "$base/hereby" }
+    let now = "$folder/settings.toml"
+    let old = "$folder/recorder.toml"
+    if !(std.sys.Fs.exists(now) ?? false) && (std.sys.Fs.exists(old) ?? false) { old } else { now }
+}
+
+/// The texts of a list, folded for comparing.
+fn folded(v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Array { items } { for item in items { if item is .Str { v: s } { out.push(helpers.fold.text(s)) } } }
+    move out
+}
+
+/// The settings, or the defaults when there is no file.
+pub fn load() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Wrong } {
+    let found = Settings {
+        storage_root: "${home()}/.local/state/live-meeting", user_name: "the user", vault: "${home()}/vault",
+        meeting_notes: .None, done_command: .None, agent_command: .None, calendar_collector: .None, project_map: .None,
+        retention_days: 14, notetaker_notice: .None, emails: [], domains: [], calendars: [],
+    }
+    let path = file()
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => { if e.kind == std.sys.IoKind.NotFound { return move found }; fail Wrong { message: "$path: file cannot be read (${std.sys.IoKind.message(e.kind)})" } },
+    }
+    let doc = try { toml.parse_bytes_with(bytes, .V1_0)? } catch {
+        toml.Error { line, col, msg, .. } => fail Wrong { message: "$path: file is not valid TOML ($msg (at line $line, column $col))" },
+    }
+    let .Table { entries } = doc else { return move found }
+    for entry in entries {
+        let .Some(kind) = kind_of(entry.key) else { fail Wrong { message: "$path: ${entry.key} is not a setting" } }
+        if problem(kind, entry.value) is .Some(why) { fail Wrong { message: "$path: ${entry.key} $why" } }
+        match entry.key {
+            "retention_days" => if entry.value is .Int { v: n } { found.retention_days = n },
+            "emails" => found.emails = folded(entry.value),
+            "domains" => found.domains = folded(entry.value),
+            "calendars" => {
+                for one in folded(entry.value) { let bare = helpers.notes.strip(one); if !found.calendars.contains(bare) { found.calendars.push(bare) } }
+            },
+            _ => (),
+        }
+        let .Str { v: text } = entry.value else { continue }
+        match entry.key {
+            "storage_root" => found.storage_root = expand_home(text),
+            "vault" => found.vault = expand_home(text),
+            "meeting_notes" => found.meeting_notes = .Some(expand_home(text)),
+            "user_name" => found.user_name = text.clone(),
+            "done_command" => found.done_command = .Some(text.clone()),
+            "agent_command" => found.agent_command = .Some(text.clone()),
+            "notetaker_notice" => found.notetaker_notice = .Some(text.clone()),
+            "calendar_collector" => found.calendar_collector = .Some(expand_home(text)),
+            "project_map" => found.project_map = .Some(expand_home(text)),
+            _ => (),
+        }
+    }
+    move found
+}
+
+/// The storage_root that a file with a mistake in it still names, else the default.
+pub fn named_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let usual = "${home()}/.local/state/live-meeting"
+    let bytes = std.sys.Fs.read(file()) ?? return usual
+    let doc = toml.parse_bytes_with(bytes, .V1_0) ?? return usual
+    let .Table { entries } = doc else { return usual }
+    for entry in entries {
+        if entry.key == "storage_root" && entry.value is .Str { v: text } && problem(.Root, entry.value).is_none() { return expand_home(text) }
+    }
+    usual
+}

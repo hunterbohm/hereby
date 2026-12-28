@@ -1,0 +1,610 @@
+/// The feed the Mac's panel shows: the next meeting, the rest of today, the last recordings and the call under way.
+/// Reads only. A source that is missing or broken gives nulls or empty lists.
+namespace helpers.status
+
+const GRACE_S: f64 = 4500.0
+const LATE_S: f64 = 7200.0
+const TASKS: str = "02 - Planning/Task Records"
+
+/// Everything a feed is made from.
+pub struct Sources {
+    pub root: str,
+    pub now: helpers.moment.Moment,
+    pub zone: helpers.moment.Zone,
+    pub vault: str,
+    pub meetings: str,
+    pub calendar: std.json.Value,
+    pub ledger: Ledger,
+    pub hermes: std.json.Value,
+}
+
+fn env_path(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var(name).unwrap_or("")
+    helpers.settings.expand_home(if set == "" { fallback } else { set })
+}
+
+pub fn sources(root: str, now: helpers.moment.Moment) -> Sources
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { helpers.settings.Wrong }
+{
+    let found = phone_sources(root, now)?
+    found.hermes = helpers.hermes_state.all()
+    move found
+}
+
+/// The same without the notetaker's part, which the iPhone does not show.
+pub fn phone_sources(root: str, now: helpers.moment.Moment) -> Sources needs { std.sys.Env, std.sys.Fs } fails { helpers.settings.Wrong } {
+    let settings = helpers.settings.load()?
+    let vault = helpers.notes.vault(settings)
+    let meetings = helpers.notes.meetings_dir(vault, settings)
+    Sources {
+        root: root.clone(), now, zone: helpers.moment.Zone.pick(now), meetings,
+        calendar: helpers.json.read(env_path("CALENDAR_SYNC_STATE", "~/.hermes/data/calendar-sync.json")),
+        ledger: Ledger.new(helpers.json.read(env_path("MEETING_PROCESSING_STATE", "~/.hermes/data/meeting-processing.json"))),
+        hermes: helpers.json.empty(), vault,
+    }
+}
+
+// Names and links
+
+fn leaf(path: str) -> str { let at = std.text.rfind(path, "/") ?? return path.clone(); path[at + 1..path.len()].clone() }
+/// A file's name without its last ending.
+pub fn stem(path: str) -> str {
+    let name = leaf(path)
+    let at = std.text.rfind(name, ".") ?? return name
+    if at == 0 || at + 1 == name.len() { name } else { name[0..at].clone() }
+}
+
+fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for c in b {
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 46u8 || c == 45u8 || c == 126u8 { out.push_byte(c) }
+        else { out.push_str("%"); out.push_str(std.text.ascii_upper_str(std.enc.hex_str([c]))) }
+    }
+    out.to_str() ?? ""
+}
+
+fn note_url(vault: str, relative: str) -> str {
+    let name = if relative.ends_with(".md") { relative[0..relative.len() - 3].clone() } else { relative.clone() }
+    "obsidian://open?vault=${quote(leaf(vault))}&file=${quote(name)}"
+}
+
+/// An Obsidian link to a note in the vault, and none for a note kept elsewhere.
+fn note_link(vault: str, path: str) -> Option<str> {
+    if path.starts_with("$vault/") { .Some(note_url(vault, path[vault.len() + 1..path.len()])) } else { .None }
+}
+
+fn digits(s: str, from: u64, n: u64) -> bool {
+    for i in from..from + n { if i >= s.len() || s.byte(i) < 48u8 || s.byte(i) > 57u8 { return false } }
+    true
+}
+
+/// A note's title: its name without the date and time in front.
+pub fn note_title(name: str) -> str {
+    let dated = name.len() >= 16 && digits(name, 0, 4) && name.byte(4) == 45u8 && digits(name, 5, 2) && name.byte(7) == 45u8
+        && digits(name, 8, 2) && name.byte(10) == 32u8 && digits(name, 11, 4) && name.byte(15) == 32u8
+    if dated { name[16..name.len()].clone() } else { name.clone() }
+}
+
+// The brief and what is owed
+
+fn day_name(value: str) -> str {
+    let .Some(r) = helpers.moment.read(value) else { return value.clone() }
+    if !(value.len() == 10 || value.len() == 8) { return value.clone() }
+    let d = r.at.civil().date
+    "${std.time.month_short(d.month)} ${d.day.to_u64()}"
+}
+
+/// The first line, and what follows it.
+fn first_line(text: str) -> (str, str) {
+    let at = std.text.find(text, "\n") ?? return (text.clone(), "")
+    (text[0..at].clone(), text[at + 1..text.len()].clone())
+}
+
+fn brief_lines(text: str) -> Vec<str> {
+    let items = helpers.records.all(text)
+    items.sort_by { (a: helpers.records.Record, b: helpers.records.Record) -> Ordering => b.date.cmp(a.date) }
+    let met = ""
+    let todo = ""
+    let mail = ""
+    for r in items {
+        let (first, rest) = first_line(r.text)
+        if r.kind == "prior_meeting" && met == "" {
+            let line = helpers.notes.plain(rest)
+            if line != "" { met = "Last met ${day_name(r.date)}: $line" }
+        }
+        if (r.kind == "action_item" || r.kind == "commitment") && todo == "" {
+            for l in helpers.notes.lines(r.text) { let line = helpers.notes.plain(l); if line != "" { todo = "Open: $line"; break } }
+        }
+        if r.kind == "email" && mail == "" {
+            let line = helpers.notes.plain(first)
+            if line != "" { mail = "Email ${day_name(r.date)}: $line" }
+        }
+    }
+    [helpers.notes.clip(l, helpers.notes.LINE) for l in [met, todo, mail] if l != ""]
+}
+
+fn field_links(f: helpers.notes.Front, key: str) -> Vec<str> { if f.field(key) is .Some(v) { v.links() } else { [] } }
+
+/// An open task: whom it links, when it is due and its title.
+struct Task { people: Vec<str>, day: str, title: str }
+
+fn open_tasks(vault: str) -> Vec<Task> needs { std.sys.Fs } {
+    let out: Vec<Task> = []
+    for entry in std.sys.Fs.list("$vault/$TASKS") ?? [] {
+        if !entry.name.ends_with(".md") { continue }
+        let text = helpers.notes.read("$vault/$TASKS/${entry.name}")
+        // Most tasks link nobody here, so the full read is only for those that name a person at all.
+        if !text.contains("[[") { continue }
+        let f = helpers.notes.front_matter(text)
+        let status = f.text("status")
+        if !(status == "todo" || status == "in-progress" || status == "waiting" || status == "in-review" || status == "open" || status == "blocked") { continue }
+        let people = field_links(f, "people")
+        if people.len() == 0 { continue }
+        let due = f.text("due")
+        let when = if due == "" { f.text("scheduled") } else { due }
+        let day = if when == "" { "9999" } else if std.text.char_count(when) > 10 { when[0..when.floor_char_boundary(10)].clone() } else { when }
+        let title = helpers.notes.strip(f.text("title"))
+        out.push(Task { people, day, title: if title == "" { stem(entry.name) } else { title } })
+    }
+    move out
+}
+
+/// Titles of the user's open tasks that link a person the meeting note lists, soonest first. The tasks are read for the
+/// first meeting that needs them and kept in `tasks` for the others.
+fn owed(vault: str, note: str, mut tasks: Option<Vec<Task>>) -> Vec<str> needs { std.sys.Fs } {
+    let people = field_links(helpers.notes.front_matter(note), "people")
+    if people.len() == 0 { return [] }
+    if tasks.is_none() { tasks = .Some(open_tasks(vault)) }
+    let rows: Vec<(str, str)> = []
+    if tasks is .Some(all) {
+        for t in all {
+            let linked = false
+            for who in t.people { if people.contains(who) { linked = true } }
+            if linked { rows.push((t.day.clone(), t.title.clone())) }
+        }
+    }
+    rows.sort_by { (a: (str, str), b: (str, str)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    if rows.len() > 5 { rows.truncate(5) }
+    [r.1.clone() for r in rows]
+}
+
+// The calendar
+
+/// The events in schedule.json, then its `next`, the first meeting past the synced window.
+pub fn schedule_events(root: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let schedule = helpers.json.read("$root/schedule.json")
+    let out: Vec<std.json.Value> = []
+    if helpers.json.at(schedule, "events") is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    let next = helpers.json.at(schedule, "next")
+    if next.is_object() { out.push(move next) }
+    move out
+}
+
+fn key_of(event: std.json.Value) -> Option<str> {
+    let v = event.get_view("key")?
+    match v { .Str { value } => .Some(value.clone()), .Number { value } => .Some(value.text.clone()), _ => .Some(v.encode()) }
+}
+
+/// An event with its times read, when it has them and a key.
+struct Slot { start: helpers.moment.Moment, end: helpers.moment.Moment, key: str, event: std.json.Value }
+fn slot(event: std.json.Value) -> Option<Slot> {
+    .Some(Slot { start: helpers.moment.at(event, "start")?, end: helpers.moment.at(event, "end")?, key: key_of(event)?, event: event.clone() })
+}
+
+fn hermes_of(s: Sources, key: str) -> std.json.Value { s.hermes.get(key) ?? helpers.hermes_state.off() }
+
+/// The other people on an event.
+fn others(event: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match helpers.json.at(event, "people") {
+        .List { items } => for i in 0..items.len() {
+            let name = helpers.notes.strip(items.get(i).as_str() ?? "")
+            if name != "" { out.push(name) }
+        },
+        // Python reads a lone text letter by letter.
+        .Str { value } => for c in value.chars() { let one = helpers.notes.strip(std.text.from_scalar(c)); if one != "" { out.push(one) } },
+        _ => (),
+    }
+    move out
+}
+
+/// One calendar event as the panel and the iPhone show it. `phone` adds what only the iPhone gets. For `tasks` see `owed`.
+pub fn card(s: Sources, slot: Slot, phone: bool, mut tasks: Option<Vec<Task>>) -> std.json.Value needs { std.sys.Fs } {
+    let event: std.json.Value = slot.event.clone()
+    let id = helpers.json.str_at(event, "event_id") ?? ""
+    let relative = helpers.json.str_at(helpers.json.at(helpers.json.at(s.calendar, "events"), id), "path") ?? ""
+    if relative != "" && !helpers.files.is_file("${s.vault}/$relative") { relative = "" }
+    let brief = if helpers.root.is_safe_key(slot.key) { helpers.notes.read("${s.root}/briefs/${slot.key}.md") } else { "" }
+    let people = others(event)
+    let note = stem(relative)
+    let o = helpers.json.Obj.new()
+    o.put("title", if helpers.json.is_on(event, "title") { helpers.json.at(event, "title") } else { helpers.json.text(if relative == "" { "Untitled meeting" } else { note_title(note) }) })
+    o.put("start", helpers.json.at(event, "start"))
+    o.put("end", helpers.json.at(event, "end"))
+    o.put("meeting_url", helpers.json.at(event, "meeting_url"))
+    o.put("note", if relative == "" { .Null } else { helpers.json.text(note) })
+    o.put("note_url", if relative == "" { .Null } else { helpers.json.text(note_url(s.vault, relative)) })
+    o.put("brief", helpers.json.texts(brief_lines(brief)))
+    o.put("owed", helpers.json.texts(if relative == "" { [] } else { owed(s.vault, helpers.notes.read("${s.vault}/$relative"), mut tasks) }))
+    o.put("with", if people.len() == 1 { helpers.json.text(std.text.split(helpers.notes.squeeze(people[0]), " ")[0]) } else { .Null })
+    o.text("key", slot.key)
+    o.put("hermes", hermes_of(s, slot.key))
+    if phone {
+        o.put("people", helpers.json.texts(people))
+        let uid = if helpers.json.is_on(event, "ical_uid") { helpers.json.at(event, "ical_uid") } else { helpers.json.at(event, "event_id") }
+        o.put("ical_uid", if uid.is_str() && uid.as_str() != .Some("") { move uid } else { .Null })
+    }
+    o.done()
+}
+
+fn next_meeting(s: Sources, events: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } {
+    let best: Option<Slot> = .None
+    for event in events {
+        let .Some(it) = slot(event) else { continue }
+        if it.end.us <= s.now.us || !helpers.events.is_meeting(event) { continue }
+        let sooner = if best is .Some(b) { it.start.us < b.start.us || (it.start.us == b.start.us && it.key < b.key) } else { true }
+        if sooner { best = .Some(move it) }
+    }
+    let tasks: Option<Vec<Task>> = .None
+    if best is .Some(b) { card(s, b, false, mut tasks) } else { .Null }
+}
+
+/// The rest of today's calendar from every account, in order: events not over yet that start before midnight.
+fn today(s: Sources, events: Vec<std.json.Value>) -> std.json.Value {
+    let day = s.zone.show(s.now).civil().date
+    let midnight = s.zone.place((std.time.days_from_civil(day) + 1) * 86_400_000_000)
+    let rows: Vec<Slot> = []
+    let seen: Vec<str> = []
+    for event in events {
+        let .Some(it) = slot(event) else { continue }
+        if it.end.us <= s.now.us || it.start.us >= midnight.us || seen.contains(it.key) { continue }
+        seen.push(it.key.clone())
+        rows.push(move it)
+    }
+    rows.sort_by { (a: Slot, b: Slot) -> Ordering => if a.start.us == b.start.us { a.key.cmp(b.key) } else { a.start.us.cmp(b.start.us) } }
+    if rows.len() > 8 { rows.truncate(8) }
+    let out: Vec<std.json.Value> = []
+    for it in rows {
+        let title = helpers.json.str_at(it.event, "title") ?? ""
+        let url = helpers.json.str_at(it.event, "meeting_url") ?? ""
+        let o = helpers.json.Obj.new()
+        o.text("title", if helpers.notes.strip(title) == "" { "Untitled event" } else { title })
+        o.put("start", helpers.json.at(it.event, "start"))
+        o.put("end", helpers.json.at(it.event, "end"))
+        o.put("meeting_url", if url == "" { .Null } else { helpers.json.text(url) })
+        o.put("meeting", helpers.json.flag(helpers.events.is_meeting(it.event)))
+        o.text("key", it.key)
+        o.put("hermes", hermes_of(s, it.key))
+        out.push(o.done())
+    }
+    helpers.json.list(move out)
+}
+
+// The recordings
+
+/// What meeting processing recorded about captures, by note id (lm-SID).
+pub struct Ledger { processed: Vec<str>, skipped: std.json.Value, filed: Map<str, str>, reviews: Map<str, std.json.Value>, review_ids: Map<str, str> }
+
+fn Ledger.new(state: std.json.Value) -> Ledger {
+    let listener = helpers.json.at(state, "listener")
+    let out = Ledger { processed: [], skipped: helpers.json.at(listener, "skipped"), filed: Map.new(), reviews: Map.new(), review_ids: Map.new() }
+    match helpers.json.at(listener, "processed") {
+        .List { items } => for i in 0..items.len() { if items.get(i).as_str() is .Some(s) { out.processed.push(s) } },
+        .Object { keys, .. } => for i in 0..keys.len() { out.processed.push(keys.get(i).clone()) },
+        _ => (),
+    }
+    if helpers.json.at(state, "filed") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = helpers.json.str_at(values.get(i), "note_id") ?? ""
+            if id != "" { out.filed.insert(id, keys.get(i).clone()) }
+        }
+    }
+    if helpers.json.at(helpers.json.at(state, "granola"), "reviews") is .Object { keys, values } {
+        let rows: Vec<(str, u64)> = []
+        for i in 0..values.len() { if values.get(i).is_object() { rows.push((helpers.json.str_at(values.get(i), "created_at") ?? "", i)) } }
+        rows.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) }
+        for row in rows {
+            let review: std.json.Value = values.get(row.1).clone()
+            let id = helpers.json.str_at(review, "note_id") ?? ""
+            if id == "" { continue }
+            let own = if helpers.json.is_on(review, "review_id") { helpers.json.at(review, "review_id") } else { helpers.json.at(review, "id") }
+            out.review_ids.insert(id.clone(), if helpers.json.is_truthy(own) { helpers.health.shown(own) } else { keys.get(row.1).clone() })
+            out.reviews.insert(id, move review)
+        }
+    }
+    move out
+}
+
+fn Ledger.state(l: Ledger, id: str, done_at: Option<helpers.moment.Moment>, arrived: helpers.moment.Moment, now: helpers.moment.Moment) -> str {
+    if l.processed.contains(id) { return "filed" }
+    if l.skipped.get_view(id).is_some() { return "skipped" }
+    if done_at is .Some(at) && helpers.moment.seconds(now, at) < GRACE_S { return "filing" }
+    if helpers.moment.seconds(now, arrived) < GRACE_S { "waiting" } else { "failed" }
+}
+
+struct Note { path: str, text: str }
+
+/// Whether a calendar note says it was called off.
+fn is_cancelled(front: str) -> bool {
+    for line in std.text.split(front, "\n") {
+        if !line.starts_with("status:") { continue }
+        let v = std.text.trim_matches(line[7..line.len()].clone(), " \t")
+        if v.starts_with("\"") || v.starts_with("'") { v = v[1..v.len()].clone() }
+        if v.ends_with("\"") || v.ends_with("'") { v = v[0..v.len() - 1].clone() }
+        if v == "canceled" { return true }
+    }
+    false
+}
+
+/// The note overlapping the capture most, or one that started up to two hours before it.
+fn calendar_note(started: helpers.moment.Moment, ended: helpers.moment.Moment, notes: Vec<Note>, zone: helpers.moment.Zone) -> Option<str> {
+    let best: Option<str> = .None
+    let rank: (f64, f64) = (0.0, 0.0)
+    for note in notes {
+        let front = helpers.notes.front_text(note.text)
+        if is_cancelled(front) { continue }
+        let .Some(span) = helpers.notes.times(front, zone) else { continue }
+        let (start, end) = span
+        let to = if end.us < ended.us { end } else { ended }
+        let from = if start.us > started.us { start } else { started }
+        let overlap = helpers.moment.seconds(to, from)
+        let late = helpers.moment.seconds(started, start)
+        if overlap <= 0.0 && !(late >= 0.0 && late <= LATE_S) { continue }
+        let mine = (if overlap > 0.0 { overlap } else { 0.0 }, if late > 0.0 { -late } else { late })
+        if best.is_none() || mine.0 > rank.0 || (mine.0 == rank.0 && mine.1 > rank.1) { best = .Some(note.path.clone()); rank = mine }
+    }
+    move best
+}
+
+/// A filed note's one-line snippet and up to three bullets from its Summary, then its Decisions.
+fn digest(text: str) -> (std.json.Value, Vec<str>) {
+    let body = helpers.notes.front_matter(text).body
+    let items: Vec<str> = []
+    for name in ["Summary", "Decisions"] {
+        for item in helpers.notes.section_items(helpers.notes.section(body, name)) { if !items.contains(item) { items.push(item.clone()) } }
+    }
+    let first: std.json.Value = if items.len() > 0 { helpers.json.text(helpers.notes.clip(items[0], 90)) } else { .Null }
+    if items.len() > 3 { items.truncate(3) }
+    (first, [helpers.notes.clip(i, helpers.notes.LINE) for i in items])
+}
+
+/// When a transcript row was spoken, and where the row is in the file.
+@derive(Copy)
+struct Spoken { start: i64, end: i64, from: u64, to: u64, used: bool }
+
+/// The last `"key": "text"` in a row. Reading only the two times is much cheaper than decoding every row.
+fn time_in(row: [u8], digit: u8) -> Option<i64> {
+    let found: Option<i64> = .None
+    let i = 0u64
+    while i + 6 <= row.len {
+        if !(row[i] == 34u8 && row[i + 1] == 116u8 && row[i + 2] == 115u8 && row[i + 3] == digit && row[i + 4] == 34u8 && row[i + 5] == 58u8) { i = i + 1; continue }
+        let k = i + 6
+        while k < row.len && (row[k] == 32u8 || (row[k] >= 9u8 && row[k] <= 13u8)) { k = k + 1 }
+        i = i + 6
+        if k >= row.len || row[k] != 34u8 { continue }
+        let end = k + 1
+        while end < row.len && row[end] != 34u8 && row[end] != 92u8 { end = end + 1 }
+        if end >= row.len || row[end] != 34u8 || end == k + 1 { continue }
+        let text = std.text.from_utf8_lossy(row[k + 1..end])
+        found = if helpers.moment.parse(text) is .Some(m) { .Some(m.us) } else { .None }
+        i = end + 1
+    }
+    found
+}
+
+fn spans(bytes: [u8]) -> Vec<Spoken> {
+    let out: Vec<Spoken> = []
+    let from = 0u64
+    for i in 0..bytes.len {
+        if bytes[i] != 10u8 { continue }
+        let row = bytes[from..i]
+        if time_in(row, 48u8) is .Some(start) && time_in(row, 49u8) is .Some(end) { out.push(Spoken { start, end, from, to: i, used: false }) }
+        from = i + 1
+    }
+    move out
+}
+
+/// The line under way at `at` (the latest to start), else the last one that ended before it.
+fn spoken_at(bytes: [u8], rows: Vec<Spoken>, at: i64) -> str {
+    for during in [true, false] {
+        let left = rows.clone()
+        while true {
+            let best: Option<u64> = .None
+            for i in 0..left.len() {
+                let r = left[i]
+                if r.used || (if during { !(r.start <= at && at <= r.end) } else { r.end >= at }) { continue }
+                let better = if best is .Some(b) { if during { r.start > left[b].start } else { r.end > left[b].end } } else { true }
+                if better { best = .Some(i) }
+            }
+            let .Some(pick) = best else { break }
+            let row = std.json.Value.parse_bytes(bytes[left[pick].from..left[pick].to]) ?? .Null
+            let text = helpers.notes.squeeze(helpers.json.str_at(row, "text") ?? "")
+            if text != "" { return text }
+            left[pick].used = true
+        }
+    }
+    ""
+}
+
+fn marked_moments(session: helpers.sessions.Session, marks: Vec<std.json.Value>, zone: helpers.moment.Zone) -> std.json.Value needs { std.sys.Fs } {
+    let times: Vec<helpers.moment.Moment> = []
+    for m in marks { if helpers.moment.at(m, "at") is .Some(at) { times.push(at) } }
+    let bytes: Vec<u8> = if times.len() > 0 { std.sys.Fs.read("${session.path}/transcript.jsonl") ?? [] } else { [] }
+    let rows = spans(bytes)
+    let out: Vec<std.json.Value> = []
+    for at in times {
+        let o = helpers.json.Obj.new()
+        o.text("at", zone.show(at).stamp())
+        o.text("text", helpers.notes.clip(spoken_at(bytes, rows, at.us), helpers.notes.LINE))
+        out.push(o.done())
+    }
+    helpers.json.list(move out)
+}
+
+/// Whether what follows a duplicate's name is only its link's end and where it was filed from.
+fn ends_duplicate(rest: str) -> bool {
+    let r = rest.clone()
+    if r.starts_with("|") { let shut = std.text.find(r, "]") ?? r.len(); r = r[shut..r.len()].clone() }
+    while r.starts_with("]") { r = r[1..r.len()].clone() }
+    if r.starts_with(".") { r = r[1..r.len()].clone() }
+    if r.starts_with(" (filed from ") {
+        let shut = std.text.find(r, ")") ?? return false
+        r = r[shut + 1..r.len()].clone()
+    }
+    r == "" || r == "\n"
+}
+
+/// The note a skipped capture is a copy of.
+fn duplicated_note(reason: str, meetings: str) -> Option<str> needs { std.sys.Fs } {
+    let head = "duplicate of "
+    if !std.text.ascii_lower_str(reason).starts_with(head) { return .None }
+    let rest = std.text.trim_start(reason[head.len()..reason.len()].clone())
+    while rest.starts_with("[") { rest = rest[1..rest.len()].clone() }
+    let at = 0u64
+    let b: [u8] = rest
+    let name = ""
+    while at < b.len && b[at] != 93u8 && b[at] != 124u8 {
+        at = at + 1
+        if rest.is_char_boundary(at) && ends_duplicate(rest[at..rest.len()].clone()) { name = leaf(helpers.notes.strip(rest[0..at].clone())); break }
+    }
+    if name == "" { return .None }
+    let path = "$meetings/${if name.ends_with(".md") { name } else { "$name.md" }}"
+    if helpers.files.is_file(path) { .Some(path) } else { .None }
+}
+
+fn review_json(review: std.json.Value) -> std.json.Value {
+    if !helpers.json.is_truthy(review) { return .Null }
+    let delivery = helpers.json.str_at(review, "delivery") ?? ""
+    let tasks = helpers.json.at(review, "tasks")
+    let o = helpers.json.Obj.new()
+    o.put("sent", helpers.json.flag(delivery == "photon" || delivery == "discord-fallback"))
+    o.put("tasks", helpers.json.number(if tasks.is_object() || tasks.is_array() { tasks.len().to_i64() } else { 0 }))
+    o.put("answered", helpers.json.flag(helpers.json.is_on(review, "applied_at")))
+    o.done()
+}
+
+/// The notes whose names start with one of these days, by day and then by name.
+fn notes_on(meetings: str, days: Vec<str>) -> Vec<Note> needs { std.sys.Fs } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(meetings) ?? [] if e.name.ends_with(".md")]
+    names.sort()
+    let out: Vec<Note> = []
+    for day in days { for name in names { if name.starts_with("$day ") { out.push(Note { path: "$meetings/$name", text: helpers.notes.read("$meetings/$name") }) } } }
+    move out
+}
+
+fn recent(s: Sources, session: helpers.sessions.Session) -> std.json.Value needs { std.sys.Fs } {
+    let id = "lm-${session.sid}"
+    let ended = session.ended
+    let started = session.started.unwrap_or(ended)
+    let days: Vec<str> = []
+    for m in [started.add_s(-7200), started, ended] { let d = std.time.format_civil(s.zone.show(m).civil(), "%F"); if !days.contains(d) { days.push(d) } }
+    days.sort()
+    let notes = notes_on(s.meetings, days)
+    let review = s.ledger.reviews.get_cloned(id).unwrap_or(.Null)
+    let filed: Option<str> = .None
+    for name in [s.ledger.filed.get_cloned(id).unwrap_or(""), helpers.json.str_at(review, "meeting") ?? ""] {
+        if filed.is_none() && name != "" && helpers.files.is_file("${s.meetings}/${leaf(name)}") { filed = .Some("${s.meetings}/${leaf(name)}") }
+    }
+    if filed.is_none() { for n in notes { if n.text.contains("(session ${session.sid})") { filed = .Some(n.path.clone()); break } } }
+    let matched = calendar_note(started, ended, notes, s.zone)
+    let named = helpers.notes.strip(helpers.json.str_at(session.meta, "title") ?? "")
+    let title: std.json.Value = if helpers.json.is_on(review, "title") { helpers.json.at(review, "title") }
+        else if filed is .Some(p) && note_title(stem(p)) != "" { helpers.json.text(note_title(stem(p))) }
+        else if matched is .Some(p) && note_title(stem(p)) != "" { helpers.json.text(note_title(stem(p))) }
+        else if named != "" { helpers.json.text(named) }
+        else { helpers.json.text("Call ${std.time.format_civil(s.zone.show(started).civil(), "%F %H%M")}") }
+    // An import lands closed, hours after the call, so the filing clock starts at its last arrival here.
+    let arrived = ended
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${session.path}/meta.json"))?) } catch { _ => .None }
+    if st is .Some(x) && helpers.moment.floor_div(x.modified.ns, 1000) > arrived.us { arrived = helpers.moment.Moment { us: helpers.moment.floor_div(x.modified.ns, 1000), offset: 0 } }
+    let state = s.ledger.state(id, helpers.moment.at(helpers.json.read("${session.path}/done.json"), "at"), arrived, s.now)
+    let note: Option<str> = match state {
+        "filed" => if filed.is_some() { filed.clone() } else { matched.clone() },
+        "skipped" => duplicated_note(helpers.json.str_at(s.ledger.skipped, id) ?? "", s.meetings),
+        _ => .None,
+    }
+    let (snippet, summary): (std.json.Value, Vec<str>) = if note is .Some(p) { digest(helpers.notes.read(p)) } else { (std.json.Value.Null, []) }
+    let marks = helpers.json.read_lines("${session.path}/marks.jsonl")
+    let o = helpers.json.Obj.new()
+    o.text("sid", session.sid)
+    o.put("title", title)
+    o.text("ended_at", s.zone.show(ended).stamp())
+    o.put("duration_s", if session.started is .Some(from) { helpers.json.number(std.num.max((ended.us - from.us) / 1_000_000, 0)) } else { .Null })
+    o.put("marks", helpers.json.number(marks.len().to_i64()))
+    o.text("state", state)
+    o.put("note", if note is .Some(p) { helpers.json.text(stem(p)) } else { .Null })
+    o.put("note_url", if note is .Some(p) { helpers.json.maybe(note_link(s.vault, p)) } else { .Null })
+    o.put("review", review_json(review))
+    o.put("snippet", snippet)
+    o.put("summary", helpers.json.texts(summary))
+    o.put("marked_moments", marked_moments(session, marks, s.zone))
+    o.done()
+}
+
+/// The session recording now and the warnings raised during it, which the live call window shows.
+fn live(s: Sources, sessions: Vec<helpers.sessions.Session>) -> std.json.Value needs { std.sys.Fs } {
+    let pick: Option<u64> = .None
+    for i in 0..sessions.len() {
+        if !sessions[i].live { continue }
+        let at = sessions[i].started.unwrap_or(sessions[i].ended).us
+        let better = if pick is .Some(p) { let was = sessions[p].started.unwrap_or(sessions[p].ended).us; at > was || (at == was && sessions[i].sid > sessions[p].sid) } else { true }
+        if better { pick = .Some(i) }
+    }
+    let .Some(p) = pick else { return .Null }
+    let sid = sessions[p].sid.clone()
+    let warnings: Vec<std.json.Value> = []
+    let n = 0i64
+    for entry in helpers.json.read_lines("${s.root}/nudges/$sid.jsonl") {
+        if (helpers.json.str_at(entry, "gate") ?? "") != "sent" { continue }
+        n = n + 1
+        let text = helpers.json.str_at(entry, "text") ?? ""
+        let .Some(at) = helpers.moment.at(entry, "at") else { continue }
+        if helpers.notes.strip(text) == "" { continue }
+        let o = helpers.json.Obj.new()
+        o.text("at", s.zone.show(at).stamp())
+        o.text("text", text)
+        o.put("n", helpers.json.number(n))
+        warnings.push(o.done())
+    }
+    let o = helpers.json.Obj.new()
+    o.text("sid", sid)
+    o.put("warnings", helpers.json.list(move warnings))
+    o.done()
+}
+
+pub fn feed(s: Sources) -> std.json.Value needs { std.sys.Fs } {
+    let events = schedule_events(s.root)
+    let sessions = helpers.sessions.load(s.root, s.now)
+    let order: Vec<u64> = [i for i in 0..sessions.len() if sessions[i].has_ended()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => if sessions[a].ended.us == sessions[b].ended.us { sessions[b].sid.cmp(sessions[a].sid) } else { sessions[b].ended.us.cmp(sessions[a].ended.us) } }
+    if order.len() > 5 { order.truncate(5) }
+    let o = helpers.json.Obj.new()
+    o.put("v", helpers.json.number(1))
+    o.text("at", s.zone.show(s.now).stamp())
+    o.put("next", next_meeting(s, events))
+    o.put("today", today(s, events))
+    let rows: Vec<std.json.Value> = []
+    for i in order { rows.push(recent(s, sessions[i])) }
+    o.put("recent", helpers.json.list(move rows))
+    o.put("live", live(s, sessions))
+    o.done()
+}
+
+/// `status [--now TIME]`: prints the feed and changes nothing.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = helpers.moment.now()
+    if args.len() == 2 && args[0] == "--now" {
+        let .Some(at) = helpers.moment.parse(args[1]) else { std.sys.Stdio.eprintln("status: ${args[1]} is not a time with its offset"); return 2 }
+        now = at
+    } else if args.len() > 0 { std.sys.Stdio.eprintln("usage: hereby-helpers status [--now TIME]"); return 2 }
+    try {
+        let out = helpers.json.encode(feed(sources(helpers.root.path()?, now)?))
+        out.push_str("\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("status: $path: ${std.sys.IoKind.message(kind)}"); 1 },
+        helpers.settings.Wrong { message } => { std.sys.Stdio.eprintln("status: $message"); 1 },
+    }
+}

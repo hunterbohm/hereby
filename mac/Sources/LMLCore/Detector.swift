@@ -20,20 +20,26 @@ public struct MeetingClients: Sendable {
         guard mic.isEmpty, scheduled else { return mic.map(\.bundle) }
         return external.filter { $0.output && allowed($0.bundle) }.map(\.bundle)
     }
+    /// Whether any meeting app uses audio, in or out. A call whose app lets go of the mic while muted still plays.
+    public func useAudio(_ snapshot: ProcessSnapshot, ownPID: Int32) -> Bool {
+        snapshot.procs.contains { $0.pid != ownPID && ($0.input || $0.output) && (allowed($0.bundle) || micOnly($0.bundle)) }
+    }
 }
 
-/// A call whose meeting signal went away. Capture stops, and the session waits `window` before it files, so a call
-/// that drops and comes back keeps one transcript instead of being filed in two halves.
+/// A call whose meeting signal went away. Capture stops and the session files at once, but for `window` the same call
+/// coming back reopens it and files it again when it ends, so a call that drops keeps one transcript and one note.
 public struct CallHold: Equatable, Sendable {
-    public static let window: TimeInterval = 300
-    /// When the call counted as ended, the time the session files with if it does not come back.
+    public static let window: TimeInterval = 420
+    /// When the call counted as ended, the time the session files with.
     public let endedAt: Date
+    /// The session is being filed, or was. False again once the call comes back.
+    public var filing = false
     public let apps: Set<String>
     public let calKeys: Set<String>
-    public init(endedAt: Date, apps: [String], calKeys: [String]) {
-        self.endedAt = endedAt; self.apps = Set(apps); self.calKeys = Set(calKeys)
+    public init(endedAt: Date, apps: [String], calKeys: [String], filing: Bool = false) {
+        self.endedAt = endedAt; self.apps = Set(apps); self.calKeys = Set(calKeys); self.filing = filing
     }
-    /// When the held call files if it does not come back.
+    /// Until then the call can come back.
     public var until: Date { endedAt.addingTimeInterval(Self.window) }
     public func expired(at now: Date) -> Bool { now >= until }
     /// The returning call is the held one: a meeting app the held call used, and no calendar meeting it did not
@@ -45,9 +51,15 @@ public struct CallHold: Equatable, Sendable {
 
 public struct Detector: Sendable {
     public enum State: Equatable, Sendable { case idle, arming(Date), active, closing }
-    public enum Transition: Equatable, Sendable { case arm, activate, discard, close }
+    /// `close` carries when the call ended.
+    public enum Transition: Equatable, Sendable { case arm, activate, discard, close(Date) }
+    /// A call is over once no meeting app has used audio for this long,
+    public static let quiet: TimeInterval = 15
+    /// or once its signal has been gone for this long while one still plays something, such as a tab beside it.
+    public static let lost: TimeInterval = 120
     public private(set) var state: State = .idle
     private var lostAt: Date?
+    private var quietAt: Date?
     public let ownPID: Int32
     public let clients: MeetingClients
     public init(ownPID: Int32, clients: MeetingClients) { self.ownPID = ownPID; self.clients = clients }
@@ -62,19 +74,19 @@ public struct Detector: Sendable {
             state = .arming(snapshot.ts); return .arm
         case .arming(let since):
             guard on else { state = .idle; return .discard }
-            if snapshot.ts.timeIntervalSince(since) >= 10 { state = .active; lostAt = nil; return .activate }
+            if snapshot.ts.timeIntervalSince(since) >= 10 { forceActive(); return .activate }
         case .active:
-            if on { lostAt = nil }
-            else {
-                if lostAt == nil { lostAt = snapshot.ts }
-                if snapshot.ts.timeIntervalSince(lostAt!) >= 120 { state = .closing; return .close }
-            }
+            guard !on else { lostAt = nil; quietAt = nil; return nil }
+            let lost = lostAt ?? snapshot.ts; lostAt = lost
+            quietAt = clients.useAudio(snapshot, ownPID: ownPID) ? nil : quietAt ?? snapshot.ts
+            if let quietAt, snapshot.ts.timeIntervalSince(quietAt) >= Self.quiet { state = .closing; return .close(quietAt) }
+            if snapshot.ts.timeIntervalSince(lost) >= Self.lost { state = .closing; return .close(quietAt ?? snapshot.ts) }
         case .closing: break
         }
         return nil
     }
-    public mutating func forceActive() { state = .active; lostAt = nil }
-    public mutating func reset() { state = .idle; lostAt = nil }
+    public mutating func forceActive() { state = .active; lostAt = nil; quietAt = nil }
+    public mutating func reset() { state = .idle; lostAt = nil; quietAt = nil }
 }
 
 /// Warns after a minute with no audio while it should be arriving. A blocked tap delivers only zeros, and so does a

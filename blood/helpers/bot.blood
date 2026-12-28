@@ -1,0 +1,52 @@
+/// `meeting-bot`: sends Hermes's notetaker into Google Meet and Zoom calls the user picks, then files what it heard.
+///
+/// The bot itself is a service (bot/ in this repo): every bot is a Chrome in its own container, signed in as the notetaker
+/// account. These files are the mini's side. Its once-a-minute job runs `tick`, which starts `follow` (bot_follow); `follow`
+/// starts `brain BOT_ID` for a call's whiteboard (bot_board) and `file BOT_ID` for a call that is over (bot_file).
+namespace helpers.bot
+
+fn answer(asked: helpers.bot_args.Asked) -> std.json.Value
+    needs { helpers.child.Unix, helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { helpers.bot_store.Trouble }
+{
+    let app = helpers.bot_client.App.open()?
+    let word = if asked.words.len() > 0 { asked.words[0].clone() } else { "" }
+    match asked.command {
+        "optin" => helpers.bot_schedule.optin(app.store, word)?,
+        "optout" => helpers.bot_schedule.optout(app.store, word)?,
+        "chat" => helpers.bot_schedule.chat(app.store, word, asked.words[1] == "on")?,
+        "join" => helpers.bot_schedule.join(mut app, word, asked.chat)?,
+        "say" => helpers.bot_chat.say(mut app, word, asked.event)?,
+        "board" => helpers.bot_board.ask(mut app, word, asked.event)?,
+        "board-link" => helpers.bot_board.link(mut app, word, asked.event)?,
+        "brain" => helpers.json.text(helpers.bot_board.follow_board(app, word)?),
+        "leave" => helpers.bot_schedule.leave(mut app, asked.event)?,
+        "status" => helpers.bot_schedule.status(app.store),
+        "tick" => { helpers.bot_follow.tick(app)?; .Null },
+        "follow" => { helpers.bot_follow.follow(mut app)?; .Null },
+        _ => helpers.bot_file.file(mut app, word)?,
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8
+    needs { helpers.child.Unix, helpers.web.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    if args.len() == 2 && args[0] == "brain-job" {
+        let ran = try { let app = helpers.bot_client.App.open()?; helpers.bot_board.run_job(app, args[1])? }
+        return if ran is .Err(why) { std.sys.Stdio.eprintln(helpers.notes.squeeze(why.said)); 2 } else { 0 }
+    }
+    let asked = match helpers.bot_args.read(args) {
+        .Asked(a) => a,
+        .Help(text) => { let _ = try std.sys.Stdio.write_out(text); return 0 },
+        .Refused(why) => { std.sys.Stdio.eprintln(helpers.notes.squeeze(why)); return 1 },
+    }
+    let got = try answer(asked)
+    match got {
+        .Ok(v) => {
+            // A sentence is printed as it is, and nothing when there is none.
+            let text = if v.is_null() { "" } else { v.as_str() ?? (helpers.json.encode(v).to_str() ?? "") }
+            if text != "" { let _ = try std.sys.Stdio.write_out("$text\n") }
+            0
+        },
+        .Err(why) => { std.sys.Stdio.eprintln(helpers.notes.squeeze(why.said)); if why.kind == helpers.bot_store.Kind.Usage { 1 } else { 2 } },
+    }
+}

@@ -1,0 +1,224 @@
+/// Running other programs as Python's `subprocess` runs them. A program is done when it ended and nothing holds its output
+/// open any more, so what it left behind counts against its time.
+namespace helpers.child
+
+pub enum End { Code(i32), TimedOut, NotStarted(std.sys.IoKind) }
+pub struct Ran {
+    pub end: End,
+    pub out: str,
+    pub err: str,
+    /// False when it printed something that is not UTF-8. `out` and `err` then lack it.
+    pub is_text: bool,
+}
+
+pub struct Ask {
+    pub words: Vec<str>,
+    pub cwd: str,
+    /// Given on stdin. Without it the program reads nothing when `alone`, else what this one reads.
+    pub input: Option<str>,
+    /// All of its environment, in place of this one's.
+    pub env: Option<Vec<str>>,
+    pub seconds: u64,
+    /// In a session of its own: when its time is up it is stopped with everything it started.
+    pub alone: bool,
+}
+
+pub fn ask(words: Vec<str>, seconds: u64) -> Ask { Ask { words: words.clone(), cwd: "", input: .None, env: .None, seconds, alone: false } }
+
+pub fn Ran.is_ok(r: Ran) -> bool { r.end is .Code(c) && c == 0 }
+
+/// Python text: every line ends with one `\n`.
+fn text(b: std.bytes.Bytes) -> Option<str> { .Some(helpers.notes.even(b.to_str() ?? return .None)) }
+
+fn command(words: Vec<str>, cwd: str, env: Option<Vec<str>>, seconds: u64) -> std.sys.Command {
+    std.sys.Command { program: words[0].clone(), args: words.slice(1, words.len()), cwd: cwd.clone(), env: env.clone(), stdout: .Null, stderr: .Null, timeout_ns: seconds * 1_000_000_000 }
+}
+
+/// The time left until `until`.
+fn left(until: u64) -> u64 needs { std.sys.Clock } { let now = std.sys.Clock.now(); if now < until { until - now } else { 0 } }
+
+/// How a program that is about to end did so, or nothing when it takes longer than a moment. The library's own waits look
+/// only every 10 ms, which is longer than most of the programs run here take.
+pub fn soon(mut child: std.sys.IoChild) -> Option<std.sys.Exit> needs { std.sys.Clock } {
+    let pause = 50u64
+    loop {
+        if (std.sys.IoChild.try_wait(mut child) ?? return .None) is .Some(e) { return .Some(e) }
+        if pause > 6400 { return .None }
+        std.time.sleep(std.time.nanos(pause * 1000))
+        pause = pause * 2
+    }
+}
+
+/// How a program ended, waiting that long for it at most.
+pub fn ended(mut child: std.sys.IoChild, timeout_ns: u64) -> Option<std.sys.Exit> needs { std.sys.Clock } fails { std.sys.IoError } {
+    if timeout_ns > 13_000_000 && soon(mut child) is .Some(e) { return .Some(e) }
+    std.sys.IoChild.wait_within(mut child, timeout_ns)?
+}
+
+/// Gives a program its input, taking in what it prints meanwhile.
+fn feed(mut child: std.sys.IoChild, given: [u8], mut out: std.bytes.Bytes, until: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let from = 0u64
+    while from < given.len {
+        try { from = from + std.sys.IoChild.write_some(mut child, given[from..given.len])? } catch {
+            e => {
+                // One that ends without reading it all says so with its exit status.
+                if e.kind == std.sys.IoKind.BrokenPipe { return }
+                if e.kind != std.sys.IoKind.WouldBlock || left(until) == 0 { fail e }
+                let got = try { std.sys.IoChild.read_stdout_within(mut child, mut out, 1_000_000)? } catch { r => if r.kind == std.sys.IoKind.TimedOut { 1 } else { fail r } }
+                if got == 0 { std.time.sleep(std.time.millis(1)) }
+            },
+        }
+    }
+}
+
+/// A program under way, or why it is not, and when its time is up.
+struct Going { child: Result<std.sys.IoChild, std.sys.IoKind>, until: u64 }
+
+fn start(a: Ask) -> Going needs { std.sys.Clock, std.sys.Process } {
+    if a.words.len() == 0 { return Going { child: .Err(.NotFound), until: 0 } }
+    let stdin: std.sys.StdinMode = if a.input.is_some() { .Pipe } else if a.alone { .Null } else { .Inherit }
+    let options = std.sys.SpawnOptions { stdin, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: a.alone }
+    let until = std.sys.Clock.now() + (if a.seconds == 0 { 31_536_000 } else { a.seconds }) * 1_000_000_000
+    // Without a limit of its own: past that one, what it had printed could no longer be read.
+    let started = try std.sys.spawn_io(command(a.words, a.cwd, a.env, 0), options)
+    match move started { .Ok(c) => Going { child: .Ok(move c), until }, .Err(e) => Going { child: .Err(e.kind), until } }
+}
+
+pub fn run(a: Ask) -> Ran needs { std.sys.Clock, std.sys.Process } { finish(a, start(a)) }
+
+/// Runs programs that read nothing and print little at the same time, and gives what came of each, in their order.
+pub fn run_all(all: Vec<Ask>) -> Vec<Ran> needs { std.sys.Clock, std.sys.Process } {
+    let going = Vec.new_linear<Going>()
+    for a in all { going.push_linear(start(a)) }
+    let ran: Vec<Ran> = []
+    let i = all.len()
+    // One that waits here for its turn has ended meanwhile, which counts as in time.
+    while i > 0 { i = i - 1; ran.push(finish(all[i], going.pop_linear() ?? break)) }
+    Vec.drain_with(move going) { move g => { let _ = finish(all[0], move g) } }
+    ran.reverse()
+    move ran
+}
+
+fn finish(a: Ask, move going: Going) -> Ran needs { std.sys.Clock, std.sys.Process } {
+    let Going { child: started, until } = move going
+    let child = match move started { .Ok(c) => c, .Err(kind) => return Ran { end: .NotStarted(kind), out: "", err: "", is_text: true } }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let ended: Option<std.sys.Exit> = .None
+    let failed: std.sys.IoKind = .TimedOut
+    try {
+        if a.input is .Some(given) { feed(mut child, given, mut out, until)? }
+        std.sys.IoChild.close_stdin(mut child)
+        while std.sys.IoChild.read_stdout_within(mut child, mut out, left(until))? > 0 { }
+        while std.sys.IoChild.read_stderr_within(mut child, mut err, left(until))? > 0 { }
+        ended = helpers.child.ended(mut child, left(until))?
+    } catch { e => if e.kind != std.sys.IoKind.WouldBlock { failed = e.kind } }
+    let end: End = if failed == std.sys.IoKind.TimedOut { .TimedOut } else { .NotStarted(failed) }
+    if ended is .Some(exit) {
+        end = .Code(helpers.hermes.status_of(exit))
+        let _ = try std.sys.IoChild.close_exit(move child)
+    } else {
+        // What it had printed by then.
+        while (std.sys.IoChild.read_stdout_within(mut child, mut out, 0) ?? 0) > 0 { }
+        std.sys.IoChild.abort(move child)
+    }
+    let said = text(out)
+    let complained = text(err)
+    Ran { end, is_text: said.is_some() && complained.is_some(), out: said ?? std.text.from_utf8_lossy(out.view_of()), err: complained ?? std.text.from_utf8_lossy(err.view_of()) }
+}
+
+/// Runs a program that prints where this one does until it ends by itself.
+pub fn follow(words: Vec<str>) -> i32 needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command(words, "", .None, 0), options) ?? return 127
+    let ended = std.sys.IoChild.wait(move child) ?? return 1
+    helpers.hermes.status_of(ended)
+}
+
+/// Starts a program and leaves it running.
+pub fn leave(words: Vec<str>) needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(command(words, "", .None, 0), options) ?? return
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: kept, .. }) => std.sys.IoChild.abort(move kept),
+    }
+}
+
+// What Python says about it
+
+/// The class of the exception Python raises for it.
+pub fn exception(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "FileNotFoundError", .Denied => "PermissionError", .Exists => "FileExistsError", .NotDir => "NotADirectoryError",
+        .IsDir => "IsADirectoryError", .BrokenPipe => "BrokenPipeError", .WouldBlock => "BlockingIOError", _ => "OSError",
+    }
+}
+
+/// What the system calls it.
+pub fn reason(kind: std.sys.IoKind) -> str { if kind is .Other { code } && code == 8 { "Exec format error" } else { std.sys.IoKind.message(kind) } }
+
+fn errno(kind: std.sys.IoKind) -> i32 {
+    match kind { .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22, .Other { code } => code, _ => 5 }
+}
+
+/// A text the way `repr` writes it.
+pub fn quoted(s: str) -> str {
+    let mark = if s.contains("'") && !s.contains("\"") { 34u8 } else { 39u8 }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(mark)
+    let b: [u8] = s
+    for c in b {
+        match c {
+            10u8 => out.push_str("\\n"), 13u8 => out.push_str("\\r"), 9u8 => out.push_str("\\t"), 92u8 => out.push_str("\\\\"),
+            _ => if c == mark { out.push_byte(92u8); out.push_byte(c) } else if c < 32u8 || c == 127u8 { out.push_str("\\x${std.enc.hex_str([c])}") } else { out.push_byte(c) },
+        }
+    }
+    out.push_byte(mark)
+    out.to_str() ?? ""
+}
+
+/// The exception for a program that ran out of time or did not start: its class and its message.
+pub fn Ask.exception(a: Ask, end: End) -> (str, str) {
+    match end {
+        .NotStarted(kind) => (helpers.child.exception(kind), "[Errno ${errno(kind)}] ${reason(kind)}: ${quoted(a.words[0])}"),
+        _ => ("TimeoutExpired", "Command '[${std.text.join([quoted(w) for w in a.words], ", ")}]' timed out after ${a.seconds} seconds"),
+    }
+}
+
+// This program's own environment
+
+shareable extern service Unix {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv";
+    fn access(path: std.ffi.CStr, how: i32) -> i32 = "access";
+}
+
+/// Sets a variable for this program and all it starts.
+pub fn set_env(name: str, value: str) needs { Unix } {
+    provide { Arena } { let _ = Unix.setenv(std.ffi.CStr.from_str(name) ?? return, std.ffi.CStr.from_str(value) ?? return, 1) }
+}
+fn may(path: str, how: i32) -> bool needs { Unix } { provide { Arena } { Unix.access(std.ffi.CStr.from_str(path) ?? return false, how) == 0 } }
+pub fn may_run(path: str) -> bool needs { Unix } { may(path, 1) }
+pub fn may_read(path: str) -> bool needs { Unix } { may(path, 4) }
+
+/// A variable that is set to something.
+pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    let set = std.sys.Env.var(name)?
+    if set == "" { .None } else { .Some(set) }
+}
+
+/// The Python that the jobs still written in it run with: $HEREBY_PYTHON, else the first one in the installer's order.
+pub fn python() -> str needs { std.sys.Env, std.sys.Fs, Unix } {
+    if env("HEREBY_PYTHON") is .Some(p) { return p }
+    for path in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] { if may_run(path) { return path.clone() } }
+    std.sys.which("python3", .BinaryOnly) ?? "python3"
+}
+
+/// The folders the timed jobs look for programs in, ahead of the ones on PATH: launchd and cron give a job nearly none.
+pub fn usual_path() -> str needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$home/.local/bin:$home/.npm-global/bin:${std.sys.Env.var("PATH").unwrap_or("")}"
+}
+
+/// An exit status as the system keeps it: a signal's negative number wraps round.
+pub fn exit(code: i32) -> u8 { ((code % 256 + 256) % 256).to_u8() }

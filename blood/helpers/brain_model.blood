@@ -1,0 +1,106 @@
+/// What makes a command into edits.
+namespace helpers.brain
+
+/// Why a command failed. `Refused` is Python's ValueError and `Room` its RoomError; `kind` is the name of any other.
+pub enum Trouble { Refused { why: str }, Room { why: str }, Other { kind: str, why: str } }
+
+/// As `describe(exc)` says it.
+pub fn Trouble.describe(t: Trouble) -> str {
+    match t { .Refused { why } => "ValueError: $why", .Room { why } => "RoomError: $why", .Other { kind, why } => "$kind: $why" }
+}
+/// What went wrong, without its kind.
+fn Trouble.why(t: Trouble) -> str { match t { .Refused { why } => why.clone(), .Room { why } => why.clone(), .Other { why, .. } => why.clone() } }
+
+fn ended_with_stop(words: str) -> str {
+    let end = words.len()
+    while end > 0 && words.byte(end - 1) == 46u8 { end = end - 1 }
+    "${words[0..end]}."
+}
+
+/// The Messages API that <root>/board-model.json names, or Hermes's own chat:
+///   {"url": "http://127.0.0.1:8317", "key_file": "~/.config/...", "edit_model": "claude-haiku-5-5",
+///    "new_model": "claude-sonnet-5-5", "sketch_model": "claude-sonnet-5-5"}
+pub enum Model { Direct { url: str, key: str, edit: str, new: str, sketch: str }, Hermes }
+
+const EDIT_MODEL: str = "claude-haiku-5-5"
+const NEW_MODEL: str = "claude-sonnet-5-5"
+/// The custom picture's model. Sonnet lays each picture out cleanly and keeps the layout when asked for a change; Haiku was
+/// faster but its labels overlapped, and Opus took two to three times as long (measured in mini/board_brain.py).
+const SKETCH_MODEL: str = "claude-sonnet-5-5"
+/// Silence longer than this ends an answer.
+const MODEL_MS: u64 = 45_000
+
+/// The model from <root>/board-model.json, or Hermes's chat when there is none. `root` is the meeting bot's folder.
+pub fn load_model(root: str) -> Model needs { std.sys.Env, std.sys.Fs } {
+    let config = helpers.json.read("$root/board-model.json")
+    let url = helpers.json.str_at(config, "url") ?? return .Hermes
+    let file = helpers.json.str_at(config, "key_file") ?? return .Hermes
+    let key = std.sys.Fs.read_text(helpers.settings.expand_home(file)) ?? return .Hermes
+    Model.Direct { url, key: helpers.notes.strip(key), edit: named(config, "edit_model", EDIT_MODEL), new: named(config, "new_model", NEW_MODEL), sketch: named(config, "sketch_model", SKETCH_MODEL) }
+}
+fn named(config: std.json.Value, key: str, or: str) -> str { let name = helpers.dict.words_at(config, key); if name == "" { or.clone() } else { name } }
+
+/// Asks the Messages API, and hands on each event of the answer as it comes, until `heard` has had enough.
+fn stream(url: str, key: str, body: std.json.Value, heard: |std.json.Value| -> bool) needs { helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == 47u8 { end = end - 1 }
+    let ask = helpers.web.Ask {
+        method: "POST", url: "${url[0..end]}/v1/messages", body: body.encode(), timeout_ms: MODEL_MS,
+        headers: [("content-type", "application/json"), ("x-api-key", key.clone()), ("anthropic-version", "2023-06-01")],
+    }
+    let events = helpers.board.Events.new()
+    let status = 0u64
+    let got = try helpers.web.follow(ask, .Quiet, |head, bytes| {
+        status = head.status
+        if status != 200 { return false }
+        for e in events.hear(bytes) { if e is .Event { of } && !heard(of) { return false } }
+        true
+    })
+    if got is .Ok(answer) { status = answer.status }
+    if status != 0 && status != 200 { fail .Other { kind: "RuntimeError", why: "the model answered $status" } }
+    // An answer that breaks off is taken as it is: what the model finished before that still counts.
+    if got is .Err(down) && !(down.why is .CutOff) { fail .Other { kind: match down.why { .TimedOut => "TimeoutError", _ => "ConnectionError" }, why: went(down.why) } }
+}
+
+/// The edits that `command` asks for on `board`, each handed to `put` as soon as the model has finished it, until it says
+/// to stop.
+fn Model.edits(m: Model, board: std.json.Value, command: str, put: |helpers.board.Edit| -> bool)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { Trouble }
+{
+    let .Direct { url, key, edit, new, .. } = m else {
+        let reply = Call.ask(helpers.board.fallback_prompt(board, command, helpers.moment.now()))?
+        for e in helpers.board.fallback_edits(reply) { if !put(e) { return } }
+        return
+    }
+    let body = helpers.board.request(board, command, if helpers.board.is_rebuild(command) { new } else { edit }, helpers.moment.now())
+    let reply = helpers.board.Reply.new()
+    let stopped: Option<str> = .None
+    stream(url, key, body, |event| {
+        let made = try reply.hear(event)
+        match made {
+            .Ok(.Some(e)) => put(e),
+            .Ok(.None) => true,
+            .Err(s) => { stopped = .Some(s.why.clone()); false },
+        }
+    })?
+    if stopped is .Some(why) { fail .Refused { why } }
+}
+
+/// A custom picture's SVG as the model writes it, a piece at a time.
+fn Model.draw(m: Model, p: Picture, piece: |str| -> bool)
+    needs { Call, helpers.web.Curl, std.sys.Clock, std.sys.Process } fails { Trouble }
+{
+    let .Direct { url, key, sketch, .. } = m else {
+        let _ = piece(Call.ask(helpers.board.sketch_prompt(p.title, p.brief, p.previous, p.shows))?)
+        return
+    }
+    let stopped: Option<str> = .None
+    stream(url, key, helpers.board.sketch_request(p.title, p.brief, sketch, p.previous, p.shows), |event| {
+        let made = try helpers.board.text_delta(event)
+        match made {
+            .Ok(text) => text == "" || piece(text),
+            .Err(s) => { stopped = .Some(s.why.clone()); false },
+        }
+    })?
+    if stopped is .Some(why) { fail .Refused { why } }
+}

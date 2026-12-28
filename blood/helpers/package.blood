@@ -1,0 +1,16 @@
+/// One program behind every command in `mini/`: `hereby-helpers receive`, `hereby-helpers done` and so on.
+Package {
+    name: "helpers"
+    entry: "helpers.main"
+    // For handing a child a pipe or a lock it goes on holding, and for the environment all children get.
+    ffi: .Some { value: Ffi {
+        symbols: ["pipe", "fcntl", "setenv", "access", "execve", "hereby_web_*"]
+        // web.c finds the system's libcurl itself.
+        common: Link { c_sources: ["web.c"] }
+    } },
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

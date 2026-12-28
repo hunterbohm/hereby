@@ -1,0 +1,372 @@
+/// Hereby's timed jobs on the receiver host: what runs, when, and what happens when one keeps failing. launchd or cron
+/// starts `hereby-job run NAME`, which runs the job once, keeps its last result in <root>/jobs/NAME.json, and sends one
+/// alert when a job fails three runs in a row or stops running.
+namespace helpers.jobs
+
+const FAILURES: i64 = 3
+const MINUTE: i64 = 60_000_000
+/// A job that fails, works once and fails again, over and over, is still reported at most this often.
+const QUIET: i64 = 1440 * MINUTE
+/// A gap this long between any two job runs means the host was off or asleep, so no job is called stopped for it.
+const AWAKE_GAP: i64 = 10 * MINUTE
+const LOG_BYTES: u64 = 1_000_000
+
+pub struct Job {
+    pub name: str,
+    /// How an alert names it.
+    pub title: str,
+    /// Seconds between runs. 0 keeps it running; none means an event starts it, so it has no scheduler entry.
+    pub every: Option<i64>,
+    pub cron: str,
+    /// The Hermes cron job that did this work before Hereby scheduled itself.
+    pub hermes: str,
+    pub timeout: u64,
+    /// Its standard output is a message for the user.
+    pub speaks: bool,
+}
+
+fn job(name: str, title: str, every: Option<i64>, cron: str, hermes: str, timeout: u64) -> Job {
+    Job { name: name.clone(), title: title.clone(), every, cron: cron.clone(), hermes: hermes.clone(), timeout, speaks: name == "meeting-bot-tick" }
+}
+
+pub fn all() -> Vec<Job> {
+    [
+        job("meeting-bot-tick", "notetaker check", .Some(60), "* * * * *", "meeting-bot-tick", 120),
+        job("health", "recording health check", .Some(60), "* * * * *", "live-meeting-nudge", 120),
+        job("auto-update", "update check", .Some(300), "*/5 * * * *", "hereby-auto-update", 600),
+        job("meeting-brief", "meeting brief", .Some(300), "*/5 * * * *", "live-meeting-brief", 600),
+        job("phone-sync", "iPhone sync", .Some(300), "*/5 * * * *", "hereby-phone-sync", 600),
+        job("phone-answer", "iPhone answer service", .Some(0), "", "", 300),
+        job("meeting-processing", "hourly meeting processing check", .Some(3600), "7 * * * *", "listener-meeting-processing", 2700),
+        job("nudge", "live nudge check", .None, "", "", 120),
+    ]
+}
+
+pub fn find(name: str) -> Option<Job> { for j in all() { if j.name == name { return .Some(j.clone()) } }; .None }
+
+/// The watcher that lists the meetings nobody has filed yet.
+pub fn processing_script() -> str needs { std.sys.Env } {
+    if helpers.child.env("HEREBY_PROCESSING_SCRIPT") is .Some(set) { return helpers.settings.tidy(set) }
+    helpers.settings.expand_home("~/command-center/skills/custom-skills/meeting-processing/scripts/listener-watch.sh")
+}
+
+/// How a program ended, and what it said.
+pub struct Done {
+    pub code: i32,
+    pub out: str,
+    pub err: str,
+    /// It printed something that is not text, which Python cannot read.
+    pub garbled: bool,
+}
+
+fn quiet(code: i32, err: str) -> Done { Done { code, out: "", err: err.clone(), garbled: false } }
+
+/// Runs a program to its end or for `seconds`, in a session of its own, so one that runs over is stopped along with
+/// whatever it started.
+pub fn child(words: Vec<str>, seconds: u64, env: Option<Vec<str>>) -> Done needs { std.sys.Clock, std.sys.Process } {
+    let ask = helpers.child.ask(words, seconds)
+    ask.alone = true
+    ask.env = env.clone()
+    let ran = helpers.child.run(ask)
+    match ran.end {
+        .Code(code) => Done { code, out: ran.out.clone(), err: ran.err.clone(), garbled: !ran.is_text },
+        .TimedOut => quiet(124, "timed out after $seconds seconds"),
+        .NotStarted(kind) => quiet(127, "could not start (${helpers.child.reason(kind)})"),
+    }
+}
+
+/// Whether a watcher's output asks for the AI step: anything but nothing or a last line of {"wakeAgent": false}.
+fn wake(output: str) -> bool {
+    let last = ""
+    for line in helpers.notes.lines(output) { if helpers.notes.strip(line) != "" { last = line.clone() } }
+    if last == "" { return false }
+    let gate = std.json.Value.parse(last) ?? return true
+    !(helpers.json.at(gate, "wakeAgent") is .Bool { value } && !value)
+}
+
+const PROMPT: str = "The hourly check found a meeting waiting. Run the meeting-processing skill now. The script output lists what is not filed yet: \"listener\" captures (check_listener.py, the primary source) and \"granola\" notes (check_granola.py, the fallback). Process each meeting once, oldest first, through every step of the skill. When a meeting has both a listener capture and a Granola note, file the listener capture; the other then counts as a duplicate. A meeting is finished only when its watcher's --mark prints \"processed\": true; a refusal names the step you skipped: do that step, then mark again. After each mark, list both watchers again. You are done only when both print []. Report every --mark output verbatim. Never say a meeting is processed without the gate's \"processed\": true."
+
+/// The hourly net under the call-end handoff: the user's watcher lists what is not filed, and only then is Hermes asked
+/// to file it. What Hermes prints can quote a meeting, so none of it is kept.
+fn process_meetings(root: str, seconds: u64) -> Done needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, helpers.health.BadWords }
+{
+    let listed = child([processing_script()], 300, .None)
+    if listed.garbled || listed.code != 0 { return listed }
+    if !wake(listed.out) { return quiet(0, "") }
+    helpers.files.private_dir("$root/queries")?
+    let file = "$root/queries/query-processing-${std.enc.hex_str(std.sys.Random.bytes(4)?)}"
+    defer { let _ = try helpers.files.remove(file) }
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$PROMPT\n\n## Script Output\n${listed.out}")?
+    }
+    let words = helpers.health.hermes()?
+    for w in ["chat", "-Q", "--oneshot", "-s", "meeting-processing", "-t", "terminal,file,skills", "--source", "tool", "--query-file", file.clone()] { words.push(w.clone()) }
+    let asked = child(words, seconds, .None)
+    if asked.garbled { asked } else { quiet(asked.code, if asked.code != 0 { "Hermes could not file the waiting meetings" } else { "" }) }
+}
+
+/// One run of a job: its exit status, what it printed and what it said went wrong.
+fn perform(j: Job, root: str) -> Done needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, helpers.child.Unix }
+    fails { std.sys.IoError, std.os.Errno, helpers.health.BadWords }
+{
+    let mini = helpers.root.checkout("mini")
+    let script: Vec<str> = match j.name {
+        "meeting-bot-tick" => ["$mini/meeting-bot", "tick"],
+        "health" => ["$mini/live_meeting_health.py"],
+        "nudge" => ["$mini/live_meeting_nudge.py"],
+        "auto-update" => ["$mini/auto_update.py", "--repo", helpers.child.env("HEREBY_REPO") ?? std.path.parent(mini) ?? "/"],
+        "meeting-brief" => ["$mini/live_meeting_brief.py"],
+        "phone-sync" => return child(["sh", "$mini/phone-sync.sh"], j.timeout, .None),
+        // It answers until it is stopped, so nothing waits a set time for it or holds what it prints.
+        "phone-answer" => return quiet(helpers.child.follow(["$mini/live-meeting-phone-answer"]), ""),
+        _ => return process_meetings(root, j.timeout)?,
+    }
+    let words: Vec<str> = [helpers.child.python()]
+    for w in script { words.push(w.clone()) }
+    child(words, j.timeout, .None)
+}
+
+/// <root>/jobs, which only its owner can read.
+pub fn dir(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    helpers.files.private_dir("$root/jobs")?
+    "$root/jobs"
+}
+
+fn log(root: str, name: str, now: helpers.moment.Moment, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir(root)?}/$name.log"
+    if (helpers.files.size(path) ?? 0) > LOG_BYTES { let _ = try shorten(path) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = std.time.format_civil(now.civil(), "%F %T")
+    std.sys.Fs.write_all(fd, std.text.join(["$at $line\n" for line in helpers.notes.lines(helpers.notes.strip(text))], ""))?
+}
+
+/// Keeps the newer half of a log.
+fn shorten(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let whole = std.sys.Fs.read(path)?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, whole.view_of()[whole.len() - LOG_BYTES / 2..whole.len()])?
+}
+
+fn save(path: str, move o: helpers.json.Obj) needs { std.sys.Fs } fails { std.sys.IoError } {
+    helpers.files.replace(path, helpers.json.encode(o.done()).view_of())?
+}
+
+/// True for the one caller that may send the `key` alert about a job. It holds until the job runs clean, and for a day
+/// after any alert about that job.
+fn claim(root: str, name: str, key: str, now: helpers.moment.Moment) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let jobs = dir(root)?
+    let held = helpers.files.lock("$jobs/.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move held)
+    let state = helpers.json.read("$jobs/$name.json")
+    if helpers.json.is_on(state, key) { return false }
+    if helpers.moment.at(state, "last_alert") is .Some(last) && now.us - last.us < QUIET { return false }
+    let o = helpers.json.Obj.of(state)
+    o.text(key, now.iso())
+    o.text("last_alert", now.iso())
+    save("$jobs/$name.json", move o)?
+    true
+}
+
+fn release(root: str, name: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let jobs = dir(root)?
+    let held = helpers.files.lock("$jobs/.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move held)
+    save("$jobs/$name.json", helpers.json.Obj.but(helpers.json.read("$jobs/$name.json"), [key.clone(), "last_alert"]))?
+}
+
+/// One alert per failing stretch. An alert that could not be sent is tried again on the next run.
+fn alert(root: str, name: str, key: str, now: helpers.moment.Moment, text: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    if !claim(root, name, key, now)? { return }
+    let sent = try { helpers.health.deliver(text)? } catch { _ => false }
+    if !sent { release(root, name, key)? }
+}
+
+/// Keeps the run's result, and alerts once when it is the third failure in a row.
+fn record(root: str, j: Job, code: i32, note: str, started: helpers.moment.Moment, now: helpers.moment.Moment)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let jobs = dir(root)?
+    let failures = 0i64
+    {
+        let held = helpers.files.lock("$jobs/.lock", .Exclusive)?
+        defer std.sys.Fs.close_quiet(move held)
+        let state = helpers.json.read("$jobs/${j.name}.json")
+        let o = helpers.json.Obj.but(state, ["stopped"])
+        // A service that ran for a while before it stopped starts a new stretch.
+        if code == 0 || j.every == .Some(0) && now.us - started.us > 10 * MINUTE {
+            o = helpers.json.Obj.new()
+            o.put("failures", helpers.json.number(0))
+            if state.get_view("last_alert") is .Some(last) { o.put("last_alert", last.to_owned()) }
+        } else {
+            failures = helpers.json.at(state, "failures").as_i64() ?? 0
+        }
+        if code != 0 {
+            failures = failures + 1
+            o.put("failures", helpers.json.number(failures))
+            o.text("last_error", note)
+        } else {
+            o.text("last_ok", now.iso())
+        }
+        o.text("last_run", now.iso())
+        save("$jobs/${j.name}.json", move o)?
+    }
+    if failures < FAILURES { return }
+    alert(root, j.name, "alerted", now, "Hereby's ${j.title} has failed $failures runs in a row ($note). It keeps trying; you will not be told again until it has worked once, and at most once a day. Its log is $jobs/${j.name}.log on the machine that receives your meetings.")?
+}
+
+/// Alerts once for each scheduled job that has stopped running, which its own run could never report.
+fn sweep(root: str, now: helpers.moment.Moment) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let jobs = dir(root)?
+    let since = now
+    {
+        let held = helpers.files.lock("$jobs/.lock", .Exclusive)?
+        defer std.sys.Fs.close_quiet(move held)
+        let awake = helpers.json.read("$jobs/awake.json")
+        if helpers.moment.at(awake, "since") is .Some(from) && helpers.moment.at(awake, "seen") is .Some(seen) && now.us - seen.us <= AWAKE_GAP { since = from }
+        let o = helpers.json.Obj.new()
+        o.text("since", since.iso())
+        o.text("seen", now.iso())
+        save("$jobs/awake.json", move o)?
+    }
+    let installed = helpers.json.read("$jobs/install.json")
+    let .Object { keys, values } = helpers.json.at(installed, "jobs") else { return }
+    for i in 0..keys.len() {
+        let every = values.get(i).as_i64() ?? 0
+        let .Some(j) = find(keys.get(i)) else { continue }
+        if every == 0 { continue }
+        let state = helpers.json.read("$jobs/${j.name}.json")
+        let ran = helpers.moment.at(state, "last_run")
+        let .Some(last) = (if helpers.json.is_on(state, "last_run") { ran } else { helpers.moment.at(installed, "at") }) else { continue }
+        // Three missed turns, and the longest one run may take, before it is called stopped.
+        if now.us - (if last.us > since.us { last.us } else { since.us }) <= (3 * every + j.timeout.to_i64()) * helpers.moment.SECOND { continue }
+        let when = if ran is .Some(at) { "${std.time.format_civil(at.civil(), "%a")} ${helpers.health.clock(at)}" } else { "it was scheduled" }
+        alert(root, j.name, "stopped", now, "Hereby's ${j.title} has not run since $when. It should run every ${every / 60} minute${if every >= 120 { "s" } else { "" }}. Run mini/install.sh again on the machine that receives your meetings.")?
+    }
+}
+
+/// What the install was given, kept for later runs.
+pub fn kept_env(root: str) -> helpers.json.Obj needs { std.sys.Fs } fails { std.sys.IoError } {
+    helpers.json.Obj.of(helpers.json.at(helpers.json.read("${dir(root)?}/install.json"), "env"))
+}
+
+/// Where the jobs are kept, and the mistake in the settings file, if there is one. Then it is the storage_root the file
+/// still names, else the default; with no install there it fails, because nothing says where its messages go.
+fn find_root() -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { helpers.settings.Wrong } {
+    try { (helpers.root.path()?, "") } catch {
+        helpers.settings.Wrong { message } => {
+            let root = helpers.settings.named_root()
+            if !helpers.files.is_file("$root/jobs/install.json") { fail helpers.settings.Wrong { message } }
+            (root, message)
+        },
+    }
+}
+
+/// Runs a job once, unless its last run is still going, and gives its exit status.
+fn run_job(j: Job) -> i32
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, helpers.child.Unix }
+    fails { std.sys.IoError, helpers.settings.Wrong, helpers.health.BadWords }
+{
+    let (root, mistake) = find_root()?
+    // `deliver` looks the root up again to keep a `local` message.
+    if mistake != "" { helpers.child.set_env("LML_ROOT", root) }
+    let kept = kept_env(root)?.done()
+    if kept is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if std.sys.Env.var(keys.get(i)).is_none() { helpers.child.set_env(keys.get(i), helpers.health.shown(values.get(i).clone())) }
+        }
+    }
+    helpers.child.set_env("PATH", helpers.child.usual_path())
+    // The installer reads these to leave the job it is running under alone until that job has ended.
+    helpers.child.set_env("HEREBY_JOB", j.name)
+    helpers.child.set_env("HEREBY_JOB_PID", "${std.sys.Process.pid()}")
+    let code = 0i32
+    let now = helpers.moment.now()
+    {
+        let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${dir(root)?}/${j.name}.run.lock"), .Append, 0o666)?
+        defer std.sys.Fs.close_quiet(move held)
+        // cron starts a job again while its last run is still going; an event can arrive mid-run.
+        try { std.sys.Fs.lock(held, .ExclusiveNonBlocking)? } catch { e => { if e.kind == std.sys.IoKind.WouldBlock { return 0 }; fail e } }
+        let started = helpers.moment.now()
+        let done = if mistake != "" { quiet(1, mistake) } else {
+            try { perform(j, root)? } catch {
+                std.sys.IoError { kind, .. } => quiet(1, helpers.child.exception(kind)),
+                std.os.Errno { .. } => quiet(1, "OSError"),
+                helpers.health.BadWords { } => quiet(1, "ValueError"),
+            }
+        }
+        if done.garbled { done = quiet(1, "UnicodeDecodeError") }
+        code = done.code
+        let said = helpers.notes.strip(done.out)
+        let error = helpers.notes.strip(done.err)
+        if code == 0 && said != "" && j.speaks && !helpers.health.deliver(said)? {
+            code = 1
+            error = "a message for you could not be sent"
+        }
+        now = helpers.moment.now()
+        let note = "exit $code"
+        if code != 0 { log(root, j.name, now, if error != "" { "$note: ${helpers.notes.last(error, 2000)}" } else { note })? }
+        else if said != "" && !j.speaks { log(root, j.name, now, said)? }
+        record(root, j, code, note, started, now)?
+    }
+    let _ = try sweep(root, now)
+    if mistake != "" { fail helpers.settings.Wrong { message: mistake } }
+    code
+}
+
+const NAMES: str = "auto-update, health, meeting-bot-tick, meeting-brief, meeting-processing, nudge, phone-answer, phone-sync"
+
+/// `hereby-job run NAME` and `hereby-job install [--dry-run]`.
+pub fn run(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, helpers.child.Unix }
+{
+    let braces = "{${std.text.replace(NAMES, ", ", ",")}}"
+    let usage = "usage: hereby-job [-h] {run,install} ..."
+    if args.len() == 0 { std.sys.Stdio.eprintln("$usage\nhereby-job: error: the following arguments are required: command"); return 2 }
+    let name = args[0].clone()
+    let dry_run = false
+    let job: Option<Job> = .None
+    if name == "-h" || name == "--help" {
+        let _ = try std.sys.Stdio.write_out("$usage\n\nHereby's timed jobs on the receiver host.\n\npositional arguments:\n  {run,install}\n    run          run one job now\n    install      schedule the jobs with launchd or cron\n\noptions:\n  -h, --help     show this help message and exit\n")
+        return 0
+    } else if name == "run" {
+        let own = "usage: hereby-job run [-h]\n                      $braces"
+        let extra: Vec<str> = []
+        for a in args.slice(1, args.len()) {
+            if a == "-h" || a == "--help" {
+                let _ = try std.sys.Stdio.write_out("$own\n\npositional arguments:\n  $braces\n\noptions:\n  -h, --help            show this help message and exit\n")
+                return 0
+            }
+            if a.starts_with("-") || job.is_some() { extra.push(a.clone()); continue }
+            job = find(a)
+            if job.is_none() { std.sys.Stdio.eprintln("$own\nhereby-job run: error: argument name: invalid choice: ${helpers.child.quoted(a)} (choose from $NAMES)"); return 2 }
+        }
+        if job.is_none() { std.sys.Stdio.eprintln("$own\nhereby-job run: error: the following arguments are required: name"); return 2 }
+        if extra.len() > 0 { std.sys.Stdio.eprintln("$usage\nhereby-job: error: unrecognized arguments: ${std.text.join(extra, " ")}"); return 2 }
+    } else if name == "install" {
+        let extra = [a.clone() for a in args.slice(1, args.len()) if a != "--dry-run"]
+        if extra.contains("-h") || extra.contains("--help") {
+            let _ = try std.sys.Stdio.write_out("usage: hereby-job install [-h] [--dry-run]\n\noptions:\n  -h, --help  show this help message and exit\n  --dry-run\n")
+            return 0
+        }
+        if extra.len() > 0 { std.sys.Stdio.eprintln("$usage\nhereby-job: error: unrecognized arguments: ${std.text.join(extra, " ")}"); return 2 }
+        dry_run = args.len() > 1
+    } else {
+        let why = if name.starts_with("-") { "the following arguments are required: command" } else { "argument command: invalid choice: ${helpers.child.quoted(name)} (choose from run, install)" }
+        std.sys.Stdio.eprintln("$usage\nhereby-job: error: $why")
+        return 2
+    }
+    let code = try { if job is .Some(j) { run_job(j)? } else { helpers.schedule.install(dry_run)?; 0i32 } } catch {
+        helpers.settings.Wrong { message } => { std.sys.Stdio.eprintln(message); 1 },
+        helpers.schedule.Refused { message } => { std.sys.Stdio.eprintln(message); 1 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("${helpers.child.exception(kind)}: ${helpers.child.reason(kind)}"); 1 },
+        helpers.health.BadWords { } => { std.sys.Stdio.eprintln("ValueError: No closing quotation"); 1 },
+    }
+    helpers.child.exit(code)
+}
